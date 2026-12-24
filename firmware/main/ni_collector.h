@@ -1,0 +1,63 @@
+/*
+ * Node Inspector — collector glue (stage 2, p2_api).
+ *
+ * Bridges the downloader (ni_fetch) to the parse/dedup pipeline:
+ *
+ *   ni_fetch ──body──► ni_collect_body (core, host-tested)
+ *                          └─► ingest: dedup ring + node stats + progress
+ *
+ * All policy that is not body-content lives here: which buffers the pipeline
+ * gets, when the accepted-node table is written, and the per-source counters
+ * the web API reports. The content rules (what is a node, what is
+ * UNSUPPORTED) are in nodeinsp_core and do not vary between host and device.
+ *
+ * Memory (PRD §2.2): the line buffer (4 KiB) and the optional JSON/YAML body
+ * buffer (48 KiB) come from PSRAM and are allocated lazily on first use, then
+ * reused for every source. Nothing grows with the number of sources or nodes.
+ */
+#ifndef NI_COLLECTOR_H
+#define NI_COLLECTOR_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Cumulative counters since boot plus the last body, for /api/collect. */
+typedef struct {
+    /* cumulative over every body parsed */
+    uint32_t bodies;          /* bodies handed to the pipeline */
+    uint32_t entries;         /* entries the node parser looked at */
+    uint32_t ok;              /* parsed as a target-protocol node */
+    uint32_t unsupported;     /* target scheme, mode not implemented (§6.3) */
+    uint32_t config_error;
+    uint32_t not_target;      /* other schemes (ss://, ...) */
+    uint32_t unknown;         /* unparseable lines */
+    uint32_t accepted;        /* rows written to the node table */
+    uint32_t known;           /* already present, config unchanged */
+    uint32_t changed;         /* already present, config differs */
+    uint32_t rejected;        /* node table full */
+    /* last body */
+    uint16_t last_source;
+    uint32_t last_entries;
+    uint32_t last_accepted;
+    uint32_t last_ms;         /* unix seconds of the last body */
+    uint8_t last_format;      /* ni_sub_format_t */
+} ni_collector_stats_t;
+
+void ni_collector_stats(ni_collector_stats_t *out);
+
+/*
+ * Feed one source body through parse + dedup + store. Called by ni_fetch on
+ * its task; the body buffer is valid only for the call. Never fails the
+ * caller: a parse problem is a counter, a full table is `rejected`.
+ */
+void ni_collector_ingest(uint16_t source_id, uint8_t format_hint,
+                         const char *body, size_t len, uint32_t hash);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NI_COLLECTOR_H */

@@ -1,0 +1,43 @@
+{
+  "_comment": "Expected classification of every entry in nodes.txt. Checked by firmware/components/nodeinsp_core/test/test_corpus.c so a parser change that widens or narrows device support cannot land silently.",
+  "entries": [
+    { "name": "VLESS-TCP-TLS",    "protocol": "vless",     "status": "OK",          "transport": "tcp", "security": "tls",      "server": "vless-tcp.example.com",       "port": 443 },
+    { "name": "VLESS-TCP-PLAIN",  "protocol": "vless",     "status": "OK",          "transport": "tcp", "security": "none",     "server": "vless-plain.example.com",     "port": 80 },
+    { "name": "VLESS-WS-TLS",     "protocol": "vless",     "status": "OK",          "transport": "ws",  "security": "tls",      "server": "vless-ws.example.com",        "port": 443, "ws_path": "/ws", "sni": "vless-ws.example.com" },
+    { "name": "VLESS-WS-PLAIN",   "protocol": "vless",     "status": "OK",          "transport": "ws",  "security": "none",     "server": "vless-ws-plain.example.com",  "port": 8080, "ws_path": "/?ed=2048" },
+    { "name": "VLESS-REALITY",    "protocol": "vless",     "status": "UNSUPPORTED", "reason": "reality" },
+    { "name": "VLESS-GRPC",       "protocol": "vless",     "status": "UNSUPPORTED", "reason": "transport" },
+    { "name": "VLESS-XHTTP",      "protocol": "vless",     "status": "UNSUPPORTED", "reason": "transport" },
+    { "name": "VLESS-VISION",     "protocol": "vless",     "status": "UNSUPPORTED", "reason": "vless flow" },
+    { "name": "VLESS-BAD-UUID",   "protocol": "vless",     "status": "CONFIG_ERROR", "reason": "bad uuid" },
+    { "name": "VLESS-BAD-PORT",   "protocol": "vless",     "status": "CONFIG_ERROR", "reason": "bad port" },
+    { "name": "VLESS-NO-HOST",    "protocol": "vless",     "status": "CONFIG_ERROR" },
+
+    { "name": "TROJAN-TLS",       "protocol": "trojan",    "status": "OK",          "transport": "tcp", "security": "tls",      "server": "trojan.example.com",          "port": 443, "sni": "trojan.example.com" },
+    { "name": "TROJAN-TLS-ALPN",  "protocol": "trojan",    "status": "OK",          "transport": "tcp", "security": "tls",      "server": "trojan-explicit.example.net", "port": 8443, "alpn": "h2,http/1.1" },
+    { "name": "TROJAN-NO-TLS",    "protocol": "trojan",    "status": "CONFIG_ERROR", "reason": "trojan requires tls" },
+    { "name": "TROJAN-NO-PASS",   "protocol": "trojan",    "status": "CONFIG_ERROR" },
+
+    { "name": "VMESS-TCP-TLS",    "protocol": "vmess",     "status": "OK",          "transport": "tcp", "security": "tls",      "server": "vmess.example.com",           "port": 443 },
+    { "name": "VMESS-WS-TLS",     "protocol": "vmess",     "status": "OK",          "transport": "ws",  "security": "tls",      "server": "vmess-ws.example.com",        "port": 443, "ws_path": "/vm" },
+    { "name": "VMESS-CHACHA",     "protocol": "vmess",     "status": "UNSUPPORTED", "reason": "vmess cipher" },
+    { "name": "VMESS-AID1",       "protocol": "vmess",     "status": "UNSUPPORTED", "reason": "vmess alterId>0" },
+    { "name": "VMESS-BAD-B64",    "protocol": "vmess",     "status": "CONFIG_ERROR", "reason": "vmess base64" },
+
+    { "name": "HY2",              "protocol": "hysteria2", "status": "UNSUPPORTED", "reason": "quic (cloud required)" },
+    { "name": "HY2-ALIAS-OBFS",   "protocol": "hysteria2", "status": "UNSUPPORTED", "reason": "quic (cloud required)" },
+    { "name": "HY2-NO-PASS",      "protocol": "hysteria2", "status": "CONFIG_ERROR", "reason": "missing password" },
+
+    { "name": "SS-AES256",        "protocol": "ss",        "status": "NOT_TARGET" },
+    { "name": "SSR",              "protocol": "other",     "status": "NOT_TARGET" },
+    { "name": "PLACEHOLDER-VMESS", "protocol": "vmess",    "status": "CONFIG_ERROR" },
+    { "name": "TUIC",             "protocol": "other",     "status": "NOT_TARGET" },
+    { "name": "SOCKS",            "protocol": "other",     "status": "NOT_TARGET" },
+    { "name": "SOCKS-B64",        "protocol": "other",     "status": "NOT_TARGET" },
+    { "name": "HTTP-PROXY",       "protocol": "other",     "status": "NOT_TARGET" }
+  ],
+  "ignored_lines": [
+    "This line is not a node at all.",
+    "<HTML><body>404 Not Found</body></HTML>"
+  ]
+}

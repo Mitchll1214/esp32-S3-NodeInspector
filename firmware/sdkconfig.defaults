@@ -1,0 +1,57 @@
+# ESP32-S3-R8N16 defaults (8 MB octal PSRAM + 16 MB flash).
+#
+# Requires ESP-IDF v5.5.x (LTS). `idf.py set-target esp32s3` merges these into
+# sdkconfig on a fresh build; afterwards use menuconfig.
+
+# --- target ---------------------------------------------------------------
+CONFIG_IDF_TARGET="esp32s3"
+
+# --- flash ----------------------------------------------------------------
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# --- PSRAM: R8 = 8 MB octal SPI PSRAM -------------------------------------
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+# Anything under 4 KB stays in internal SRAM: network stacks and TLS buffers
+# must not live across the PSRAM bus.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
+
+# --- sockets --------------------------------------------------------------
+# Local web (>= 2) + downloader + checker + cloud uploader + DNS.
+CONFIG_LWIP_MAX_SOCKETS=16
+
+# --- HTTP server ----------------------------------------------------------
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=256
+# Live status push for the admin UI (phase 6).
+CONFIG_HTTPD_WS_SUPPORT=y
+
+# --- tasks ----------------------------------------------------------------
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+
+# --- storage --------------------------------------------------------------
+CONFIG_NVS_ENCRYPTION=y
+
+# --- TLS ------------------------------------------------------------------
+# Outbound API/transport TLS is always verified; the IDF certificate bundle is
+# optional (a pinned PEM may be configured instead).
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
+
+# --- logs -----------------------------------------------------------------
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
+
+# --- app ------------------------------------------------------------------
+CONFIG_APP_COMPILE_TIME_DATE=n

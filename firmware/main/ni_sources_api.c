@@ -1,0 +1,281 @@
+#include "ni_sources_api.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "ni_store.h"
+#include "nodeinsp/json.h"
+
+/* ------------------------------------------------------------------------- */
+/* serialisation                                                              */
+/* ------------------------------------------------------------------------- */
+
+/* JSON string escaping. Node names and URLs are ASCII in practice; control
+ * characters are dropped rather than escaped because the web UI cannot show
+ * them anyway. A quote or backslash is escaped. Returns the new offset or -1. */
+static int put_json_str(char *out, size_t cap, size_t o, const char *s)
+{
+    if (o + 1 >= cap) {
+        return -1;
+    }
+    out[o++] = '"';
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        char esc[8];
+        size_t n = 0;
+        if (*p == '"' || *p == '\\') {
+            esc[n++] = '\\';
+            esc[n++] = (char)*p;
+        } else if (*p == '\n') {
+            esc[n++] = '\\';
+            esc[n++] = 'n';
+        } else if (*p == '\t') {
+            esc[n++] = '\\';
+            esc[n++] = 't';
+        } else if (*p < 0x20) {
+            continue;
+        } else {
+            esc[n++] = (char)*p;
+        }
+        if (o + n + 2 > cap) {
+            return -1;
+        }
+        memcpy(out + o, esc, n);
+        o += n;
+    }
+    if (o + 2 > cap) {
+        return -1;
+    }
+    out[o++] = '"';
+    out[o] = '\0';
+    return (int)o;
+}
+
+static int put_u32(char *out, size_t cap, size_t o, uint32_t v)
+{
+    const int n = snprintf(out + o, cap - o, "%lu", (unsigned long)v);
+    if (n < 0 || (size_t)n >= cap - o) {
+        return -1;
+    }
+    return (int)(o + (size_t)n);
+}
+
+/* One source object. `first` controls the separating comma. */
+static int put_source(char *out, size_t cap, size_t o, const ni_source_t *s, bool first)
+{
+    int w = snprintf(out + o, cap - o,
+                     "%s{\"source_id\":%u,\"enabled\":%s,\"priority\":%u,"
+                     "\"type\":\"%s\",\"parser\":\"%s\",\"name\":",
+                     first ? "" : ",", (unsigned)s->source_id,
+                     s->enabled ? "true" : "false", (unsigned)s->priority,
+                     ni_src_type_name(s->type), ni_src_parser_name(s->parser));
+    if (w < 0 || (size_t)w >= cap - o) {
+        return -1;
+    }
+    o += (size_t)w;
+    w = put_json_str(out, cap, o, s->name);
+    if (w < 0) return -1;
+    o = (size_t)w;
+    w = snprintf(out + o, cap - o, ",\"url\":");
+    if (w < 0 || (size_t)w >= cap - o) return -1;
+    o += (size_t)w;
+    w = put_json_str(out, cap, o, s->url);
+    if (w < 0) return -1;
+    o = (size_t)w;
+    w = snprintf(out + o, cap - o, ",\"fetch_interval\":%lu,\"max_download\":%lu,"
+                                   "\"batch_size\":%u,\"status\":\"%s\","
+                                   "\"last_fetch\":%lu,\"last_modified\":%lu,"
+                                   "\"http_status\":%lu,\"nodes_last\":%lu,\"etag\":",
+                 (unsigned long)s->fetch_interval_s,
+                 (unsigned long)s->max_download, (unsigned)s->batch_size,
+                 ni_src_status_name(s->status), (unsigned long)s->last_fetch,
+                 (unsigned long)s->last_modified, (unsigned long)s->http_status,
+                 (unsigned long)s->nodes_last);
+    if (w < 0 || (size_t)w >= cap - o) return -1;
+    o += (size_t)w;
+    w = put_json_str(out, cap, o, s->etag);
+    if (w < 0) return -1;
+    o = (size_t)w;
+    w = snprintf(out + o, cap - o, ",\"error\":");
+    if (w < 0 || (size_t)w >= cap - o) return -1;
+    o += (size_t)w;
+    w = put_json_str(out, cap, o, s->error);
+    if (w < 0) return -1;
+    o = (size_t)w;
+    w = snprintf(out + o, cap - o, "}");
+    if (w < 0 || (size_t)w >= cap - o) return -1;
+    return (int)(o + (size_t)w);
+}
+
+int ni_sources_to_json(char *out, size_t cap)
+{
+    if (out == NULL || cap < 32) {
+        return -1;
+    }
+    const int head = snprintf(out, cap, "{\"ok\":true,\"storage\":%s,\"sources\":[",
+                              ni_store_ready() ? "true" : "false");
+    if (head < 0 || (size_t)head >= cap) {
+        return -1;
+    }
+    size_t o = (size_t)head;
+
+    ni_source_t rows[NI_MAX_SOURCES];
+    const int n = ni_store_sources(rows, NI_MAX_SOURCES);
+    for (int i = 0; i < n; i++) {
+        const int w = put_source(out, cap, o, &rows[i], i == 0);
+        if (w < 0) {
+            return -1;
+        }
+        o = (size_t)w;
+    }
+    if (o + 3 > cap) {
+        return -1;
+    }
+    memcpy(out + o, "]}", 3); /* includes the NUL */
+    return (int)(o + 2);
+}
+
+/* ------------------------------------------------------------------------- */
+/* parsing                                                                    */
+/* ------------------------------------------------------------------------- */
+
+/* The JSON reader uses one fixed pool and a shared text arena (json.h), which
+ * is too small for a 16-row source table: every decoded string is copied into
+ * that arena. Rows are therefore parsed one object at a time, each through its
+ * own pool, which keeps memory predictable and bounded. */
+static int parse_row(const ni_json_value_t *obj, ni_source_t *s, uint16_t fallback_id)
+{
+    ni_source_defaults(s, fallback_id);
+    const ni_json_value_t *v = ni_json_get(obj, "source_id");
+    if (v != NULL && v->type == NI_JSON_NUMBER) {
+        s->source_id = (uint16_t)v->number;
+    }
+    s->enabled = ni_json_get_bool(obj, "enabled", s->enabled);
+    s->priority = (uint8_t)ni_json_get_int(obj, "priority", s->priority);
+    s->type = ni_src_type_parse(ni_json_get_str(obj, "type", "raw"));
+    s->parser = ni_src_parser_parse(ni_json_get_str(obj, "parser", "auto"));
+    const char *name = ni_json_get_str(obj, "name", "");
+    const char *url = ni_json_get_str(obj, "url", "");
+    snprintf(s->name, sizeof(s->name), "%s", name);
+    snprintf(s->url, sizeof(s->url), "%s", url);
+    s->fetch_interval_s =
+        (uint32_t)ni_json_get_int(obj, "fetch_interval", (long)s->fetch_interval_s);
+    s->max_download =
+        (uint32_t)ni_json_get_int(obj, "max_download", (long)s->max_download);
+    s->batch_size = (uint16_t)ni_json_get_int(obj, "batch_size", s->batch_size);
+    return 0;
+}
+
+int ni_sources_from_body(const char *body, const char **err)
+{
+    if (err) {
+        *err = "internal";
+    }
+    if (body == NULL) {
+        if (err) *err = "empty body";
+        return -1;
+    }
+    /* The table is parsed through a pool sized for the worst case: one value
+     * per key and per array slot, plus a text arena holding every decoded
+     * string once. Both live in internal RAM for the duration of the request
+     * and are freed before returning, so a huge or hostile body cannot pin
+     * memory. */
+    const size_t cap = NI_SOURCES_BODY_MAX;
+    if (strlen(body) > cap) {
+        if (err) *err = "source table too large";
+        return -1;
+    }
+    ni_json_value_t *nodes = calloc(NI_SOURCES_JSON_NODES, sizeof(*nodes));
+    char *arena = malloc(NI_SOURCES_ARENA_BYTES);
+    ni_json_pool_t pool;
+    if (nodes == NULL || arena == NULL) {
+        free(nodes);
+        free(arena);
+        if (err) *err = "out of memory";
+        return -1;
+    }
+    ni_json_init_ex(&pool, nodes, NI_SOURCES_JSON_NODES, arena,
+                    NI_SOURCES_ARENA_BYTES);
+
+    /* {"sources": [...]} is the documented shape; a bare array is accepted so
+     * scripts can post the table directly. */
+    const ni_json_value_t *root = ni_json_parse(&pool, body);
+    if (root == NULL) {
+        free(nodes);
+        free(arena);
+        if (err) *err = "body is not valid JSON";
+        return -1;
+    }
+    const ni_json_value_t *arr = root;
+    if (root->type == NI_JSON_OBJECT) {
+        arr = ni_json_get(root, "sources");
+    }
+    if (arr == NULL || arr->type != NI_JSON_ARRAY) {
+        free(nodes);
+        free(arena);
+        if (err) *err = "missing sources array";
+        return -1;
+    }
+
+    /* Rows are staged first: the stored table is only replaced once every row
+     * validated, so a bad edit cannot wipe a working configuration. */
+    ni_source_t staged[NI_MAX_SOURCES];
+    int n = 0;
+    const char *why = NULL;
+    for (const ni_json_value_t *row = arr->first_child; row != NULL;
+         row = row->next_sibling, n++) {
+        if (row->type != NI_JSON_OBJECT) {
+            why = "row is not an object";
+            break;
+        }
+        if (n >= NI_MAX_SOURCES) {
+            why = "too many sources";
+            break;
+        }
+        const uint16_t fallback = ni_store_source_next_id();
+        parse_row(row, &staged[n], fallback ? fallback : (uint16_t)(n + 1));
+        ni_source_sanitize(&staged[n]);
+        why = ni_source_validate(&staged[n]);
+        if (why != NULL) {
+            break;
+        }
+    }
+    free(nodes);
+    free(arena);
+    if (why != NULL) {
+        if (err) *err = why;
+        return -1;
+    }
+
+    const int stored = ni_store_sources_replace(staged, n);
+    if (stored < 0) {
+        if (err) *err = "duplicate source id";
+        return -1;
+    }
+    if (!ni_store_flush()) {
+        if (err) *err = "failed to write storage";
+        return -1;
+    }
+    if (err) {
+        *err = NULL;
+    }
+    return stored;
+}
+
+int ni_source_summary_json(const ni_source_t *s, char *out, size_t cap)
+{
+    if (s == NULL || out == NULL) {
+        return -1;
+    }
+    const int n = snprintf(out, cap,
+                           "{\"source_id\":%u,\"name\":\"%s\",\"status\":\"%s\","
+                           "\"http_status\":%lu,\"nodes_last\":%lu,\"error\":\"%s\"}",
+                           (unsigned)s->source_id, s->name,
+                           ni_src_status_name(s->status),
+                           (unsigned long)s->http_status,
+                           (unsigned long)s->nodes_last, s->error);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return n;
+}

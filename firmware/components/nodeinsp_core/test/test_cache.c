@@ -1,0 +1,269 @@
+/* Host tests for the on-flash record formats (stage 2, p2_store). */
+#include <stdio.h>
+#include <string.h>
+
+#include "ni_test.h"
+#include "nodeinsp/cache.h"
+#include "nodeinsp/subparse.h"
+
+static void test_escape_roundtrip(void)
+{
+    char enc[128];
+    char dec[128];
+    /* "plain\tname\" -> 13 bytes once expanded to escapes:
+     * p-l-a-i-n \t n-a-m-e \ \ */
+    NI_CHECK(ni_cache_escape("plain\tname\\", enc, sizeof(enc)) == 13);
+    NI_CHECK_STR_EQ(enc, "plain\\tname\\\\");
+    NI_CHECK(ni_cache_unescape(enc, strlen(enc), dec, sizeof(dec)) == 11);
+    NI_CHECK_STR_EQ(dec, "plain\tname\\");
+}
+
+static void test_escape_rejects(void)
+{
+    char out[8];
+    /* Too small: nothing partial is reported. */
+    NI_CHECK(ni_cache_escape("abcdefgh", out, sizeof(out)) == -1);
+    /* Dangling backslash and unknown escape are errors. */
+    NI_CHECK(ni_cache_unescape("abc\\", 4, out, sizeof(out)) == -1);
+    NI_CHECK(ni_cache_unescape("a\\q", 3, out, sizeof(out)) == -1);
+    /* Capacity is honoured. */
+    char small[4];
+    NI_CHECK(ni_cache_unescape("abcd", 4, small, sizeof(small)) == -1);
+}
+
+static void test_header(void)
+{
+    char h[64];
+    const int n = ni_cache_header(h, sizeof(h), NI_CACHE_TAG_NODES, NULL);
+    NI_CHECK(n == (int)strlen("ninod 1"));
+    NI_CHECK(ni_cache_header_ok(h, (size_t)n, NI_CACHE_TAG_NODES));
+    /* A different tag, a different version, or a short/garbage line is refused:
+     * a foreign file must never be parsed as nodes. */
+    NI_CHECK(!ni_cache_header_ok(h, (size_t)n, NI_CACHE_TAG_SOURCES));
+    NI_CHECK(!ni_cache_header_ok("ninod 2", 7, NI_CACHE_TAG_NODES));
+    NI_CHECK(!ni_cache_header_ok("ninod", 5, NI_CACHE_TAG_NODES));
+    NI_CHECK(!ni_cache_header_ok("ninod 1x", 8, NI_CACHE_TAG_NODES));
+    NI_CHECK(!ni_cache_header_ok("", 0, NI_CACHE_TAG_NODES));
+
+    /* An optional trailer (e.g. a timestamp) is accepted. */
+    char h2[64];
+    const int n2 = ni_cache_header(h2, sizeof(h2), NI_CACHE_TAG_PROGRESS, "1712");
+    NI_CHECK(n2 > 0);
+    NI_CHECK(ni_cache_header_ok(h2, (size_t)n2, NI_CACHE_TAG_PROGRESS));
+}
+
+static void test_source_roundtrip(void)
+{
+    ni_source_t s;
+    ni_source_defaults(&s, 3);
+    strcpy(s.name, "My\tsource");
+    strcpy(s.url, "https://raw.githubusercontent.com/u/r/main/list.txt");
+    s.type = NI_SRC_TYPE_API;
+    s.parser = NI_SUB_FMT_BASE64 + 1;
+    s.priority = 7;
+    s.fetch_interval_s = 1800;
+    s.max_download = 262144;
+    s.batch_size = 200;
+    s.status = NI_SRC_STATUS_NOT_MODIFIED;
+    s.last_fetch = 1700000000u;
+    s.last_modified = 1699999999u;
+    s.content_hash = 0xDEADBEEFu;
+    s.http_status = 304;
+    s.nodes_last = 87;
+    strcpy(s.etag, "W/\"abc\"");
+    strcpy(s.error, "none");
+
+    char line[NI_CACHE_LINE_MAX];
+    const int n = ni_source_encode(&s, line, sizeof(line));
+    NI_CHECK(n > 0);
+    /* The tab inside the name is escaped, so the line still has exactly the
+     * 17 separators of an 18-column record. */
+    unsigned tabs = 0;
+    for (int i = 0; i < n; i++) {
+        if (line[i] == '\t') tabs++;
+    }
+    NI_CHECK(tabs == 17);
+
+    ni_source_t back;
+    NI_CHECK(ni_source_decode(line, (size_t)n, &back));
+    if (n > 0) {
+        NI_CHECK(back.source_id == 3);
+        NI_CHECK(back.enabled == true);
+        NI_CHECK(back.priority == 7);
+        NI_CHECK(back.type == NI_SRC_TYPE_API);
+        NI_CHECK(back.parser == NI_SUB_FMT_BASE64 + 1);
+        NI_CHECK_STR_EQ(back.name, "My\tsource");
+        NI_CHECK_STR_EQ(back.url, s.url);
+        NI_CHECK(back.fetch_interval_s == 1800);
+        NI_CHECK(back.max_download == 262144);
+        NI_CHECK(back.batch_size == 200);
+        NI_CHECK(back.status == NI_SRC_STATUS_NOT_MODIFIED);
+        NI_CHECK(back.last_fetch == 1700000000u);
+        NI_CHECK(back.last_modified == 1699999999u);
+        NI_CHECK(back.content_hash == 0xDEADBEEFu);
+        NI_CHECK(back.http_status == 304);
+        NI_CHECK(back.nodes_last == 87);
+        NI_CHECK_STR_EQ(back.etag, "W/\"abc\"");
+    }
+}
+
+static void test_source_reject_bad(void)
+{
+    ni_source_t s;
+    char line[NI_CACHE_LINE_MAX];
+    /* Trailing columns are mandatory: a truncated line is refused, not
+     * partially applied. */
+    NI_CHECK(ni_source_encode((ni_source_defaults(&s, 1), &s), line, sizeof(line)) > 0);
+    NI_CHECK(!ni_source_decode(line, strlen(line) - 2, &s));
+    NI_CHECK(!ni_source_decode("0\t1\t1\t0\t0\ta\tb\t60\t4096\t0\t0\t0\t0\t0\t0\t0\t\t", 40, &s));
+    NI_CHECK(!ni_source_decode("1\t2\t1\t0\t0\ta\tb\t60\t4096\t0\t0\t0\t0\t0\t0\t0\t\t", strlen("1\t2\t1\t0\t0\ta\tb\t60\t4096\t0\t0\t0\t0\t0\t0\t0\t\t"), &s));
+    NI_CHECK(!ni_source_decode("", 0, &s));
+}
+
+static void test_source_validate(void)
+{
+    ni_source_t s;
+    ni_source_defaults(&s, 1);
+    NI_CHECK(ni_source_validate(&s) != NULL); /* url empty */
+    strcpy(s.url, "ftp://example.com/x");
+    NI_CHECK(ni_source_validate(&s) != NULL); /* not http(s) */
+    strcpy(s.url, "https://example.com/x");
+    NI_CHECK(ni_source_validate(&s) == NULL);
+    s.url[20] = '\0';
+    strcpy(s.url, "https://exa mple.com/x");
+    NI_CHECK(ni_source_validate(&s) != NULL);
+}
+
+static void test_source_sanitize(void)
+{
+    ni_source_t s;
+    ni_source_defaults(&s, 1);
+    s.fetch_interval_s = 5;      /* below the 60 s floor */
+    s.max_download = 10;         /* below 4 KB */
+    s.batch_size = 20;           /* below the per-source minimum */
+    s.type = 99;
+    s.parser = 99;
+    NI_CHECK(ni_source_sanitize(&s) == true);
+    NI_CHECK(s.fetch_interval_s == 60);
+    NI_CHECK(s.max_download == 4096);
+    NI_CHECK(s.batch_size == 0); /* reset to "use the device default" */
+    NI_CHECK(s.type == NI_SRC_TYPE_RAW);
+    NI_CHECK(s.parser == 0);
+    /* Already valid: reports "unchanged". */
+    NI_CHECK(ni_source_sanitize(&s) == false);
+}
+
+static void test_names(void)
+{
+    NI_CHECK_STR_EQ(ni_src_type_name(NI_SRC_TYPE_RAW), "raw");
+    NI_CHECK_STR_EQ(ni_src_type_name(NI_SRC_TYPE_API), "api");
+    NI_CHECK_STR_EQ(ni_src_status_name(NI_SRC_STATUS_NOT_MODIFIED), "not_modified");
+    NI_CHECK_STR_EQ(ni_src_parser_name(0), "auto");
+    NI_CHECK_STR_EQ(ni_src_parser_name(NI_SUB_FMT_YAML + 1), "yaml");
+    NI_CHECK(ni_src_type_parse("repo") == NI_SRC_TYPE_REPO);
+    NI_CHECK(ni_src_type_parse("bogus") == NI_SRC_TYPE_RAW);
+    NI_CHECK(ni_src_type_parse(NULL) == NI_SRC_TYPE_RAW);
+    NI_CHECK(ni_src_parser_parse("base64") == NI_SUB_FMT_BASE64 + 1);
+    NI_CHECK(ni_src_parser_parse("yml") == NI_SUB_FMT_YAML + 1);
+    NI_CHECK(ni_src_parser_parse("nope") == 0);
+}
+
+static void test_known_node_roundtrip(void)
+{
+    ni_known_node_t k;
+    memset(&k, 0, sizeof(k));
+    k.fingerprint = 0x12345678u;
+    k.endpoint = 0xABCDEF01u;
+    k.protocol = 1;
+    k.first_seen = 1700000000u;
+    k.last_seen = 1700000100u;
+    k.last_check = 1700000200u;
+    k.latency_ms = 235;
+    k.success_count = 9;
+    k.fail_count = 2;
+    k.state = 2;
+    k.source_id = 5;
+    k.config_crc = 0xFEEDFACEu;
+
+    char line[NI_CACHE_LINE_MAX];
+    const int n = ni_known_node_encode(&k, line, sizeof(line));
+    NI_CHECK(n > 0);
+    ni_known_node_t back;
+    NI_CHECK(ni_known_node_decode(line, (size_t)n, &back));
+    NI_CHECK(back.fingerprint == k.fingerprint);
+    NI_CHECK(back.endpoint == k.endpoint);
+    NI_CHECK(back.protocol == k.protocol);
+    NI_CHECK(back.first_seen == k.first_seen);
+    NI_CHECK(back.last_check == k.last_check);
+    NI_CHECK(back.latency_ms == k.latency_ms);
+    NI_CHECK(back.success_count == k.success_count);
+    NI_CHECK(back.fail_count == k.fail_count);
+    NI_CHECK(back.state == k.state);
+    NI_CHECK(back.source_id == k.source_id);
+    NI_CHECK(back.config_crc == k.config_crc);
+
+    /* Fingerprint 0 is not a valid identity. */
+    NI_CHECK(!ni_known_node_decode("0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0", 30, &back));
+    /* Overflowing a 16-bit column is refused rather than truncated. */
+    NI_CHECK(!ni_known_node_decode("1\t1\t1\t0\t0\t0\t0\t70000\t0\t0\t1\t0", 33, &back));
+    /* Missing columns. */
+    NI_CHECK(!ni_known_node_decode("1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1", 21, &back));
+}
+
+static void test_seen_roundtrip(void)
+{
+    const char *uri = "vless://11111111-2222-3333-4444-555555555555@h.example:443?x=a\tb";
+    char line[NI_CACHE_LINE_MAX];
+    const int n = ni_seen_encode(0x11223344u, uri, strlen(uri), line, sizeof(line));
+    NI_CHECK(n > 0);
+
+    char buf[256];
+    uint32_t fp = 0;
+    const char *out = NULL;
+    size_t outlen = 0;
+    NI_CHECK(ni_seen_decode(line, (size_t)n, &fp, buf, sizeof(buf), &out, &outlen));
+    NI_CHECK(fp == 0x11223344u);
+    NI_CHECK(outlen == strlen(uri));
+    NI_CHECK(memcmp(out, uri, outlen) == 0);
+
+    /* A line without the separator, or with a non-numeric fingerprint, is bad. */
+    NI_CHECK(!ni_seen_decode("noseparator", 11, &fp, buf, sizeof(buf), &out, &outlen));
+    NI_CHECK(!ni_seen_decode("zz\turi", 6, &fp, buf, sizeof(buf), &out, &outlen));
+    /* Too-small destination buffer: refuse rather than truncate. */
+    NI_CHECK(!ni_seen_decode(line, (size_t)n, &fp, buf, 4, &out, &outlen));
+}
+
+static void test_progress_roundtrip(void)
+{
+    ni_progress_t p = {.source_id = 2, .cursor = 4096, .lines = 120,
+                       .accepted = 98, .finished_at = 1700000500u, .done = 1};
+    char line[NI_CACHE_LINE_MAX];
+    const int n = ni_progress_encode(&p, line, sizeof(line));
+    NI_CHECK(n > 0);
+    ni_progress_t back;
+    NI_CHECK(ni_progress_decode(line, (size_t)n, &back));
+    NI_CHECK(back.source_id == 2);
+    NI_CHECK(back.cursor == 4096);
+    NI_CHECK(back.lines == 120);
+    NI_CHECK(back.accepted == 98);
+    NI_CHECK(back.finished_at == 1700000500u);
+    NI_CHECK(back.done == 1);
+    NI_CHECK(!ni_progress_decode(line, (size_t)n - 2, &back));
+    NI_CHECK(!ni_progress_decode("0\t0\t0\t0\t0\t0", 11, &back));
+}
+
+int main(void)
+{
+    test_escape_roundtrip();
+    test_escape_rejects();
+    test_header();
+    test_source_roundtrip();
+    test_source_reject_bad();
+    test_source_validate();
+    test_source_sanitize();
+    test_names();
+    test_known_node_roundtrip();
+    test_seen_roundtrip();
+    test_progress_roundtrip();
+    return ni_test_summary("test_cache");
+}

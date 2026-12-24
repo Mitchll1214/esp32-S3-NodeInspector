@@ -1,0 +1,278 @@
+#include "ni_wifi.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "ni_config.h"
+
+static const char *TAG = "ni_wifi";
+
+#define NI_SETUP_AP_PREFIX "NodeInspector-"
+/* Reconnect pacing: a wrong password or an out-of-range AP must not retry in a
+ * tight loop (each attempt costs radio time and logs). */
+#define NI_RECONNECT_MIN_MS 2000u
+#define NI_RECONNECT_MAX_MS 30000u
+
+static ni_wifi_state_t s_state = NI_WIFI_OFF;
+static volatile bool s_connected;
+static char s_ip[16] = "0.0.0.0";
+static char s_ap_ssid[33];
+static int8_t s_rssi;
+static bool s_ever_connected;
+static uint32_t s_reconnects;
+static uint32_t s_last_attempt_ms;
+static uint32_t s_backoff_ms = NI_RECONNECT_MIN_MS;
+static bool s_inited;
+
+static esp_netif_t *s_sta;
+static esp_netif_t *s_ap;
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void ip_to_str(const esp_ip4_addr_t *a, char *out, size_t cap)
+{
+    snprintf(out, cap, "%u.%u.%u.%u", (unsigned)(a->addr & 0xff),
+             (unsigned)((a->addr >> 8) & 0xff), (unsigned)((a->addr >> 16) & 0xff),
+             (unsigned)((a->addr >> 24) & 0xff));
+}
+
+/* Driver-driven reconnect, rate limited with exponential back-off. */
+static void schedule_reconnect(void)
+{
+    if (s_state == NI_WIFI_AP_ONLY || !s_inited) {
+        return;
+    }
+    const uint32_t t = now_ms();
+    if (t - s_last_attempt_ms < s_backoff_ms) {
+        return;
+    }
+    s_last_attempt_ms = t;
+    s_reconnects++;
+    if (s_backoff_ms < NI_RECONNECT_MAX_MS) {
+        s_backoff_ms *= 2;
+        if (s_backoff_ms > NI_RECONNECT_MAX_MS) {
+            s_backoff_ms = NI_RECONNECT_MAX_MS;
+        }
+    }
+    esp_wifi_connect();
+}
+
+static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+    if (base == WIFI_EVENT) {
+        switch (id) {
+        case WIFI_EVENT_STA_START:
+            s_state = NI_WIFI_CONNECTING;
+            s_last_attempt_ms = now_ms();
+            esp_wifi_connect();
+            break;
+        case WIFI_EVENT_STA_DISCONNECTED: {
+            s_connected = false;
+            strcpy(s_ip, "0.0.0.0");
+            if (s_state != NI_WIFI_AP_ONLY) {
+                s_state = NI_WIFI_CONNECTING;
+            }
+            /* Do not log the reason code of every attempt: a wrong password
+             * would flood the ring buffer and hide real faults. */
+            schedule_reconnect();
+            break;
+        }
+        default:
+            break;
+        }
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)data;
+        ip_to_str(&ev->ip_info.ip, s_ip, sizeof(s_ip));
+        s_connected = true;
+        s_ever_connected = true;
+        s_backoff_ms = NI_RECONNECT_MIN_MS;
+        s_state = NI_WIFI_CONNECTED;
+        ESP_LOGI(TAG, "station connected, IP %s", s_ip);
+    }
+}
+
+static void start_setup_ap(void)
+{
+    /* A per-device suffix keeps two boards on a desk distinguishable. */
+    uint32_t rnd = (uint32_t)esp_timer_get_time();
+    snprintf(s_ap_ssid, sizeof(s_ap_ssid), NI_SETUP_AP_PREFIX "%04X",
+             (unsigned)(rnd & 0xffffu));
+
+    wifi_config_t ap;
+    memset(&ap, 0, sizeof(ap));
+    size_t n = strnlen(s_ap_ssid, sizeof(ap.ap.ssid) - 1);
+    memcpy(ap.ap.ssid, s_ap_ssid, n);
+    ap.ap.ssid_len = (uint8_t)n;
+    ap.ap.channel = 1;
+    ap.ap.max_connection = 4;
+    ap.ap.authmode = WIFI_AUTH_OPEN;
+
+    /* Keep the station interface alive next to the AP so credentials saved
+     * through the setup page can connect without a reboot. */
+    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK ||
+        esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK) {
+        ESP_LOGE(TAG, "cannot enable setup AP");
+        return;
+    }
+    s_state = NI_WIFI_AP_ONLY;
+    ESP_LOGI(TAG, "no Wi-Fi credentials: setup AP '%s' at 192.168.4.1", s_ap_ssid);
+}
+
+static esp_err_t apply_sta_config(const ni_cfg_t *cfg)
+{
+    wifi_config_t sta;
+    memset(&sta, 0, sizeof(sta));
+    size_t slen = strnlen(cfg->wifi_ssid, sizeof(sta.sta.ssid) - 1);
+    size_t plen = strnlen(cfg->wifi_pass, sizeof(sta.sta.password) - 1);
+    memcpy(sta.sta.ssid, cfg->wifi_ssid, slen);
+    memcpy(sta.sta.password, cfg->wifi_pass, plen);
+    sta.sta.threshold.authmode = plen ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    sta.sta.pmf_cfg.capable = true;
+    sta.sta.pmf_cfg.required = false;
+    return esp_wifi_set_config(WIFI_IF_STA, &sta);
+}
+
+void ni_wifi_start(void)
+{
+    esp_err_t err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "netif init failed: %s", esp_err_to_name(err));
+        return;
+    }
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "event loop init failed: %s", esp_err_to_name(err));
+        return;
+    }
+    if (s_sta == NULL) {
+        s_sta = esp_netif_create_default_wifi_sta();
+    }
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    if (esp_wifi_init(&init_cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "wifi init failed");
+        return;
+    }
+    esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &on_wifi_event,
+                                        NULL, NULL);
+    esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &on_wifi_event,
+                                        NULL, NULL);
+    /* Low latency matters for proxy checks: keep the radio awake. */
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    s_inited = true;
+
+    const ni_cfg_t *cfg = ni_cfg_get();
+    if (cfg->wifi_ssid[0] == '\0') {
+        if (s_ap == NULL) {
+            s_ap = esp_netif_create_default_wifi_ap();
+        }
+        start_setup_ap();
+        esp_wifi_start();
+        return;
+    }
+
+    s_state = NI_WIFI_CONNECTING;
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    apply_sta_config(cfg);
+    esp_wifi_start();
+    /* The SSID is printed so a user can see which network the device picked;
+     * the password never is. */
+    ESP_LOGI(TAG, "connecting to '%s'", cfg->wifi_ssid);
+}
+
+bool ni_wifi_apply_credentials(void)
+{
+    if (!s_inited) {
+        return false;
+    }
+    const ni_cfg_t *cfg = ni_cfg_get();
+    if (cfg->wifi_ssid[0] == '\0') {
+        /* Credentials cleared: back to the setup AP, no station attempts. */
+        s_connected = false;
+        strcpy(s_ip, "0.0.0.0");
+        if (s_ap == NULL) {
+            s_ap = esp_netif_create_default_wifi_ap();
+        }
+        start_setup_ap();
+        return true;
+    }
+
+    if (s_ap != NULL) {
+        esp_wifi_set_mode(WIFI_MODE_STA);
+    }
+    if (apply_sta_config(cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "station config rejected");
+        return false;
+    }
+    s_connected = false;
+    strcpy(s_ip, "0.0.0.0");
+    s_state = NI_WIFI_CONNECTING;
+    s_backoff_ms = NI_RECONNECT_MIN_MS;
+    s_last_attempt_ms = 0;
+    esp_wifi_disconnect();
+    esp_wifi_connect();
+    ESP_LOGI(TAG, "station credentials updated, connecting to '%s'", cfg->wifi_ssid);
+    return true;
+}
+
+ni_wifi_state_t ni_wifi_state(void)
+{
+    return s_state;
+}
+
+const char *ni_wifi_state_name(void)
+{
+    switch (s_state) {
+    case NI_WIFI_OFF: return "off";
+    case NI_WIFI_CONNECTING: return "connecting";
+    case NI_WIFI_CONNECTED: return "connected";
+    case NI_WIFI_AP_ONLY: return "ap";
+    default: return "?";
+    }
+}
+
+bool ni_wifi_is_connected(void)
+{
+    return s_connected;
+}
+
+bool ni_wifi_ever_connected(void)
+{
+    return s_ever_connected;
+}
+
+uint32_t ni_wifi_reconnects(void)
+{
+    return s_reconnects;
+}
+
+const char *ni_wifi_ip(void)
+{
+    return s_ip;
+}
+
+int8_t ni_wifi_rssi(void)
+{
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        s_rssi = ap.rssi;
+    }
+    return s_rssi;
+}
+
+const char *ni_wifi_ap_ssid(void)
+{
+    return s_state == NI_WIFI_AP_ONLY ? s_ap_ssid : "";
+}

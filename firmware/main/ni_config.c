@@ -1,0 +1,283 @@
+/*
+ * Node Inspector — persistent device configuration.
+ *
+ * Stored as one JSON object in NVS (namespace "nicfg", key "config"). The
+ * version tag is checked on load so a blob written by an older firmware is
+ * discarded instead of misread.
+ */
+#include "ni_config.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+
+#include "nodeinsp/cache.h"
+#include "nodeinsp/json.h"
+
+static const char *TAG = "ni_config";
+
+static ni_cfg_t s_cfg;
+
+static void copy_str(char *dst, size_t cap, const char *src)
+{
+    if (cap == 0) {
+        return;
+    }
+    if (src == NULL) {
+        src = "";
+    }
+    size_t n = strnlen(src, cap - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+void ni_cfg_defaults(ni_cfg_t *c)
+{
+    memset(c, 0, sizeof(*c));
+    copy_str(c->device_name, sizeof(c->device_name), "node-inspector");
+    c->batch_size = 100;
+    c->check_concurrency = 1;
+    c->check_timeout_ms = 12000;
+    c->retest_interval_min = 45;
+    c->batch_upload_size = 20;
+    c->max_retry = 2;
+    c->retest_on_fail = true;
+    c->sync_interval_s = 300;
+}
+
+/* Clamp one unsigned value and report whether it moved. */
+static bool clamp_u16(uint16_t *v, uint32_t lo, uint32_t hi)
+{
+    if (*v < lo) {
+        *v = (uint16_t)lo;
+        return true;
+    }
+    if (*v > hi) {
+        *v = (uint16_t)hi;
+        return true;
+    }
+    return false;
+}
+
+bool ni_cfg_sanitize(ni_cfg_t *c)
+{
+    bool changed = false;
+    if (c == NULL) {
+        return false;
+    }
+    /* Force termination of every fixed-size string field. */
+    c->device_name[sizeof(c->device_name) - 1] = '\0';
+    c->wifi_ssid[sizeof(c->wifi_ssid) - 1] = '\0';
+    c->wifi_pass[sizeof(c->wifi_pass) - 1] = '\0';
+    c->admin_pass[sizeof(c->admin_pass) - 1] = '\0';
+    c->api_base_url[sizeof(c->api_base_url) - 1] = '\0';
+    c->api_token[sizeof(c->api_token) - 1] = '\0';
+
+    if (c->device_name[0] == '\0') {
+        copy_str(c->device_name, sizeof(c->device_name), "node-inspector");
+        changed = true;
+    }
+    changed |= clamp_u16(&c->batch_size, NI_BATCH_MIN, NI_BATCH_MAX);
+    changed |= clamp_u16(&c->check_concurrency, NI_CONCURRENCY_MIN, NI_CONCURRENCY_MAX);
+    changed |= clamp_u16(&c->check_timeout_ms, NI_TIMEOUT_MIN_MS, NI_TIMEOUT_MAX_MS);
+    changed |= clamp_u16(&c->retest_interval_min, NI_RETEST_MIN, NI_RETEST_MAX);
+    changed |= clamp_u16(&c->batch_upload_size, NI_UPLOAD_MIN, NI_UPLOAD_MAX);
+    if (c->max_retry > 5) {
+        c->max_retry = 5;
+        changed = true;
+    }
+    if (c->sync_interval_s < NI_SYNC_MIN) {
+        c->sync_interval_s = NI_SYNC_MIN;
+        changed = true;
+    }
+    if (c->sync_interval_s > NI_SYNC_MAX) {
+        c->sync_interval_s = NI_SYNC_MAX;
+        changed = true;
+    }
+    return changed;
+}
+
+const char *ni_cfg_validate(const ni_cfg_t *c)
+{
+    if (c == NULL) {
+        return "config is null";
+    }
+    /* Length checks are implicit: the parser never writes past the fields. */
+    if (c->batch_size < NI_BATCH_MIN || c->batch_size > NI_BATCH_MAX) {
+        return "batch_size must be 50..500";
+    }
+    if (c->check_concurrency < NI_CONCURRENCY_MIN ||
+        c->check_concurrency > NI_CONCURRENCY_MAX) {
+        return "check_concurrency must be 1 or 2";
+    }
+    if (c->check_timeout_ms < NI_TIMEOUT_MIN_MS ||
+        c->check_timeout_ms > NI_TIMEOUT_MAX_MS) {
+        return "check_timeout_ms must be 3000..30000";
+    }
+    if (c->retest_interval_min < NI_RETEST_MIN ||
+        c->retest_interval_min > NI_RETEST_MAX) {
+        return "retest_interval_min must be 5..1440";
+    }
+    if (c->batch_upload_size < NI_UPLOAD_MIN ||
+        c->batch_upload_size > NI_UPLOAD_MAX) {
+        return "batch_upload_size must be 1..100";
+    }
+    if (c->sync_interval_s < NI_SYNC_MIN || c->sync_interval_s > NI_SYNC_MAX) {
+        return "sync_interval_s must be 30..86400";
+    }
+    if (c->api_base_url[0] != '\0' &&
+        !(strncmp(c->api_base_url, "http://", 7) == 0 ||
+          strncmp(c->api_base_url, "https://", 8) == 0)) {
+        return "api_base_url must start with http:// or https://";
+    }
+    return NULL;
+}
+
+const ni_cfg_t *ni_cfg_get(void)
+{
+    return &s_cfg;
+}
+
+ni_cfg_t *ni_cfg_mut(void)
+{
+    return &s_cfg;
+}
+
+static bool cfg_to_json(const ni_cfg_t *c, char *out, size_t cap)
+{
+    /* Keys match the field names so the web UI can round-trip the object. */
+    int n = snprintf(
+        out, cap,
+        "{\"v\":%d,\"device_name\":\"%s\",\"wifi_ssid\":\"%s\","
+        "\"wifi_pass\":\"%s\",\"admin_pass\":\"%s\",\"batch_size\":%u,"
+        "\"check_concurrency\":%u,\"check_timeout_ms\":%u,"
+        "\"retest_interval_min\":%u,\"batch_upload_size\":%u,"
+        "\"max_retry\":%u,\"retest_on_fail\":%s,"
+        "\"api_base_url\":\"%s\",\"api_token\":\"%s\",\"sync_interval_s\":%lu}",
+        NI_CFG_VERSION, c->device_name, c->wifi_ssid, c->wifi_pass,
+        c->admin_pass, (unsigned)c->batch_size, (unsigned)c->check_concurrency,
+        (unsigned)c->check_timeout_ms, (unsigned)c->retest_interval_min,
+        (unsigned)c->batch_upload_size, (unsigned)c->max_retry,
+        c->retest_on_fail ? "true" : "false", c->api_base_url, c->api_token,
+        (unsigned long)c->sync_interval_s);
+    if (n < 0 || (size_t)n >= cap) {
+        return false;
+    }
+    /* The strings are not escaped; a quote or backslash in a field would break
+     * the JSON on reload, so cfg_strings_safe() rejects them before saving. */
+    return true;
+}
+
+/* Reject quotes/backslashes in stored strings: the JSON writer is minimal and
+ * does not escape, so a field containing them would corrupt the blob. */
+static bool cfg_strings_safe(const ni_cfg_t *c)
+{
+    const char *fields[] = {c->device_name, c->wifi_ssid, c->wifi_pass,
+                            c->admin_pass, c->api_base_url, c->api_token};
+    for (size_t f = 0; f < sizeof(fields) / sizeof(fields[0]); f++) {
+        for (const char *p = fields[f]; *p; p++) {
+            if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void cfg_from_json(ni_cfg_t *c, const ni_json_value_t *root)
+{
+    const ni_json_value_t *v = ni_json_get(root, "v");
+    if (v == NULL || v->type != NI_JSON_NUMBER ||
+        (int)v->number != NI_CFG_VERSION) {
+        ESP_LOGW(TAG, "stored config version mismatch, using defaults");
+        return;
+    }
+    copy_str(c->device_name, sizeof(c->device_name),
+             ni_json_get_str(root, "device_name", c->device_name));
+    copy_str(c->wifi_ssid, sizeof(c->wifi_ssid),
+             ni_json_get_str(root, "wifi_ssid", c->wifi_ssid));
+    copy_str(c->wifi_pass, sizeof(c->wifi_pass),
+             ni_json_get_str(root, "wifi_pass", c->wifi_pass));
+    copy_str(c->admin_pass, sizeof(c->admin_pass),
+             ni_json_get_str(root, "admin_pass", c->admin_pass));
+    copy_str(c->api_base_url, sizeof(c->api_base_url),
+             ni_json_get_str(root, "api_base_url", c->api_base_url));
+    copy_str(c->api_token, sizeof(c->api_token),
+             ni_json_get_str(root, "api_token", c->api_token));
+
+    c->batch_size = (uint16_t)ni_json_get_int(root, "batch_size", c->batch_size);
+    c->check_concurrency =
+        (uint16_t)ni_json_get_int(root, "check_concurrency", c->check_concurrency);
+    c->check_timeout_ms =
+        (uint16_t)ni_json_get_int(root, "check_timeout_ms", c->check_timeout_ms);
+    c->retest_interval_min = (uint16_t)ni_json_get_int(
+        root, "retest_interval_min", c->retest_interval_min);
+    c->batch_upload_size =
+        (uint16_t)ni_json_get_int(root, "batch_upload_size", c->batch_upload_size);
+    c->max_retry = (uint16_t)ni_json_get_int(root, "max_retry", c->max_retry);
+    c->retest_on_fail = ni_json_get_bool(root, "retest_on_fail", c->retest_on_fail);
+    c->sync_interval_s =
+        (uint32_t)ni_json_get_int(root, "sync_interval_s", (long)c->sync_interval_s);
+}
+
+void ni_cfg_load(void)
+{
+    ni_cfg_defaults(&s_cfg);
+    nvs_handle_t h;
+    if (nvs_open(NI_CFG_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    char buf[1024];
+    size_t len = sizeof(buf);
+    esp_err_t err = nvs_get_str(h, NI_CFG_KEY, buf, &len);
+    nvs_close(h);
+    if (err != ESP_OK || len > sizeof(buf)) {
+        return;
+    }
+    ni_json_buf_t *bufp = (ni_json_buf_t *)malloc(sizeof(*bufp));
+    if (bufp == NULL) {
+        return;
+    }
+    ni_json_init(bufp);
+    const ni_json_value_t *root = ni_json_parse(&bufp->pool, buf);
+    if (root != NULL) {
+        cfg_from_json(&s_cfg, root);
+    }
+    free(bufp);
+    if (ni_cfg_sanitize(&s_cfg)) {
+        ESP_LOGW(TAG, "stored config was clamped to valid ranges");
+    }
+}
+
+bool ni_cfg_save(const ni_cfg_t *c)
+{
+    if (c == NULL || !cfg_strings_safe(c)) {
+        ESP_LOGE(TAG, "refusing to save config with unsafe characters");
+        return false;
+    }
+    char buf[1024];
+    if (!cfg_to_json(c, buf, sizeof(buf))) {
+        ESP_LOGE(TAG, "config too large to serialize");
+        return false;
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NI_CFG_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_open failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    err = nvs_set_str(h, NI_CFG_KEY, buf);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "config save failed: %s", esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}

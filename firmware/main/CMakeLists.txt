@@ -1,0 +1,34 @@
+# Node Inspector firmware: ESP-IDF device layer (Wi-Fi, HTTP, state runner).
+# The pure-C core lives in components/nodeinsp_core and is host-testable.
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "ni_config.c"
+        "ni_hwinfo.c"
+        "ni_state.c"
+        "ni_wifi.c"
+        "ni_web.c"
+        "ni_http_client.c"
+        "ni_store.c"
+        "ni_sources_api.c"
+        "ni_collector.c"
+        "ni_fetch.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nodeinsp_core
+        esp_wifi
+        esp_http_server
+        esp_http_client
+        esp_netif
+        esp_event
+        nvs_flash
+        esp_timer
+        app_update
+        joltwallet__littlefs
+    PRIV_REQUIRES
+        heap
+        esp_driver_uart
+        driver
+)
+
+target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Wno-unused-parameter)

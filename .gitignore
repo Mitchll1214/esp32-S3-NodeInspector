@@ -1,0 +1,22 @@
+# ESP-IDF build output
+firmware/build/
+build/
+*.bin
+*.elf
+*.map
+sdkconfig
+sdkconfig.old
+dependencies.lock
+managed_components/
+
+# Host test objects (tools/host_test.sh writes to $TMPDIR, but be safe)
+*.o
+*.exe
+*.out
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/

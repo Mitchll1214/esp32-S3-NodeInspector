@@ -1,0 +1,666 @@
+#include "nodeinsp/cache.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nodeinsp/node.h"
+#include "nodeinsp/subparse.h"
+
+/* ------------------------------------------------------------------------- */
+/* names                                                                      */
+/* ------------------------------------------------------------------------- */
+
+const char *ni_src_type_name(uint8_t t)
+{
+    switch (t) {
+    case NI_SRC_TYPE_REPO: return "repo";
+    case NI_SRC_TYPE_API: return "api";
+    case NI_SRC_TYPE_HTTP: return "http";
+    case NI_SRC_TYPE_RAW:
+    default: return "raw";
+    }
+}
+
+const char *ni_src_status_name(uint8_t s)
+{
+    switch (s) {
+    case NI_SRC_STATUS_OK: return "ok";
+    case NI_SRC_STATUS_NOT_MODIFIED: return "not_modified";
+    case NI_SRC_STATUS_HTTP_ERROR: return "http_error";
+    case NI_SRC_STATUS_NETWORK_ERROR: return "network_error";
+    case NI_SRC_STATUS_TLS_ERROR: return "tls_error";
+    case NI_SRC_STATUS_TOO_LARGE: return "too_large";
+    case NI_SRC_STATUS_PARSE_ERROR: return "parse_error";
+    case NI_SRC_STATUS_EMPTY: return "empty";
+    case NI_SRC_STATUS_NEW:
+    default: return "new";
+    }
+}
+
+const char *ni_src_parser_name(uint8_t p)
+{
+    /* p is ni_sub_format_t + 1; 0 means "let the sniffer decide". */
+    return ni_sub_format_name((ni_sub_format_t)(p == 0 ? 0 : p - 1));
+}
+
+uint8_t ni_src_type_parse(const char *s)
+{
+    if (s == NULL) {
+        return NI_SRC_TYPE_RAW;
+    }
+    if (strcmp(s, "repo") == 0) return NI_SRC_TYPE_REPO;
+    if (strcmp(s, "api") == 0) return NI_SRC_TYPE_API;
+    if (strcmp(s, "http") == 0) return NI_SRC_TYPE_HTTP;
+    return NI_SRC_TYPE_RAW;
+}
+
+uint8_t ni_src_parser_parse(const char *s)
+{
+    if (s == NULL || s[0] == '\0' || strcmp(s, "auto") == 0) {
+        return 0;
+    }
+    if (strcmp(s, "txt") == 0 || strcmp(s, "list") == 0) return NI_SUB_FMT_TXT + 1;
+    if (strcmp(s, "base64") == 0 || strcmp(s, "b64") == 0) return NI_SUB_FMT_BASE64 + 1;
+    if (strcmp(s, "json") == 0) return NI_SUB_FMT_JSON + 1;
+    if (strcmp(s, "yaml") == 0 || strcmp(s, "yml") == 0) return NI_SUB_FMT_YAML + 1;
+    return 0;
+}
+
+void ni_source_defaults(ni_source_t *s, uint16_t id)
+{
+    memset(s, 0, sizeof(*s));
+    s->source_id = id;
+    s->enabled = true;
+    s->priority = 100;
+    s->type = NI_SRC_TYPE_RAW;
+    s->parser = 0;
+    s->fetch_interval_s = 3600;
+    s->max_download = 512u * 1024u;
+    s->batch_size = 0;
+    s->status = NI_SRC_STATUS_NEW;
+}
+
+/* ------------------------------------------------------------------------- */
+/* validation                                                                 */
+/* ------------------------------------------------------------------------- */
+
+static bool is_http_url(const char *u)
+{
+    return strncmp(u, "https://", 8) == 0 || strncmp(u, "http://", 7) == 0;
+}
+
+bool ni_source_sanitize(ni_source_t *s)
+{
+    if (s == NULL) {
+        return false;
+    }
+    bool changed = false;
+    char *fixed[] = {s->name, s->url, s->etag, s->error};
+    const size_t caps[] = {sizeof(s->name), sizeof(s->url), sizeof(s->etag),
+                           sizeof(s->error)};
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+        size_t n = strnlen(fixed[i], caps[i]);
+        if (n == caps[i]) {
+            fixed[i][caps[i] - 1] = '\0';
+            changed = true;
+        }
+    }
+    if (s->type > NI_SRC_TYPE_HTTP) {
+        s->type = NI_SRC_TYPE_RAW;
+        changed = true;
+    }
+    if (s->parser > NI_SUB_FMT_YAML + 1) {
+        s->parser = 0;
+        changed = true;
+    }
+    /* 60 s .. 7 days: a shorter interval would hammer GitHub's rate limit. */
+    if (s->fetch_interval_s < 60) {
+        s->fetch_interval_s = 60;
+        changed = true;
+    } else if (s->fetch_interval_s > 7u * 24u * 3600u) {
+        s->fetch_interval_s = 7u * 24u * 3600u;
+        changed = true;
+    }
+    /* 4 KB .. 4 MB: a subscription larger than this does not fit the parser. */
+    if (s->max_download < 4096) {
+        s->max_download = 4096;
+        changed = true;
+    } else if (s->max_download > 4u * 1024u * 1024u) {
+        s->max_download = 4u * 1024u * 1024u;
+        changed = true;
+    }
+    if (s->batch_size != 0 &&
+        (s->batch_size < NI_BATCH_MIN || s->batch_size > NI_BATCH_MAX)) {
+        s->batch_size = 0;
+        changed = true;
+    }
+    if (s->source_id == 0) {
+        s->source_id = 1;
+        changed = true;
+    }
+    return changed;
+}
+
+const char *ni_source_validate(const ni_source_t *s)
+{
+    if (s == NULL) {
+        return "missing";
+    }
+    if (s->source_id == 0) {
+        return "id";
+    }
+    if (s->url[0] == '\0') {
+        return "url empty";
+    }
+    if (!is_http_url(s->url)) {
+        return "url must be http(s)";
+    }
+    for (const char *p = s->url; *p; p++) {
+        if ((unsigned char)*p <= 0x20) {
+            return "url has control chars";
+        }
+    }
+    if (s->max_download < 4096) {
+        return "max_download too small";
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------------- */
+/* escaping                                                                   */
+/* ------------------------------------------------------------------------- */
+
+int ni_cache_escape(const char *in, char *out, size_t cap)
+{
+    if (in == NULL || out == NULL || cap == 0) {
+        return -1;
+    }
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        const char c = *p;
+        const char *rep = NULL;
+        switch (c) {
+        case '\\': rep = "\\\\"; break;
+        case '\t': rep = "\\t"; break;
+        case '\n': rep = "\\n"; break;
+        case '\r': rep = "\\r"; break;
+        default: break;
+        }
+        const size_t need = rep ? 2u : 1u;
+        if (o + need + 1 > cap) {
+            return -1;
+        }
+        if (rep) {
+            out[o++] = rep[0];
+            out[o++] = rep[1];
+        } else {
+            out[o++] = c;
+        }
+    }
+    out[o] = '\0';
+    return (int)o;
+}
+
+int ni_cache_unescape(const char *in, size_t in_len, char *out, size_t cap)
+{
+    if (in == NULL || out == NULL || cap == 0) {
+        return -1;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < in_len; i++) {
+        char c = in[i];
+        if (c == '\\' && i + 1 < in_len) {
+            const char e = in[++i];
+            switch (e) {
+            case '\\': c = '\\'; break;
+            case 't': c = '\t'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            default: return -1; /* unknown escape: reject, do not guess */
+            }
+        } else if (c == '\\') {
+            return -1; /* dangling backslash */
+        }
+        if (o + 1 >= cap) {
+            return -1;
+        }
+        out[o++] = c;
+    }
+    out[o] = '\0';
+    return (int)o;
+}
+
+/* ------------------------------------------------------------------------- */
+/* header                                                                     */
+/* ------------------------------------------------------------------------- */
+
+int ni_cache_header(char *out, size_t cap, const char *tag, const char *extra)
+{
+    if (out == NULL || cap == 0 || tag == NULL) {
+        return -1;
+    }
+    int n;
+    if (extra != NULL && extra[0] != '\0') {
+        n = snprintf(out, cap, "%s %u %s", tag, NI_CACHE_VERSION, extra);
+    } else {
+        n = snprintf(out, cap, "%s %u", tag, NI_CACHE_VERSION);
+    }
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return n;
+}
+
+bool ni_cache_header_ok(const char *line, size_t len, const char *tag)
+{
+    if (line == NULL || tag == NULL) {
+        return false;
+    }
+    const size_t taglen = strlen(tag);
+    if (len <= taglen || memcmp(line, tag, taglen) != 0 || line[taglen] != ' ') {
+        return false;
+    }
+    /* Parse the version by hand: no need for strtoul on a bounded slice. */
+    size_t i = taglen + 1;
+    unsigned v = 0;
+    size_t digits = 0;
+    while (i < len && line[i] >= '0' && line[i] <= '9') {
+        v = v * 10 + (unsigned)(line[i] - '0');
+        i++;
+        digits++;
+        if (digits > 4) {
+            return false;
+        }
+    }
+    if (digits == 0 || (i < len && line[i] != ' ')) {
+        return false;
+    }
+    return v == NI_CACHE_VERSION;
+}
+
+/* ------------------------------------------------------------------------- */
+/* field cursor: splits a line on tabs                                       */
+/* ------------------------------------------------------------------------- */
+
+typedef struct {
+    const char *p;
+    size_t left;
+} cur_t;
+
+/* Returns the next raw (still escaped) field. */
+static bool cur_next(cur_t *c, const char **f, size_t *flen)
+{
+    if (c->left == 0) {
+        return false;
+    }
+    const char *tab = memchr(c->p, '\t', c->left);
+    if (tab == NULL) {
+        *f = c->p;
+        *flen = c->left;
+        c->p += c->left;
+        c->left = 0;
+        return true;
+    }
+    *f = c->p;
+    *flen = (size_t)(tab - c->p);
+    c->left -= *flen + 1;
+    c->p = tab + 1;
+    return true;
+}
+
+static bool cur_str(cur_t *c, char *out, size_t cap)
+{
+    const char *f;
+    size_t flen;
+    if (!cur_next(c, &f, &flen)) {
+        return false;
+    }
+    return ni_cache_unescape(f, flen, out, cap) >= 0;
+}
+
+static bool cur_u32(cur_t *c, uint32_t *out)
+{
+    const char *f;
+    size_t flen;
+    if (!cur_next(c, &f, &flen) || flen == 0 || flen > 10) {
+        return false;
+    }
+    uint32_t v = 0;
+    for (size_t i = 0; i < flen; i++) {
+        if (f[i] < '0' || f[i] > '9') {
+            return false;
+        }
+        v = v * 10u + (uint32_t)(f[i] - '0');
+    }
+    *out = v;
+    return true;
+}
+
+static bool cur_u16(cur_t *c, uint16_t *out)
+{
+    uint32_t v;
+    if (!cur_u32(c, &v) || v > 0xFFFFu) {
+        return false;
+    }
+    *out = (uint16_t)v;
+    return true;
+}
+
+static bool cur_u8(cur_t *c, uint8_t *out)
+{
+    uint32_t v;
+    if (!cur_u32(c, &v) || v > 0xFFu) {
+        return false;
+    }
+    *out = (uint8_t)v;
+    return true;
+}
+
+static bool cur_bool(cur_t *c, bool *out)
+{
+    uint32_t v;
+    if (!cur_u32(c, &v) || v > 1u) {
+        return false;
+    }
+    *out = (v == 1u);
+    return true;
+}
+
+static bool cur_end(cur_t *c)
+{
+    return c->left == 0;
+}
+
+/* Appends "encoded-field" and the tab before it. Returns the new offset or -1. */
+static int put_str(char *out, size_t cap, size_t o, const char *val)
+{
+    if (o + 1 >= cap) {
+        return -1;
+    }
+    out[o++] = '\t';
+    const int n = ni_cache_escape(val, out + o, cap - o);
+    if (n < 0) {
+        return -1;
+    }
+    return (int)(o + (size_t)n);
+}
+
+static int put_u32(char *out, size_t cap, size_t o, uint32_t v)
+{
+    const int n = snprintf(out + o, cap - o, "\t%lu", (unsigned long)v);
+    if (n < 0 || (size_t)n >= cap - o) {
+        return -1;
+    }
+    return (int)(o + (size_t)n);
+}
+
+/* ------------------------------------------------------------------------- */
+/* sources.dat                                                                */
+/* ------------------------------------------------------------------------- */
+/* Order: id enabled priority type parser name url fetch_interval max_download
+ *        batch_size status last_fetch last_modified content_hash http_status
+ *        nodes_last etag error                                       (19 cols) */
+
+int ni_source_encode(const ni_source_t *s, char *out, size_t cap)
+{
+    if (s == NULL || out == NULL || cap == 0) {
+        return -1;
+    }
+    int o = snprintf(out, cap, "%u\t%u\t%u\t%u\t%u", (unsigned)s->source_id,
+                     s->enabled ? 1u : 0u, (unsigned)s->priority,
+                     (unsigned)s->type, (unsigned)s->parser);
+    if (o < 0 || (size_t)o >= cap) {
+        return -1;
+    }
+    size_t pos = (size_t)o;
+    const char *strings[] = {s->name, s->url, s->etag, s->error};
+    /* name, url come before the numeric block; etag/error after it. */
+    pos = (size_t)put_str(out, cap, pos, strings[0]);
+    if (pos == (size_t)-1) return -1;
+    pos = (size_t)put_str(out, cap, pos, strings[1]);
+    if (pos == (size_t)-1) return -1;
+    const uint32_t nums[] = {s->fetch_interval_s, s->max_download, s->batch_size,
+                             s->status, s->last_fetch, s->last_modified,
+                             s->content_hash, s->http_status, s->nodes_last};
+    for (size_t i = 0; i < sizeof(nums) / sizeof(nums[0]); i++) {
+        pos = (size_t)put_u32(out, cap, pos, nums[i]);
+        if (pos == (size_t)-1) return -1;
+    }
+    pos = (size_t)put_str(out, cap, pos, s->etag);
+    if (pos == (size_t)-1) return -1;
+    pos = (size_t)put_str(out, cap, pos, s->error);
+    if (pos == (size_t)-1) return -1;
+    return (int)pos;
+}
+
+bool ni_source_decode(const char *line, size_t len, ni_source_t *out)
+{
+    if (line == NULL || out == NULL) {
+        return false;
+    }
+    ni_source_t s;
+    memset(&s, 0, sizeof(s));
+    cur_t c = {line, len};
+    uint16_t id;
+    uint32_t interval, maxdl, batch, status, last_fetch, last_mod, hash, http,
+        nodes;
+    if (!cur_u16(&c, &id) || id == 0) return false;
+    if (!cur_bool(&c, &s.enabled)) return false;
+    if (!cur_u8(&c, &s.priority)) return false;
+    if (!cur_u8(&c, &s.type) || s.type > NI_SRC_TYPE_HTTP) return false;
+    if (!cur_u8(&c, &s.parser) || s.parser > NI_SUB_FMT_YAML + 1) return false;
+    if (!cur_str(&c, s.name, sizeof(s.name))) return false;
+    if (!cur_str(&c, s.url, sizeof(s.url))) return false;
+    if (!cur_u32(&c, &interval)) return false;
+    if (!cur_u32(&c, &maxdl)) return false;
+    if (!cur_u32(&c, &batch)) return false;
+    if (!cur_u32(&c, &status) || status > NI_SRC_STATUS_EMPTY) return false;
+    if (!cur_u32(&c, &last_fetch)) return false;
+    if (!cur_u32(&c, &last_mod)) return false;
+    if (!cur_u32(&c, &hash)) return false;
+    if (!cur_u32(&c, &http)) return false;
+    if (!cur_u32(&c, &nodes)) return false;
+    if (!cur_str(&c, s.etag, sizeof(s.etag))) return false;
+    if (!cur_str(&c, s.error, sizeof(s.error))) return false;
+    if (!cur_end(&c)) return false;
+    if (batch > 0xFFFFu) return false;
+    s.source_id = id;
+    s.fetch_interval_s = interval;
+    s.max_download = maxdl;
+    s.batch_size = (uint16_t)batch;
+    s.status = (uint8_t)status;
+    s.last_fetch = last_fetch;
+    s.last_modified = last_mod;
+    s.content_hash = hash;
+    s.http_status = http;
+    s.nodes_last = nodes;
+    *out = s;
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* nodes.dat                                                                  */
+/* ------------------------------------------------------------------------- */
+/* Order: fingerprint endpoint protocol first_seen last_seen last_check
+ *        latency success fail state source_id config_crc           (11 cols) */
+
+int ni_known_node_encode(const ni_known_node_t *k, char *out, size_t cap)
+{
+    if (k == NULL || out == NULL || cap == 0) {
+        return -1;
+    }
+    const uint32_t nums[] = {k->fingerprint, k->endpoint, k->protocol,
+                             k->first_seen, k->last_seen, k->last_check,
+                             k->latency_ms, k->success_count, k->fail_count,
+                             k->state, k->source_id, k->config_crc};
+    int o = snprintf(out, cap, "%lu", (unsigned long)nums[0]);
+    if (o < 0 || (size_t)o >= cap) {
+        return -1;
+    }
+    size_t pos = (size_t)o;
+    for (size_t i = 1; i < sizeof(nums) / sizeof(nums[0]); i++) {
+        pos = (size_t)put_u32(out, cap, pos, nums[i]);
+        if (pos == (size_t)-1) {
+            return -1;
+        }
+    }
+    return (int)pos;
+}
+
+bool ni_known_node_decode(const char *line, size_t len, ni_known_node_t *out)
+{
+    if (line == NULL || out == NULL) {
+        return false;
+    }
+    cur_t c = {line, len};
+    ni_known_node_t k;
+    memset(&k, 0, sizeof(k));
+    uint32_t fp, ep, proto, first, last, check, lat, ok, fail, st, src, crc;
+    if (!cur_u32(&c, &fp) || fp == 0) return false;
+    if (!cur_u32(&c, &ep)) return false;
+    if (!cur_u32(&c, &proto) || proto > 0xFF) return false;
+    if (!cur_u32(&c, &first)) return false;
+    if (!cur_u32(&c, &last)) return false;
+    if (!cur_u32(&c, &check)) return false;
+    if (!cur_u32(&c, &lat)) return false;
+    if (!cur_u32(&c, &ok) || ok > 0xFFFF) return false;
+    if (!cur_u32(&c, &fail) || fail > 0xFFFF) return false;
+    if (!cur_u32(&c, &st) || st > 0xFF) return false;
+    if (!cur_u32(&c, &src) || src > 0xFFFF) return false;
+    if (!cur_u32(&c, &crc)) return false;
+    if (!cur_end(&c)) return false;
+    k.fingerprint = fp;
+    k.endpoint = ep;
+    k.protocol = (uint8_t)proto;
+    k.first_seen = first;
+    k.last_seen = last;
+    k.last_check = check;
+    k.latency_ms = lat;
+    k.success_count = (uint16_t)ok;
+    k.fail_count = (uint16_t)fail;
+    k.state = (uint8_t)st;
+    k.source_id = (uint16_t)src;
+    k.config_crc = crc;
+    *out = k;
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* seen.dat                                                                   */
+/* ------------------------------------------------------------------------- */
+/* Order: fingerprint uri                                                     */
+
+int ni_seen_encode(uint32_t fingerprint, const char *uri, size_t uri_len,
+                   char *out, size_t cap)
+{
+    if (out == NULL || (uri == NULL && uri_len > 0)) {
+        return -1;
+    }
+    int o = snprintf(out, cap, "%lu\t", (unsigned long)fingerprint);
+    if (o < 0 || (size_t)o >= cap) {
+        return -1;
+    }
+    size_t pos = (size_t)o;
+    for (size_t i = 0; i < uri_len; i++) {
+        const char c = uri[i];
+        const char *rep = (c == '\\') ? "\\\\"
+                          : (c == '\t') ? "\\t"
+                          : (c == '\n') ? "\\n"
+                          : (c == '\r') ? "\\r"
+                                        : NULL;
+        const size_t need = rep ? 2u : 1u;
+        if (pos + need + 1 > cap) {
+            return -1;
+        }
+        if (rep) {
+            out[pos++] = rep[0];
+            out[pos++] = rep[1];
+        } else {
+            out[pos++] = c;
+        }
+    }
+    out[pos] = '\0';
+    return (int)pos;
+}
+
+bool ni_seen_decode(const char *line, size_t len, uint32_t *fingerprint,
+                    char *buf, size_t cap, const char **uri, size_t *uri_len)
+{
+    if (line == NULL || buf == NULL || cap == 0) {
+        return false;
+    }
+    const char *tab = memchr(line, '\t', len);
+    if (tab == NULL) {
+        return false;
+    }
+    const size_t numlen = (size_t)(tab - line);
+    if (numlen == 0 || numlen > 10) {
+        return false;
+    }
+    uint32_t fp = 0;
+    for (size_t i = 0; i < numlen; i++) {
+        if (line[i] < '0' || line[i] > '9') {
+            return false;
+        }
+        fp = fp * 10u + (uint32_t)(line[i] - '0');
+    }
+    if (fp == 0) {
+        return false;
+    }
+    const char *raw = tab + 1;
+    const size_t rawlen = len - numlen - 1;
+    const int n = ni_cache_unescape(raw, rawlen, buf, cap);
+    if (n < 0) {
+        return false;
+    }
+    if (fingerprint) *fingerprint = fp;
+    if (uri) *uri = buf;
+    if (uri_len) *uri_len = (size_t)n;
+    return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* progress.dat                                                               */
+/* ------------------------------------------------------------------------- */
+/* Order: source_id cursor lines accepted finished_at done                    */
+
+int ni_progress_encode(const ni_progress_t *p, char *out, size_t cap)
+{
+    if (p == NULL || out == NULL || cap == 0) {
+        return -1;
+    }
+    const int n = snprintf(out, cap, "%u\t%lu\t%lu\t%lu\t%lu\t%u",
+                           (unsigned)p->source_id, (unsigned long)p->cursor,
+                           (unsigned long)p->lines, (unsigned long)p->accepted,
+                           (unsigned long)p->finished_at, p->done ? 1u : 0u);
+    if (n < 0 || (size_t)n >= cap) {
+        return -1;
+    }
+    return n;
+}
+
+bool ni_progress_decode(const char *line, size_t len, ni_progress_t *out)
+{
+    if (line == NULL || out == NULL) {
+        return false;
+    }
+    cur_t c = {line, len};
+    uint16_t id;
+    uint32_t cursor, lines, accepted, finished;
+    bool done;
+    if (!cur_u16(&c, &id) || id == 0) return false;
+    if (!cur_u32(&c, &cursor)) return false;
+    if (!cur_u32(&c, &lines)) return false;
+    if (!cur_u32(&c, &accepted)) return false;
+    if (!cur_u32(&c, &finished)) return false;
+    if (!cur_bool(&c, &done)) return false;
+    if (!cur_end(&c)) return false;
+    out->source_id = id;
+    out->cursor = cursor;
+    out->lines = lines;
+    out->accepted = accepted;
+    out->finished_at = finished;
+    out->done = done ? 1 : 0;
+    return true;
+}

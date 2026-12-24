@@ -1,0 +1,55 @@
+/*
+ * Node Inspector — state-machine runner (stage 1).
+ *
+ * Single writer of the device state. Other tasks and the web server only post
+ * events; the runner task drains the event queue and applies them through the
+ * pure-C state machine in nodeinsp_core. That keeps the global state coherent
+ * and makes the boot contract easy to audit: nothing is armed until a START
+ * event arrives, so a power cycle can never resume work.
+ */
+#ifndef NI_STATE_H
+#define NI_STATE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "nodeinsp/state_machine.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    ni_state_t state;
+    ni_state_shell_t shell;
+    uint32_t since_ms;
+    uint32_t transitions;
+    /* counters surfaced through /api/state */
+    uint32_t cycles;
+    uint32_t events_dropped;
+} ni_state_snapshot_t;
+
+/* Create the runner task. Requires the default event loop/FreeRTOS. */
+bool ni_state_start(void);
+
+/* Post an event; returns false when the queue is full (never blocks). */
+bool ni_state_post(ni_event_t ev);
+
+/* Post an event and wait up to `timeout_ms` for the RUNNING state to observe it.
+ * Used by the web UI so "start" is reported only after the runner actually
+ * armed this boot (avoids a misleading OK when the queue was full). */
+bool ni_state_post_wait(ni_event_t ev, uint32_t timeout_ms);
+
+/* Consistent copy for the web UI / logging. */
+void ni_state_snapshot(ni_state_snapshot_t *out);
+
+const char *ni_state_current_name(void);
+
+/* Recent transition reasons (bounded ring, oldest first). */
+int ni_state_history(char *out, int out_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NI_STATE_H */

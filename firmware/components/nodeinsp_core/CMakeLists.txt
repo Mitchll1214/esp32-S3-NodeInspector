@@ -1,0 +1,10 @@
+# Pure C core: no ESP-IDF dependency on purpose, so it is unit-testable on a host.
+idf_component_register(
+    SRCS
+        "src/state_machine.c"
+        "src/json.c"
+        "src/node.c"
+        "src/subparse.c"
+    INCLUDE_DIRS
+        "include"
+)

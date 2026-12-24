@@ -1,0 +1,8 @@
+## Managed components for the Node Inspector firmware.
+##
+## The ESP-IDF core does not ship LittleFS. joltwallet/esp_littlefs is the
+## maintained port; the version is pinned so a future release cannot change the
+## on-flash layout under a shipped device.
+dependencies:
+  idf: ">=5.3"
+  joltwallet/littlefs: "==1.23.4"

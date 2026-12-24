@@ -1,0 +1,60 @@
+# Node Inspector phase-2 corpus (TXT container)
+#
+# Hand-trimmed from public subscription shapes so every branch the device
+# parser claims to handle appears at least once. UUIDs and passwords are
+# synthetic; hosts use the reserved example domains and TEST-NET ranges, so
+# nothing here resolves or reaches a real proxy.
+#
+# Expected classification is recorded in corpus_expected.json next to this
+# file and checked by firmware/components/nodeinsp_core/test/test_corpus.c.
+
+# --- VLESS: supported set ------------------------------------------------
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-tcp.example.com:443?encryption=none&security=tls&sni=vless-tcp.example.com&type=tcp#VLESS-TCP-TLS
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-plain.example.com:80?encryption=none&security=none&type=tcp#VLESS-TCP-PLAIN
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-ws.example.com:443?encryption=none&security=tls&type=ws&path=%2Fws&host=vless-ws.example.com&sni=vless-ws.example.com#VLESS-WS-TLS
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-ws-plain.example.com:8080?encryption=none&security=none&type=ws&path=%2F%3Fed%3D2048#VLESS-WS-PLAIN
+
+# --- VLESS: unsupported but recognisable --------------------------------
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-reality.example.com:443?encryption=none&security=reality&sni=www.example.com&pbk=abc&type=tcp#VLESS-REALITY
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-grpc.example.com:443?encryption=none&security=tls&type=grpc&serviceName=gs&sni=vless-grpc.example.com#VLESS-GRPC
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-xhttp.example.com:443?encryption=none&security=tls&type=xhttp&path=%2Fx&sni=vless-xhttp.example.com#VLESS-XHTTP
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-flow.example.com:443?encryption=none&security=tls&type=tcp&flow=xtls-rprx-vision&sni=vless-flow.example.com#VLESS-VISION
+
+# --- VLESS: config errors -----------------------------------------------
+vless://not-a-uuid@vless-bad.example.com:443?encryption=none&security=tls#VLESS-BAD-UUID
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-bad.example.com:99999?encryption=none&security=tls#VLESS-BAD-PORT
+vless://b831381d-6324-4d53-ad4f-8cda48b30811@:443?encryption=none#VLESS-NO-HOST
+
+# --- Trojan: supported ---------------------------------------------------
+trojan://s3cret-pass@trojan.example.com:443?sni=trojan.example.com#TROJAN-TLS
+trojan://s3cret-pass@trojan-explicit.example.net:8443?security=tls&sni=trojan-explicit.example.net&alpn=h2%2Chttp%2F1.1#TROJAN-TLS-ALPN
+
+# --- Trojan: config errors ----------------------------------------------
+trojan://s3cret-pass@trojan-plain.example.com:80?security=none#TROJAN-NO-TLS
+trojan://@trojan-nopass.example.com:443?sni=trojan-nopass.example.com#TROJAN-NO-PASS
+
+# --- VMess: base64 JSON --------------------------------------------------
+vmess://eyJ2IjoiMiIsInBzIjoiVk1FU1MtVENQLVRMUyIsImFkZCI6InZtZXNzLmV4YW1wbGUuY29tIiwicG9ydCI6IjQ0MyIsImlkIjoiMTExMTExMTEtMjIyMi0zMzMzLTQ0NDQtNTU1NTU1NTU1NTU1IiwiYWlkIjoiMCIsIm5ldCI6InRjcCIsInR5cGUiOiJub25lIiwiaG9zdCI6IiIsInBhdGgiOiIiLCJ0bHMiOiJ0bHMiLCJzbmkiOiJ2bWVzcy5leGFtcGxlLmNvbSIsImFscG4iOiIiLCJzY3kiOiJhdXRvIn0=
+vmess://eyJ2IjoiMiIsInBzIjoiVk1FU1MtV1MtVExTIiwiYWRkIjoidm1lc3Mtd3MuZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUiLCJhaWQiOiIwIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJ2bWVzcy13cy5leGFtcGxlLmNvbSIsInBhdGgiOiIvdm0iLCJ0bHMiOiJ0bHMiLCJzbmkiOiJ2bWVzcy13cy5leGFtcGxlLmNvbSIsImFscG4iOiIiLCJzY3kiOiJhZXMtMTI4LWdjbSJ9
+vmess://eyJ2IjoiMiIsInBzIjoiVk1FU1MtQ0hBQ0hBIiwiYWRkIjoidm1lc3MtY2guZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiIxMTExMTExMS0yMjIyLTMzMzMtNDQ0NC01NTU1NTU1NTU1NTUiLCJhaWQiOiIwIiwibmV0IjoidGNwIiwidHlwZSI6Im5vbmUiLCJob3N0IjoiIiwicGF0aCI6IiIsInRscyI6InRscyIsInNuaSI6IiIsImFscG4iOiIiLCJzY3kiOiJjaGFjaGEyMC1pZXRmIn0=
+vmess://eyJ2IjoiMiIsInBzIjoiVk1FU1MtQUlEMSIsImFkZCI6InZtZXNzLWFpZC5leGFtcGxlLmNvbSIsInBvcnQiOiI0NDMiLCJpZCI6IjExMTExMTExLTIyMjItMzMzMy00NDQ0LTU1NTU1NTU1NTU1NSIsImFpZCI6IjY0IiwibmV0IjoidGNwIiwidHlwZSI6Im5vbmUiLCJob3N0IjoiIiwicGF0aCI6IiIsInRscyI6InRscyIsInNuaSI6IiIsImFscG4iOiIiLCJzY3kiOiJhdXRvIn0=
+vmess://????not-base64????
+
+# --- Hysteria2: parsed, cloud-only --------------------------------------
+hysteria2://s3cret-pass@hy2.example.com:443?sni=hy2.example.com#HY2
+hy2://s3cret-pass@hy2-alias.example.com:8443?sni=hy2-alias.example.com&obfs=salamander#HY2-ALIAS-OBFS
+hysteria2://hy2-nopass.example.com:443?sni=hy2-nopass.example.com#HY2-NO-PASS
+
+# --- Other schemes: counted, never checked ------------------------------
+ss://YWVzLTI1Ni1nY206cGFzcw==@192.0.2.10:8388#SS-AES256
+ssr://MTkyLjAuMi4xMTo4Mzg4Om9yaWdpbjphZXMtMjU2LWNmYjpwbGFpbjpjR0Z6Yw==#SSR
+vmess://eyJ2IjoiMiJ9#PLACEHOLDER-VMESS
+tuic://uuid:pass@tuic.example.com:443#TUIC
+socks5://user:pass@198.51.100.20:1080#SOCKS
+socks://MTk4LjUxLjEwMC4yMDoxMDgw#SOCKS-B64
+http://proxy.example.net:3128#HTTP-PROXY
+
+# --- Prose and junk ------------------------------------------------------
+# Just a comment line that must be ignored.
+This line is not a node at all.
+<HTML><body>404 Not Found</body></HTML>
