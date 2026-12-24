@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
+#include "ni_checker.h"
 #include "ni_config.h"
 #include "ni_fetch.h"
 #include "ni_hwinfo.h"
@@ -61,6 +62,11 @@ void app_main(void)
     /* Downloader scheduler: it only fetches while the state machine reports
      * RUNNING, so creating it here does not violate the IDLE contract. */
     ni_fetch_start();
+    /* Check loop: it too only claims work while the state machine is RUNNING,
+     * and never while the device has no network (§6.3). */
+    if (!ni_checker_start()) {
+        ESP_LOGE(TAG, "checker task failed to start");
+    }
 
     /* Boot is complete: the state machine enters IDLE (unarmed). The device
      * performs no collection or checking until /api/control/start. */

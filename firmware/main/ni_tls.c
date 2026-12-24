@@ -1,0 +1,479 @@
+/*
+ * Node Inspector — raw mbedTLS transport for protocol checks (stage 3).
+ *
+ * Implements ni_tls.h. See that header for the rationale (direct mbedTLS so
+ * the device owns SNI, the verification switch and the certificate summary).
+ * Everything here is I/O plus connection setup; protocol framing and verdicts
+ * live in nodeinsp_core and are host-tested.
+ *
+ * Memory: one ni_tls_t owns one mbedtls_ssl_context and one entropy/DRBG
+ * pair; mbedTLS allocates its own record buffers (fixed ceiling via
+ * MBEDTLS_SSL_IN_CONTENT_LEN in sdkconfig). Reads are capped at NI_TLS_IN_MAX
+ * so a check can never ask for an unbounded amount; when an allocation fails
+ * the call returns "oom" and the caller records a device-side failure rather
+ * than rebooting (§12.3).
+ */
+#include "ni_tls.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "lwip/netdb.h"
+#include "lwip/sockets.h"
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/error.h"
+#include "mbedtls/net_sockets.h"
+#include "mbedtls/ssl.h"
+#include "mbedtls/x509_crt.h"
+
+static const char *TAG = "ni_tls";
+
+/* Most bytes a single ni_tls_read() call returns. */
+#define NI_TLS_IN_MAX 16384
+
+typedef struct {
+    mbedtls_ssl_context ssl;
+    mbedtls_ssl_config conf;
+    mbedtls_x509_crt cacert; /* pinned PEM, parsed per session */
+    mbedtls_entropy_context entropy;
+    mbedtls_ctr_drbg_context drbg;
+    bool cacert_loaded;
+    bool ssl_ready;
+    bool conf_ready;
+    bool drbg_ready;
+} tls_ctx_t;
+
+/* Pinned CA material. Weak so a build without ni_tls_ca.c still links; NULL
+ * length means "no CA", which makes verification report SKIPPED rather than
+ * fail a check (D4 default policy). */
+__attribute__((weak)) const char *const ni_tls_ca_pem = NULL;
+__attribute__((weak)) const size_t ni_tls_ca_pem_len = 0;
+
+/*
+ * Parse the pinned CA (if any) into the session's own chain object. Always
+ * leaves `cacert` in a valid, freeable state so ni_tls_close() has no special
+ * cases. Returns true when a chain usable for verification was loaded.
+ */
+static bool load_ca(tls_ctx_t *c)
+{
+    mbedtls_x509_crt_init(&c->cacert);
+    c->cacert_loaded = false;
+    if (ni_tls_ca_pem == NULL || ni_tls_ca_pem_len == 0) {
+        return false;
+    }
+    /* A parse failure is not fatal: D4 makes verification the admin's strict
+     * mode, and a check must not fail because of the device's own CA copy. */
+    c->cacert_loaded = mbedtls_x509_crt_parse(
+                           &c->cacert,
+                           (const unsigned char *)ni_tls_ca_pem,
+                           ni_tls_ca_pem_len) == 0;
+    return c->cacert_loaded;
+}
+
+static int elapsed_since(int64_t start_ms, uint32_t budget_ms)
+{
+    const int64_t now = esp_timer_get_time() / 1000;
+    const int64_t spent = now - start_ms;
+    if (spent >= (int64_t)budget_ms) {
+        return 1;
+    }
+    return 0;
+}
+
+static int send_cb(void *ctx, const unsigned char *buf, size_t len)
+{
+    ni_tls_t *t = (ni_tls_t *)ctx;
+    size_t sent = 0;
+    while (sent < len) {
+        const int n = send(t->fd, buf + sent, len - sent, 0);
+        if (n <= 0) {
+            if (n < 0 && (errno == EINTR)) {
+                continue;
+            }
+            return MBEDTLS_ERR_SSL_WANT_WRITE;
+        }
+        sent += (size_t)n;
+        if (elapsed_since(t->started_ms, t->budget_ms)) {
+            return MBEDTLS_ERR_SSL_TIMEOUT;
+        }
+    }
+    return (int)len;
+}
+
+static int recv_cb(void *ctx, unsigned char *buf, size_t len)
+{
+    ni_tls_t *t = (ni_tls_t *)ctx;
+    for (;;) {
+        const int n = recv(t->fd, buf, len, 0);
+        if (n >= 0) {
+            return n;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return MBEDTLS_ERR_SSL_WANT_READ;
+    }
+}
+
+static void close_fd(int *fd)
+{
+    if (*fd >= 0) {
+        shutdown(*fd, 0);
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+/* Returns 0 on success, else fills *err with a log-safe reason. */
+static int tcp_connect(const char *host, uint16_t port, uint32_t timeout_ms,
+                       int *out_fd, const char **err)
+{
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    char port_str[8];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+
+    const int rc = getaddrinfo(host, port_str, &hints, &res);
+    if (rc != 0 || res == NULL) {
+        *err = "dns";
+        return -1;
+    }
+
+    int fd = -1;
+    const int64_t deadline = esp_timer_get_time() / 1000 + (int64_t)timeout_ms;
+    bool timeout = false;
+    bool refused = false;
+
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) {
+            continue;
+        }
+        /* Non-blocking connect so the timeout is honoured. */
+        const int flags = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        int c = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (c < 0 && errno != EINPROGRESS) {
+            refused = true;
+            close_fd(&fd);
+            continue;
+        }
+        if (c < 0) {
+            for (;;) {
+                fd_set wset;
+                FD_ZERO(&wset);
+                FD_SET(fd, &wset);
+                const int64_t remain = deadline - esp_timer_get_time() / 1000;
+                if (remain <= 0) {
+                    timeout = true;
+                    break;
+                }
+                struct timeval tv;
+                tv.tv_sec = (long)(remain / 1000);
+                tv.tv_usec = (long)((remain % 1000) * 1000);
+                const int s = select(fd + 1, NULL, &wset, NULL, &tv);
+                if (s > 0) {
+                    int so_err = 0;
+                    socklen_t sl = sizeof(so_err);
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 &&
+                        so_err == 0) {
+                        break; /* connected */
+                    }
+                    refused = true;
+                    break;
+                }
+                if (s == 0) {
+                    timeout = true;
+                    break;
+                }
+                if (errno != EINTR) {
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        if (refused || timeout) {
+            close_fd(&fd);
+            if (timeout) {
+                break;
+            }
+            continue;
+        }
+        /* Restore blocking mode with a finite receive timeout so a wedged peer
+         * cannot pin the checker forever. */
+        fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        struct timeval rtv;
+        rtv.tv_sec = (long)(timeout_ms / 1000u);
+        rtv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+        break;
+    }
+
+    freeaddrinfo(res);
+    if (fd < 0) {
+        *err = timeout ? "tcp_timeout" : "tcp_refused";
+        return -1;
+    }
+    *out_fd = fd;
+    return 0;
+}
+
+static void fill_verify_state(ni_tls_t *t, tls_ctx_t *c)
+{
+    t->verify_state = NI_TLS_VERIFY_SKIPPED;
+    t->cert_self_signed = false;
+    t->cert_subject[0] = '\0';
+    t->cert_issuer[0] = '\0';
+
+    const mbedtls_x509_crt *peer = mbedtls_ssl_get_peer_cert(&c->ssl);
+    if (peer == NULL) {
+        t->verify_state = NI_TLS_VERIFY_NO_CERT;
+        return;
+    }
+
+    char buf[128];
+    const int sn = mbedtls_x509_dn_gets(buf, sizeof(buf), &peer->subject);
+    if (sn > 0) {
+        snprintf(t->cert_subject, sizeof(t->cert_subject), "%s", buf);
+    }
+    const int in = mbedtls_x509_dn_gets(buf, sizeof(buf), &peer->issuer);
+    if (in > 0) {
+        snprintf(t->cert_issuer, sizeof(t->cert_issuer), "%s", buf);
+    }
+    t->cert_self_signed = mbedtls_x509_crt_is_self_signed(peer) != 0;
+
+    if (!t->verify) {
+        t->verify_state = NI_TLS_VERIFY_SKIPPED;
+        return;
+    }
+    t->verify_state = (mbedtls_ssl_get_verify_result(&c->ssl) == 0)
+                          ? NI_TLS_VERIFY_OK
+                          : NI_TLS_VERIFY_FAILED;
+}
+
+ni_tls_t *ni_tls_open(const char *host, uint16_t port, const char *sni,
+                      bool verify, uint32_t timeout_ms, const char **err)
+{
+    const char *dummy = "";
+    if (err == NULL) {
+        err = &dummy;
+    }
+    *err = "";
+    if (host == NULL || host[0] == '\0' || port == 0) {
+        *err = "config";
+        return NULL;
+    }
+    if (timeout_ms < 1000u) {
+        timeout_ms = 1000u;
+    }
+
+    int fd = -1;
+    if (tcp_connect(host, port, timeout_ms, &fd, err) != 0) {
+        return NULL;
+    }
+
+    ni_tls_t *t = calloc(1, sizeof(*t));
+    tls_ctx_t *c = calloc(1, sizeof(*c));
+    if (t == NULL || c == NULL) {
+        free(t);
+        free(c);
+        close_fd(&fd);
+        *err = "oom";
+        return NULL;
+    }
+    t->fd = fd;
+    t->verify = verify;
+    t->started_ms = esp_timer_get_time() / 1000;
+    t->budget_ms = timeout_ms;
+    t->ctx = c;
+    snprintf(t->sni, sizeof(t->sni), "%s", (sni != NULL && sni[0] != '\0') ? sni : host);
+    snprintf(t->peer_ip, sizeof(t->peer_ip), "%s", host);
+
+    if (!load_ca(c)) {
+        /* No CA material on this build: verification cannot pass; the check
+         * records SKIPPED and the admin sees it in the check history. */
+        ESP_LOGD(TAG, "no CA material embedded; verify=false only");
+    }
+
+    mbedtls_ssl_init(&c->ssl);
+    mbedtls_ssl_config_init(&c->conf);
+    mbedtls_entropy_init(&c->entropy);
+    mbedtls_ctr_drbg_init(&c->drbg);
+
+    if (mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy,
+                              (const unsigned char *)"nodeinsp-tls", 12) != 0) {
+        *err = "oom";
+        ni_tls_close(t);
+        return NULL;
+    }
+    c->drbg_ready = true;
+
+    int rc = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
+                                         MBEDTLS_SSL_TRANSPORT_STREAM,
+                                         MBEDTLS_SSL_PRESET_DEFAULT);
+    if (rc != 0) {
+        *err = "tls_config";
+        ni_tls_close(t);
+        return NULL;
+    }
+    c->conf_ready = true;
+
+    mbedtls_ssl_conf_authmode(&c->conf, verify ? MBEDTLS_SSL_VERIFY_REQUIRED
+                                               : MBEDTLS_SSL_VERIFY_NONE);
+    mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
+    if (c->cacert_loaded) {
+        mbedtls_ssl_conf_ca_chain(&c->conf, &c->cacert, NULL);
+    }
+
+    rc = mbedtls_ssl_setup(&c->ssl, &c->conf);
+    if (rc != 0) {
+        *err = "oom";
+        ni_tls_close(t);
+        return NULL;
+    }
+    c->ssl_ready = true;
+
+    mbedtls_ssl_set_hostname(&c->ssl, t->sni);
+    mbedtls_ssl_set_bio(&c->ssl, t, send_cb, recv_cb, NULL);
+
+    for (;;) {
+        rc = mbedtls_ssl_handshake(&c->ssl);
+        if (rc == 0) {
+            break;
+        }
+        if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            /* A slow peer is not a bad node: keep waiting until the budget. */
+            if (elapsed_since(t->started_ms, t->budget_ms)) {
+                *err = "tcp_timeout";
+                ni_tls_close(t);
+                return NULL;
+            }
+            continue;
+        }
+        if (rc == MBEDTLS_ERR_SSL_TIMEOUT) {
+            *err = "tcp_timeout";
+        } else {
+            *err = "tls_handshake";
+        }
+        ni_tls_close(t);
+        return NULL;
+    }
+
+    fill_verify_state(t, c);
+    if (verify && t->verify_state != NI_TLS_VERIFY_OK) {
+        *err = "tls_verify";
+        ni_tls_close(t);
+        return NULL;
+    }
+    return t;
+}
+
+int ni_tls_read(ni_tls_t *t, void *buf, size_t len)
+{
+    if (t == NULL || t->ctx == NULL || len == 0) {
+        return -1;
+    }
+    tls_ctx_t *c = (tls_ctx_t *)t->ctx;
+    if (len > NI_TLS_IN_MAX) {
+        len = NI_TLS_IN_MAX;
+    }
+    for (;;) {
+        const int n = mbedtls_ssl_read(&c->ssl, buf, len);
+        if (n >= 0) {
+            return n;
+        }
+        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (elapsed_since(t->started_ms, t->budget_ms)) {
+                return -1;
+            }
+            continue;
+        }
+        return (n == 0) ? 0 : -1;
+    }
+}
+
+int ni_tls_write_all(ni_tls_t *t, const void *buf, size_t len)
+{
+    if (t == NULL || t->ctx == NULL) {
+        return -1;
+    }
+    tls_ctx_t *c = (tls_ctx_t *)t->ctx;
+    const uint8_t *p = buf;
+    size_t done = 0;
+    while (done < len) {
+        const int n = mbedtls_ssl_write(&c->ssl, p + done, len - done);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (elapsed_since(t->started_ms, t->budget_ms)) {
+                return -1;
+            }
+            continue;
+        }
+        return -1;
+    }
+    return (int)done;
+}
+
+int ni_tls_probe(ni_tls_t *t, const void *req, size_t req_len, void *resp,
+                 size_t resp_cap)
+{
+    if (ni_tls_write_all(t, req, req_len) != (int)req_len) {
+        return -1;
+    }
+    return ni_tls_read(t, resp, resp_cap);
+}
+
+void ni_tls_close(ni_tls_t *t)
+{
+    if (t == NULL) {
+        return;
+    }
+    if (t->ctx != NULL) {
+        tls_ctx_t *c = (tls_ctx_t *)t->ctx;
+        if (c->ssl_ready) {
+            mbedtls_ssl_close_notify(&c->ssl);
+            mbedtls_ssl_free(&c->ssl);
+        }
+        if (c->conf_ready) {
+            mbedtls_ssl_config_free(&c->conf);
+        }
+        /* Initialised by load_ca(); freeing an empty chain is valid. */
+        mbedtls_x509_crt_free(&c->cacert);
+        if (c->drbg_ready) {
+            mbedtls_ctr_drbg_free(&c->drbg);
+        }
+        mbedtls_entropy_free(&c->entropy);
+        free(c);
+        t->ctx = NULL;
+    }
+    close_fd(&t->fd);
+    free(t);
+}
+
+const char *ni_tls_verify_name(ni_tls_verify_t v)
+{
+    switch (v) {
+    case NI_TLS_VERIFY_OK:
+        return "ok";
+    case NI_TLS_VERIFY_SKIPPED:
+        return "skipped";
+    case NI_TLS_VERIFY_FAILED:
+        return "failed";
+    case NI_TLS_VERIFY_NO_CERT:
+        return "no_cert";
+    }
+    return "?";
+}

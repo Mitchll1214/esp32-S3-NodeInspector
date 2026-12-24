@@ -1,0 +1,494 @@
+/*
+ * Node Inspector — check loop (stage 3.5). See ni_checker.h for the contract.
+ *
+ * The task is deliberately single-writer: it is the only place a node's check
+ * state changes, so the node table, the history ring and the counters can never
+ * disagree. The web server reads copies through the snapshot functions and
+ * never mutates checker state.
+ */
+#include "ni_checker.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "ni_checker_exec.h"
+#include "ni_config.h"
+#include "ni_state.h"
+#include "ni_store.h"
+#include "ni_wifi.h"
+#include "nodeinsp/cache.h"
+#include "nodeinsp/node.h"
+
+static const char *TAG = "ni_checker";
+
+/* Pause between passes when nothing is claimable. Short enough that a "check
+ * now" from the web UI feels immediate, long enough to stay idle. */
+#define NI_CHECKER_TICK_MS 500
+/* Longest single URI we re-parse from the dedup ring. */
+#define NI_CHECKER_URI_MAX NI_CACHE_LINE_MAX
+
+/* The queue is indexed by fingerprint lookup into the node table; the node
+ * table is the source of truth, this is the scheduler's view of it. */
+static ni_sched_entry_t s_queue[NI_CHECKER_QUEUE_MAX];
+static int s_queue_len;
+static ni_sched_cfg_t s_cfg;
+static SemaphoreHandle_t s_lock;
+
+static ni_checker_stats_t s_stats;
+static ni_check_record_t s_history[NI_CHECKER_HISTORY_LEN];
+static int s_history_head;
+static int s_history_count;
+
+/* One reusable scratch buffer for the stored URI, owned by the task. */
+static char s_uri[NI_CHECKER_URI_MAX];
+static TaskHandle_t s_task;
+static bool s_started;
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+/* Unix seconds: the record timestamps and the scheduler both work in seconds
+ * (the scheduler's retest intervals are minutes to hours). */
+static uint32_t now_s(void)
+{
+    return now_ms() / 1000u;
+}
+
+static void lock(void)
+{
+    if (s_lock != NULL) {
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+}
+
+static void unlock(void)
+{
+    if (s_lock != NULL) {
+        xSemaphoreGive(s_lock);
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Queue maintenance                                                          */
+/* ------------------------------------------------------------------------- */
+
+/* Copy the node table into the scheduler's queue view. Terminal states keep
+ * their DONE_FAR marker so a finished node is never claimed again this boot. */
+void ni_checker_reload(void)
+{
+    const ni_cfg_t *c = ni_cfg_get();
+    ni_sched_cfg_t cfg;
+    ni_sched_cfg_init(&cfg, c->check_concurrency, c->check_timeout_ms,
+                      (uint32_t)c->retest_interval_min * 60u);
+
+    /* Snapshot the table outside the lock: ni_store_nodes() copies from the
+     * store's own RAM view and must not hold the checker lock while doing it. */
+    static ni_known_node_t rows[NI_CHECKER_QUEUE_MAX];
+    const int n = ni_store_nodes(rows, NI_CHECKER_QUEUE_MAX);
+
+    const uint32_t t = now_s();
+    lock();
+    s_cfg = cfg;
+    s_queue_len = 0;
+    for (int i = 0; i < n && s_queue_len < NI_CHECKER_QUEUE_MAX; i++) {
+        const ni_known_node_t *k = &rows[i];
+        ni_sched_entry_t *e = &s_queue[s_queue_len++];
+        memset(e, 0, sizeof(*e));
+        e->fingerprint = k->fingerprint;
+        e->endpoint = k->endpoint;
+        e->protocol = k->protocol;
+        e->queued_at = k->last_seen;
+        e->last_attempt = k->last_check;
+        if (ni_check_state_terminal(k->state)) {
+            /* INVALID/UNSUPPORTED/CONFIG_ERROR: nothing left to prove. */
+            e->next_due = NI_SCHED_DONE_FAR;
+        } else if (k->state == NI_CHECK_RETEST && k->fail_count > 0u) {
+            /* Back off from the last attempt rather than retrying at once: a
+             * node that failed twice must not be hit on every reload. */
+            e->next_due = k->last_check +
+                          ni_sched_backoff_s(cfg.retest_s, k->fail_count);
+        } else {
+            e->next_due = 0; /* pending / never checked / known good */
+        }
+    }
+    unlock();
+    ESP_LOGD(TAG, "queue reloaded: %d entries", s_queue_len);
+}
+
+bool ni_checker_request(uint32_t fingerprint)
+{
+    bool found = false;
+    lock();
+    for (int i = 0; i < s_queue_len; i++) {
+        if (s_queue[i].fingerprint == fingerprint) {
+            /* Clear the terminal marker too: an explicit request is honoured
+             * even for a node already marked invalid or unsupported. */
+            s_queue[i].next_due = 0;
+            s_queue[i].priority = 1;
+            found = true;
+            break;
+        }
+    }
+    unlock();
+    return found;
+}
+
+void ni_checker_request_all(void)
+{
+    lock();
+    for (int i = 0; i < s_queue_len; i++) {
+        s_queue[i].next_due = 0;
+        s_queue[i].priority = 1;
+    }
+    unlock();
+}
+
+/* ------------------------------------------------------------------------- */
+/* History                                                                    */
+/* ------------------------------------------------------------------------- */
+
+static void history_add(const ni_check_record_t *rec)
+{
+    lock();
+    s_history[s_history_head] = *rec;
+    s_history_head = (s_history_head + 1) % NI_CHECKER_HISTORY_LEN;
+    if (s_history_count < NI_CHECKER_HISTORY_LEN) {
+        s_history_count++;
+    }
+    unlock();
+}
+
+bool ni_checker_history_at(int index, ni_check_record_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    bool ok = false;
+    lock();
+    if (index >= 0 && index < s_history_count) {
+        const int slot = (s_history_head - s_history_count + index +
+                          NI_CHECKER_HISTORY_LEN * 2) %
+                         NI_CHECKER_HISTORY_LEN;
+        *out = s_history[slot];
+        ok = true;
+    }
+    unlock();
+    return ok;
+}
+
+/* JSON-escape into `out`. Reasons and checker versions are short and
+ * unquoted-safe by construction, but a protocol name reaching JSON from a
+ * future source must never break the document. */
+static int jesc(char *out, size_t cap, const char *in)
+{
+    size_t used = 0;
+    for (const char *p = in != NULL ? in : ""; *p && used + 1 < cap; p++) {
+        const unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') {
+            if (used + 2 >= cap) {
+                break;
+            }
+            out[used++] = '\\';
+            out[used++] = (char)c;
+        } else if (c < 0x20) {
+            if (used + 2 >= cap) {
+                break;
+            }
+            out[used++] = '?';
+        } else {
+            out[used++] = (char)c;
+        }
+    }
+    out[used] = '\0';
+    return (int)used;
+}
+
+int ni_checker_history_json(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return 0;
+    }
+    size_t used = 0;
+    int count = 0;
+    used += (size_t)snprintf(out + used, cap - used, "[");
+    for (int i = 0; i < NI_CHECKER_HISTORY_LEN && used + 1 < cap; i++) {
+        ni_check_record_t r;
+        if (!ni_checker_history_at(i, &r)) {
+            continue;
+        }
+        char reason[64];
+        char ver[24];
+        char die[16];
+        jesc(reason, sizeof(reason), r.reason);
+        jesc(ver, sizeof(ver), r.checker_version);
+        jesc(die, sizeof(die), ni_protocol_name((ni_protocol_t)r.protocol));
+        const int n = snprintf(out + used, cap - used,
+                               "%s{\"fp\":\"%08x\",\"proto\":\"%s\","
+                               "\"at\":%u,\"latency_ms\":%u,\"state\":\"%s\","
+                               "\"level\":%u,\"reach\":\"%s\",\"via\":\"%s\","
+                               "\"reason\":\"%s\",\"checker\":\"%s\"}",
+                               count ? "," : "", (unsigned)r.fingerprint, die,
+                               (unsigned)r.checked_at, (unsigned)r.latency_ms,
+                               ni_check_state_name((ni_check_state_t)r.state),
+                               (unsigned)r.level,
+                               ni_check_reach_name((ni_check_reach_t)r.reach),
+                               ni_check_via_name((ni_check_via_t)r.via), reason,
+                               ver);
+        if (n < 0 || (size_t)n >= cap - used) {
+            break;
+        }
+        used += (size_t)n;
+        count++;
+    }
+    if (used + 1 < cap) {
+        out[used++] = ']';
+    }
+    out[used] = '\0';
+    return count;
+}
+
+/* ------------------------------------------------------------------------- */
+/* One check                                                                  */
+/* ------------------------------------------------------------------------- */
+
+static void count_result(ni_result_t r, uint8_t state)
+{
+    lock();
+    switch (state) {
+    case NI_CHECK_VALID:
+        s_stats.valid++;
+        break;
+    case NI_CHECK_INVALID:
+        s_stats.invalid++;
+        break;
+    case NI_CHECK_RETEST:
+        s_stats.retest++;
+        break;
+    case NI_CHECK_UNSUPPORTED:
+        s_stats.unsupported++;
+        break;
+    case NI_CHECK_NETWORK_ERROR:
+        s_stats.network_error++;
+        break;
+    case NI_CHECK_TIMEOUT:
+        s_stats.timed_out++;
+        break;
+    default:
+        s_stats.other++;
+        break;
+    }
+    if (r == NI_RESULT_TOO_MANY) {
+        s_stats.oom++;
+    }
+    unlock();
+}
+
+/*
+ * Run one claimed entry: resolve the URI, check it, persist the verdict.
+ *
+ * The URI comes from the dedup ring (seen.dat), which is the only place the
+ * full config lives; a node whose URI was evicted from the ring can no longer
+ * be checked. That is reported as CONFIG_ERROR locally, but the *stored state*
+ * is left alone: an evicted URI is our housekeeping, not evidence about the
+ * node, so it must not invalidate it.
+ */
+static void run_one(int index)
+{
+    const uint32_t fp = s_queue[index].fingerprint;
+    const uint32_t started_ms = now_ms();
+
+    size_t uri_len = 0;
+    lock();
+    const uint32_t timeout_ms = s_cfg.timeout_ms;
+    unlock();
+
+    if (!ni_store_seen_uri(fp, s_uri, sizeof(s_uri), &uri_len)) {
+        ESP_LOGW(TAG, "node %08x: uri evicted, check skipped", (unsigned)fp);
+        lock();
+        s_stats.other++;
+        s_stats.last_ms = now_s();
+        snprintf(s_stats.last_result, sizeof(s_stats.last_result), "%s",
+                 ni_result_name(NI_RESULT_CONFIG_ERROR));
+        snprintf(s_stats.last_reason, sizeof(s_stats.last_reason), "%s",
+                 "uri evicted");
+        unlock();
+        /* Nothing changed: put it back so a later re-ingest can check it. */
+        lock();
+        ni_sched_complete(s_queue, index, NI_RESULT_TOO_MANY, &s_cfg, now_s());
+        unlock();
+        return;
+    }
+
+    ni_node_t node;
+    ni_exec_out_t out;
+    const bool parsed = ni_node_parse_line(s_uri, uri_len, &node) == NI_NODE_OK;
+
+    const bool online = ni_wifi_is_connected();
+    if (!parsed) {
+        memset(&out, 0, sizeof(out));
+        out.result = NI_RESULT_CONFIG_ERROR;
+        snprintf(out.reason, sizeof(out.reason), "%s", "uri");
+        snprintf(out.checker_version, sizeof(out.checker_version), "%s", "none/0");
+    } else {
+        ni_exec_check(&node, online, timeout_ms, &out);
+    }
+
+    const uint32_t elapsed = ni_check_elapsed_ms(started_ms, now_ms());
+
+    /* Apply the verdict to the persisted record. Device-side failures must not
+     * touch the counters (§6.3), which ni_check_apply already enforces. */
+    ni_known_node_t known;
+    memset(&known, 0, sizeof(known));
+    known.fingerprint = fp;
+    known.endpoint = parsed ? node.endpoint : 0;
+    known.protocol = parsed ? (uint8_t)node.protocol : 0;
+    known.last_check = now_s();
+    if (!ni_store_node_get(fp, &known)) {
+        /* The row vanished (web delete) between reload and check: drop it. */
+        ESP_LOGD(TAG, "node %08x deleted mid-check", (unsigned)fp);
+        return;
+    }
+    ni_check_apply(&known, out.result, now_s(), elapsed);
+    ni_store_node_put(&known);
+
+    ni_check_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.fingerprint = fp;
+    rec.protocol = known.protocol;
+    rec.checked_at = now_s();
+    rec.latency_ms = elapsed;
+    rec.state = known.state;
+    rec.level = (uint8_t)(out.reach >= NI_REACH_PROXY ? NI_LEVEL_L3
+                                                      : NI_LEVEL_L2);
+    rec.reach = (uint8_t)out.reach;
+    rec.via = NI_CHECK_VIA_DEVICE;
+    snprintf(rec.reason, sizeof(rec.reason), "%s", out.reason);
+    snprintf(rec.checker_version, sizeof(rec.checker_version), "%s",
+             out.checker_version);
+    history_add(&rec);
+    count_result(out.result, known.state);
+
+    lock();
+    s_stats.claims++;
+    s_stats.last_ms = rec.checked_at;
+    s_stats.last_latency_ms = elapsed;
+    snprintf(s_stats.last_result, sizeof(s_stats.last_result), "%s",
+             ni_result_name(out.result));
+    snprintf(s_stats.last_reason, sizeof(s_stats.last_reason), "%s", out.reason);
+    ni_sched_complete(s_queue, index, out.result, &s_cfg, now_s());
+    unlock();
+
+    ESP_LOGI(TAG, "%08x %s -> %s (reach %s, %u ms, %s)", (unsigned)fp,
+             parsed ? ni_protocol_name(node.protocol) : "?", ni_result_name(out.result),
+             ni_check_reach_name(out.reach), (unsigned)elapsed, out.reason);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Task                                                                       */
+/* ------------------------------------------------------------------------- */
+
+static bool state_running(void)
+{
+    return strcmp(ni_state_current_name(), "running") == 0;
+}
+
+static void checker_task(void *arg)
+{
+    (void)arg;
+    uint32_t last_reload_s = 0;
+    for (;;) {
+        if (!state_running()) {
+            /* IDLE/PROVISIONING: hold still. A queued "check now" stays queued
+             * until the user starts the run. */
+            vTaskDelay(pdMS_TO_TICKS(NI_CHECKER_TICK_MS));
+            continue;
+        }
+
+        /* Re-read the queue when the node table may have changed. The collector
+         * bumps a generation counter; reloading on a timer as well keeps the
+         * cost bounded and picks up config edits made through the web UI. */
+        const uint32_t t = now_s();
+        if (t != last_reload_s) {
+            ni_checker_reload();
+            last_reload_s = t;
+        }
+
+        const bool online = ni_wifi_is_connected();
+        lock();
+        s_stats.queue_len = (uint32_t)s_queue_len;
+        const ni_sched_status_t status =
+            ni_sched_status(s_queue, s_queue_len, &s_cfg, online, t);
+        snprintf(s_stats.status, sizeof(s_stats.status), "%s",
+                 ni_sched_status_name(status));
+        if (!online) {
+            s_stats.device_offline++;
+        }
+        /* The watchdog reclaims a slot whose ladder overran its deadline. The
+         * socket layer already bounds every read, so this is a second line of
+         * defence: a wedged worker can never hold a slot forever. */
+        const int overdue = ni_sched_watchdog(s_queue, s_queue_len, &s_cfg, t);
+        if (overdue >= 0) {
+            ESP_LOGW(TAG, "check %d overran its deadline, reclaiming",
+                     (int)s_queue[overdue].fingerprint);
+            ni_sched_complete(s_queue, overdue, NI_RESULT_TIMEOUT, &s_cfg, t);
+        }
+
+        /* Claim as many slots as the concurrency allows this tick. */
+        s_stats.due = 0;
+        for (;;) {
+            const int idx = ni_sched_pick(s_queue, s_queue_len, &s_cfg, online, t);
+            if (idx < 0) {
+                break;
+            }
+            if (!ni_sched_claim(s_queue, s_queue_len, idx, &s_cfg, online, t)) {
+                break;
+            }
+            unlock();
+            run_one(idx);
+            lock();
+        }
+        unlock();
+
+        vTaskDelay(pdMS_TO_TICKS(NI_CHECKER_TICK_MS));
+    }
+}
+
+bool ni_checker_start(void)
+{
+    if (s_started) {
+        return true;
+    }
+    s_lock = xSemaphoreCreateMutex();
+    if (s_lock == NULL) {
+        return false;
+    }
+    /* 6 KiB: the ladder keeps one 1 KiB read buffer plus the URI scratch; the
+     * node struct and the TLS handle live on this task's stack. */
+    if (xTaskCreate(checker_task, "ni_check", 6144, NULL, 4, &s_task) != pdPASS) {
+        vSemaphoreDelete(s_lock);
+        s_lock = NULL;
+        return false;
+    }
+    s_started = true;
+    ESP_LOGI(TAG, "checker task started");
+    return true;
+}
+
+void ni_checker_stats(ni_checker_stats_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    lock();
+    *out = s_stats;
+    out->queue_len = (uint32_t)s_queue_len;
+    unlock();
+}

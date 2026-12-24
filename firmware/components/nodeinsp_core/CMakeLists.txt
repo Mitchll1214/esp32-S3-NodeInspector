@@ -5,6 +5,10 @@ idf_component_register(
         "src/json.c"
         "src/node.c"
         "src/subparse.c"
+        "src/check.c"
+        "src/sched.c"
+        "src/vless.c"
+        "src/trojan.c"
     INCLUDE_DIRS
         "include"
 )

@@ -10,6 +10,12 @@
  *
  * Memory: one session owns one mbedtls_ssl_context plus caller-provided
  * buffers; nothing here is static-sized for 16-32 KB records.
+ *
+ * CA material: the IDF certificate bundle is only exposed as an esp-tls
+ * attach function, not as PEM bytes, so the device uses a pinned PEM when the
+ * project embeds one (ni_tls_ca.c defines ni_tls_ca_pem / ni_tls_ca_pem_len).
+ * Without it TLS still works and verification reports SKIPPED — which is the
+ * default policy (D4) for proxy nodes anyway.
  */
 #ifndef NI_TLS_H
 #define NI_TLS_H
@@ -21,6 +27,10 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Optional pinned CA PEM, provided by a project file (weak, empty by default). */
+extern const char *const ni_tls_ca_pem;
+extern const size_t ni_tls_ca_pem_len;
 
 typedef enum {
     NI_TLS_VERIFY_OK = 0,      /* chain verified */
@@ -42,6 +52,10 @@ typedef struct {
     char cert_subject[96];
     char cert_issuer[96];
     bool cert_self_signed;
+    /* Deadline budget (ms, from esp_timer): a handshake or read that overruns
+     * it is reported as a timeout, never as an endless wait. */
+    int64_t started_ms;
+    uint32_t budget_ms;
     void *ctx;                 /* opaque mbedtls context bundle */
 } ni_tls_t;
 

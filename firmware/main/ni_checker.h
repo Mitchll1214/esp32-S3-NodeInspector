@@ -1,0 +1,95 @@
+/*
+ * Node Inspector — check loop (stage 3.5).
+ *
+ * The device half of the checker pipeline: it owns the worker task, the queue
+ * view and the persistence of every verdict. Everything that *decides*
+ * something lives elsewhere and is host-tested:
+ *
+ *   ni_sched_*    who runs next, concurrency, deadline, retest backoff
+ *   ni_check_*    what a transport outcome means for a node (§6.3)
+ *   ni_exec_*     the L1→L3 ladder itself (ni_checker_exec.c)
+ *
+ * This file only wires them: pull the queue out of the node table, claim a
+ * slot, run the ladder, apply the verdict, write the record and history ring.
+ *
+ * Run policy
+ *   - nothing is claimed unless the state machine is RUNNING (§9.1)
+ *   - nothing is claimed while the device has no network: an offline device
+ *     would otherwise burn the whole queue marking nodes down (§6.3)
+ *   - concurrency and the per-check deadline come from the config and are
+ *     clamped by the core, so a bad config row cannot wedge the checker
+ *
+ * Memory: the queue is a bounded static array sized for NI_STORE_MAX_NODES
+ * entries (~24 B each) plus one URI scratch buffer reused per check. Nothing
+ * grows with the number of nodes.
+ */
+#ifndef NI_CHECKER_H
+#define NI_CHECKER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "nodeinsp/check.h"
+#include "nodeinsp/sched.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* How many URIs one pass may queue: the node table cap. */
+#define NI_CHECKER_QUEUE_MAX 4096
+
+/* Size of the history ring reported through /api/checks. */
+#define NI_CHECKER_HISTORY_LEN 32
+
+/* Counters since boot, reported through /api/checks. */
+typedef struct {
+    uint32_t claims;          /* checks started */
+    uint32_t valid;
+    uint32_t invalid;
+    uint32_t retest;
+    uint32_t unsupported;
+    uint32_t network_error;   /* device-side, not the node's fault */
+    uint32_t timed_out;
+    uint32_t other;           /* auth/tls/remote/config */
+    uint32_t device_offline;  /* checks skipped because the device had no link */
+    uint32_t oom;             /* skipped because the ladder ran out of memory */
+    uint32_t last_ms;         /* unix seconds of the last completed check */
+    uint32_t last_latency_ms;
+    uint32_t queue_len;
+    uint32_t due;             /* entries claimable right now */
+    char last_result[24];     /* ni_result_name() of the last check */
+    char last_reason[48];
+    char status[20];          /* ni_sched_status_name() */
+} ni_checker_stats_t;
+
+/* Create the checker task. Like the downloader it idles unless the state
+ * machine is RUNNING, so creating it at boot does not violate IDLE. */
+bool ni_checker_start(void);
+
+/* Reload the queue from the node table. Called automatically when the node
+ * table changes (a collector ingest) and by the web API after an edit; a
+ * manual call is also the way to pick up a new concurrency/timeout config. */
+void ni_checker_reload(void);
+
+/* Ask the checker to re-check one node now, ignoring its retest timer.
+ * Returns false when the fingerprint is unknown. */
+bool ni_checker_request(uint32_t fingerprint);
+
+/* Ask for a full pass: every non-terminal node becomes due immediately. */
+void ni_checker_request_all(void);
+
+void ni_checker_stats(ni_checker_stats_t *out);
+
+/* Recent completed checks, oldest first, as JSON array text. Returns the
+ * number written (0 when the ring is empty). */
+int ni_checker_history_json(char *out, size_t cap);
+
+/* One history record by index (0 = oldest). Returns false when out of range. */
+bool ni_checker_history_at(int index, ni_check_record_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NI_CHECKER_H */

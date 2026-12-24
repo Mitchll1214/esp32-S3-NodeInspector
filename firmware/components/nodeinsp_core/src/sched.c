@@ -1,0 +1,254 @@
+/* Check scheduling policy (stage 3, p3_sched). Pure C, allocation-free.
+ * See sched.h for the contract. */
+#include "nodeinsp/sched.h"
+
+#include <string.h>
+
+/* A node that is finished gets this as next_due: far enough that no realistic
+ * run picks it up again, small enough not to trip a wrap-safe comparison. */
+#define NI_SCHED_DONE_FAR (0xF0000000u)
+
+const char *ni_sched_status_name(ni_sched_status_t s)
+{
+    switch (s) {
+    case NI_SCHED_IDLE: return "idle";
+    case NI_SCHED_READY: return "ready";
+    case NI_SCHED_BUSY: return "busy";
+    case NI_SCHED_BLOCKED_OFFLINE: return "blocked_offline";
+    case NI_SCHED_EMPTY: return "empty";
+    }
+    return "idle";
+}
+
+uint32_t ni_sched_concurrency_clamp(uint32_t configured)
+{
+    if (configured < NI_SCHED_CONCURRENCY_MIN) {
+        return NI_SCHED_CONCURRENCY_MIN;
+    }
+    if (configured > NI_SCHED_CONCURRENCY_MAX) {
+        return NI_SCHED_CONCURRENCY_MAX;
+    }
+    return configured;
+}
+
+void ni_sched_cfg_init(ni_sched_cfg_t *cfg, uint32_t concurrency,
+                       uint32_t timeout_ms, uint32_t retest_s)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    cfg->concurrency = ni_sched_concurrency_clamp(concurrency);
+    cfg->timeout_ms = ni_check_timeout_clamp(timeout_ms);
+    /* retest_s == 0 already means "default" inside the clamp. */
+    cfg->retest_s = ni_retest_interval_clamp(retest_s);
+}
+
+uint32_t ni_sched_in_flight(const ni_sched_entry_t *q, int n)
+{
+    if (q == NULL || n <= 0) {
+        return 0;
+    }
+    uint32_t used = 0;
+    for (int i = 0; i < n; i++) {
+        if (q[i].in_flight) {
+            used++;
+        }
+    }
+    return used;
+}
+
+/* Wrap-safe "a is at or before b". */
+static bool at_or_before(uint32_t a, uint32_t b)
+{
+    return (int32_t)(a - b) <= 0;
+}
+
+/* Claimable right now: not in flight and its due time has arrived. */
+static bool claimable(const ni_sched_entry_t *e, uint32_t now)
+{
+    return e != NULL && !e->in_flight && at_or_before(e->next_due, now);
+}
+
+ni_sched_status_t ni_sched_status(const ni_sched_entry_t *q, int n,
+                                  const ni_sched_cfg_t *cfg, bool online,
+                                  uint32_t now)
+{
+    (void)now;
+    if (q == NULL || n <= 0) {
+        return NI_SCHED_EMPTY;
+    }
+    /* Offline wins over everything: the queue is not examined and nothing is
+     * claimed, so a Wi-Fi outage cannot walk the queue marking nodes down. */
+    if (!online) {
+        return NI_SCHED_BLOCKED_OFFLINE;
+    }
+    const uint32_t conc = cfg != NULL ? cfg->concurrency : NI_SCHED_CONCURRENCY_MIN;
+    if (ni_sched_in_flight(q, n) >= conc) {
+        return NI_SCHED_BUSY;
+    }
+    return NI_SCHED_READY;
+}
+
+/* Ordering: priority desc, next_due asc, queued_at asc, fingerprint asc. */
+static bool better(const ni_sched_entry_t *a, const ni_sched_entry_t *b)
+{
+    if (a->priority != b->priority) {
+        return a->priority > b->priority;
+    }
+    if (a->next_due != b->next_due) {
+        return at_or_before(a->next_due, b->next_due);
+    }
+    if (a->queued_at != b->queued_at) {
+        return at_or_before(a->queued_at, b->queued_at);
+    }
+    return a->fingerprint < b->fingerprint;
+}
+
+int ni_sched_pick(const ni_sched_entry_t *q, int n, const ni_sched_cfg_t *cfg,
+                  bool online, uint32_t now)
+{
+    if (q == NULL || n <= 0 || !online) {
+        return -1;
+    }
+    const uint32_t conc = cfg != NULL ? cfg->concurrency : NI_SCHED_CONCURRENCY_MIN;
+    if (ni_sched_in_flight(q, n) >= conc) {
+        return -1;
+    }
+    int best = -1;
+    for (int i = 0; i < n; i++) {
+        if (!claimable(&q[i], now)) {
+            continue;
+        }
+        /* next_due in the far future marks a node that is done for this pass. */
+        if (q[i].next_due == NI_SCHED_DONE_FAR) {
+            continue;
+        }
+        if (best < 0 || better(&q[i], &q[best])) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+bool ni_sched_claim(ni_sched_entry_t *q, int n, int index,
+                    const ni_sched_cfg_t *cfg, bool online, uint32_t now)
+{
+    if (q == NULL || index < 0 || index >= n || !online) {
+        return false;
+    }
+    const uint32_t conc = cfg != NULL ? cfg->concurrency : NI_SCHED_CONCURRENCY_MIN;
+    ni_sched_entry_t *e = &q[index];
+    if (e->in_flight || e->next_due == NI_SCHED_DONE_FAR) {
+        return false;
+    }
+    if (ni_sched_in_flight(q, n) >= conc) {
+        return false;
+    }
+    e->in_flight = 1;
+    e->last_attempt = now;
+    return true;
+}
+
+uint32_t ni_sched_backoff_s(uint32_t base_s, uint16_t fail_count)
+{
+    if (base_s < NI_RETEST_MIN_S) {
+        base_s = NI_RETEST_MIN_S;
+    }
+    /* 1st failure keeps the base interval; each further consecutive failure
+     * doubles it. Shift counting avoids O(n) loops and overflow. */
+    uint32_t v = base_s;
+    for (uint16_t i = 0; i < fail_count && i < 8; i++) {
+        if (v > NI_SCHED_BACKOFF_MAX_S / 2u) {
+            return NI_SCHED_BACKOFF_MAX_S;
+        }
+        v *= 2u;
+    }
+    return v > NI_SCHED_BACKOFF_MAX_S ? NI_SCHED_BACKOFF_MAX_S : v;
+}
+
+void ni_sched_complete(ni_sched_entry_t *q, int index, ni_result_t r,
+                       const ni_sched_cfg_t *cfg, uint32_t now)
+{
+    if (q == NULL || index < 0) {
+        return;
+    }
+    ni_sched_entry_t *e = &q[index];
+    e->in_flight = 0;
+
+    if (r == NI_RESULT_OK) {
+        /* Valid: re-check for stability after one base interval. */
+        e->next_due = now + (cfg != NULL ? cfg->retest_s : NI_RETEST_DEFAULT_S);
+        return;
+    }
+    if (!ni_result_retryable(r)) {
+        e->next_due = NI_SCHED_DONE_FAR;
+        return;
+    }
+    if (r == NI_RESULT_TOO_MANY || r == NI_RESULT_DEVICE_OFFLINE) {
+        /* Not a verdict on the node: put it straight back so the next free
+         * slot retries it once resources/network recover. */
+        e->next_due = now;
+        return;
+    }
+    /* Node fault or a transient network error: back off so a dead node is not
+     * retried in a tight loop. The fail count lives on the node record; this
+     * module only knows the base interval, so use a single doubling step. */
+    const uint32_t base = cfg != NULL ? cfg->retest_s : NI_RETEST_DEFAULT_S;
+    e->next_due = now + ni_sched_backoff_s(base, 1);
+}
+
+int ni_sched_watchdog(const ni_sched_entry_t *q, int n, const ni_sched_cfg_t *cfg,
+                      uint32_t now)
+{
+    if (q == NULL || n <= 0) {
+        return -1;
+    }
+    const uint32_t limit_ms = cfg != NULL ? cfg->timeout_ms : NI_CHECK_TIMEOUT_DEFAULT_MS;
+    /* Seconds, rounded up, so a 12 s deadline is never reclaimed at 11.9 s. */
+    const uint32_t limit_s = (limit_ms + 999u) / 1000u;
+    for (int i = 0; i < n; i++) {
+        if (!q[i].in_flight) {
+            continue;
+        }
+        const uint32_t elapsed = now - q[i].last_attempt;
+        /* A backwards clock jump (now < last_attempt) must not fire. */
+        if (now < q[i].last_attempt) {
+            continue;
+        }
+        if (elapsed >= limit_s) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+uint32_t ni_sched_wait_s(const ni_sched_entry_t *q, int n,
+                         const ni_sched_cfg_t *cfg, bool online, uint32_t now)
+{
+    if (q == NULL || n <= 0) {
+        return UINT32_MAX;
+    }
+    if (!online) {
+        return UINT32_MAX;
+    }
+    const uint32_t conc = cfg != NULL ? cfg->concurrency : NI_SCHED_CONCURRENCY_MIN;
+    if (ni_sched_in_flight(q, n) >= conc) {
+        /* Slots free up when a check finishes or the watchdog fires. */
+        return 0;
+    }
+    uint32_t best = UINT32_MAX;
+    for (int i = 0; i < n; i++) {
+        const ni_sched_entry_t *e = &q[i];
+        if (e->in_flight || e->next_due == NI_SCHED_DONE_FAR) {
+            continue;
+        }
+        if (at_or_before(e->next_due, now)) {
+            return 0;
+        }
+        const uint32_t wait = e->next_due - now;
+        if (wait < best) {
+            best = wait;
+        }
+    }
+    return best;
+}

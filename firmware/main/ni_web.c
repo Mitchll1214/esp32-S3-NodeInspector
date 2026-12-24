@@ -11,6 +11,7 @@
 #include "esp_random.h"
 #include "esp_timer.h"
 
+#include "ni_checker.h"
 #include "ni_config.h"
 #include "ni_collector.h"
 #include "ni_fetch.h"
@@ -477,48 +478,535 @@ static esp_err_t api_collect(httpd_req_t *req)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Index page (placeholder until the phase-6 UI)                              */
+/* Nodes + check status (PRD §6, §10.1)                                       */
 /* ------------------------------------------------------------------------- */
+
+/* Longest URIs /api/nodes returns per row. Longer rows are truncated and
+ * flagged, never dropped: the UI can still show the node. */
+#define NI_WEB_NODE_URI_MAX 512
+#define NI_WEB_NODES_BODY_MAX (16 * 1024)
+/* Body of /api/nodes POST (delete / recheck requests). */
+#define NI_NODES_REQ_MAX 256
+
+static char s_nodes_json[NI_WEB_NODES_BODY_MAX];
+static char s_nodes_req[NI_NODES_REQ_MAX + 1];
+static ni_known_node_t s_nodes_rows[NI_CHECKER_QUEUE_MAX];
+
+/* Rows are rendered in insertion order; `offset`/`limit` bound the work so a
+ * full 4096-row table cannot exceed the server's send timeout in one call. */
+static int parse_query_int(httpd_req_t *req, const char *key, int fallback)
+{
+    char q[128];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) {
+        return fallback;
+    }
+    char val[16];
+    if (httpd_query_key_value(q, key, val, sizeof(val)) != ESP_OK) {
+        return fallback;
+    }
+    const long v = strtol(val, NULL, 10);
+    if (v < 0 || v > 1000000) {
+        return fallback;
+    }
+    return (int)v;
+}
+
+static esp_err_t api_nodes_get(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    const int total = ni_store_nodes(s_nodes_rows, NI_CHECKER_QUEUE_MAX);
+    int offset = parse_query_int(req, "offset", 0);
+    int limit = parse_query_int(req, "limit", 64);
+    if (limit <= 0) {
+        limit = 64;
+    }
+    if (limit > 128) {
+        limit = 128;
+    }
+    if (offset > total) {
+        offset = total;
+    }
+    int end = offset + limit;
+    if (end > total) {
+        end = total;
+    }
+
+    /* The URI is what makes a row actionable (it carries the server, port and
+     * transport); it is returned only to an authenticated admin. */
+    size_t used = 0;
+    int emitted = 0;
+    used += (size_t)snprintf(s_nodes_json + used, sizeof(s_nodes_json) - used,
+                             "{\"ok\":true,\"total\":%d,\"offset\":%d,"
+                             "\"limit\":%d,\"nodes\":[",
+                             total, offset, limit);
+    for (int i = offset; i < end && used + 1 < sizeof(s_nodes_json); i++) {
+        const ni_known_node_t *k = &s_nodes_rows[i];
+        char uri[NI_WEB_NODE_URI_MAX + 1];
+        size_t uri_len = 0;
+        const bool has_uri =
+            ni_store_seen_uri(k->fingerprint, uri, sizeof(uri), &uri_len);
+        /* Escape the URI for JSON; it can contain '"' in a #fragment name. */
+        char esc[NI_WEB_NODE_URI_MAX * 2 + 8];
+        size_t e = 0;
+        if (has_uri) {
+            for (size_t j = 0; j < uri_len && e + 2 < sizeof(esc); j++) {
+                const unsigned char c = (unsigned char)uri[j];
+                if (c == '"' || c == '\\') {
+                    esc[e++] = '\\';
+                    esc[e++] = (char)c;
+                } else if (c < 0x20) {
+                    esc[e++] = ' ';
+                } else {
+                    esc[e++] = (char)c;
+                }
+            }
+        }
+        esc[e] = '\0';
+        const int n = snprintf(
+            s_nodes_json + used, sizeof(s_nodes_json) - used,
+            "%s{\"fp\":\"%08x\",\"proto\":\"%s\",\"state\":\"%s\","
+            "\"latency_ms\":%u,\"success\":%u,\"fail\":%u,\"source\":%u,"
+            "\"first_seen\":%u,\"last_seen\":%u,\"last_check\":%u,"
+            "\"has_uri\":%s,\"uri\":\"%s\"}",
+            emitted ? "," : "", (unsigned)k->fingerprint,
+            ni_protocol_name((ni_protocol_t)k->protocol),
+            ni_check_state_name((ni_check_state_t)k->state),
+            (unsigned)k->latency_ms, (unsigned)k->success_count,
+            (unsigned)k->fail_count, (unsigned)k->source_id,
+            (unsigned)k->first_seen, (unsigned)k->last_seen,
+            (unsigned)k->last_check, has_uri ? "true" : "false", esc);
+        if (n < 0 || (size_t)n >= sizeof(s_nodes_json) - used) {
+            break; /* buffer full: the UI pages with offset/limit */
+        }
+        used += (size_t)n;
+        emitted++;
+    }
+    if (used + 2 < sizeof(s_nodes_json)) {
+        memcpy(s_nodes_json + used, "]}", 3);
+    } else {
+        s_nodes_json[sizeof(s_nodes_json) - 1] = '\0';
+    }
+    return send_json(req, s_nodes_json);
+}
+
+/* POST /api/nodes  {"action":"delete","fp":"1a2b3c4d"}
+ *              or {"action":"recheck","fp":"..."} / {"action":"recheck_all"} */
+static esp_err_t api_nodes_post(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    if (req->content_len == 0 || req->content_len > NI_NODES_REQ_MAX) {
+        return send_err(req, "413 Payload Too Large", "request too large");
+    }
+    size_t total = 0;
+    while (total < req->content_len) {
+        const int n = httpd_req_recv(req, s_nodes_req + total,
+                                     req->content_len - total);
+        if (n <= 0) {
+            return send_err(req, "400 Bad Request", "body read failed");
+        }
+        total += (size_t)n;
+    }
+    s_nodes_req[total] = '\0';
+
+    ni_json_pool_t *pool = (ni_json_pool_t *)calloc(1, sizeof(*pool));
+    if (pool == NULL) {
+        return send_err(req, "500 Internal Server Error", "out of memory");
+    }
+    const ni_json_value_t *root = ni_json_parse(pool, s_nodes_req);
+    if (root == NULL || root->type != NI_JSON_OBJECT) {
+        free(pool);
+        return send_err(req, "400 Bad Request", "body is not a JSON object");
+    }
+    char action[16];
+    const char *a = ni_json_get_str(root, "action", "");
+    snprintf(action, sizeof(action), "%s", a);
+    /* Fingerprint travels as 8 hex chars so JSON number precision cannot
+     * mangle it (a 32-bit value is fine, but hex matches the UI and logs). */
+    const char *fps = ni_json_get_str(root, "fp", "");
+    free(pool);
+
+    if (strcmp(action, "recheck_all") == 0) {
+        ni_checker_request_all();
+        return send_json(req, "{\"ok\":true,\"queued\":\"all\"}");
+    }
+    char *endp = NULL;
+    const unsigned long fp = strtoul(fps, &endp, 16);
+    if (fps[0] == '\0' || endp == NULL || *endp != '\0' || fp == 0 ||
+        fp > 0xFFFFFFFFul) {
+        return send_err(req, "400 Bad Request", "missing or invalid fp");
+    }
+    if (strcmp(action, "delete") == 0) {
+        const bool gone = ni_store_node_del((uint32_t)fp);
+        ni_store_flush();
+        ni_checker_reload();
+        return send_json(req, gone ? "{\"ok\":true,\"deleted\":true}"
+                                   : "{\"ok\":false,\"error\":\"not found\"}");
+    }
+    if (strcmp(action, "recheck") == 0) {
+        if (!ni_checker_request((uint32_t)fp)) {
+            return send_err(req, "404 Not Found", "unknown node");
+        }
+        return send_json(req, "{\"ok\":true,\"queued\":true}");
+    }
+    return send_err(req, "400 Bad Request", "unknown action");
+}
+
+/* GET /api/checks: scheduler state, counters and the recent history ring. */
+static esp_err_t api_checks(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    ni_checker_stats_t cs;
+    ni_checker_stats(&cs);
+    static char hist[4096];
+    const int n = ni_checker_history_json(hist, sizeof(hist));
+    char json[8192];
+    const int used = snprintf(
+        json, sizeof(json),
+        "{\"ok\":true,\"sched\":{\"status\":\"%s\",\"queue\":%lu,\"due\":%lu},"
+        "\"runs\":{\"claims\":%lu,\"valid\":%lu,\"invalid\":%lu,\"retest\":%lu,"
+        "\"unsupported\":%lu,\"network_error\":%lu,\"timeout\":%lu,"
+        "\"other\":%lu,\"device_offline\":%lu,\"oom\":%lu},"
+        "\"last\":{\"at\":%lu,\"latency_ms\":%lu,\"result\":\"%s\","
+        "\"reason\":\"%s\"},\"history\":%s}",
+        cs.status, (unsigned long)cs.queue_len, (unsigned long)cs.due,
+        (unsigned long)cs.claims, (unsigned long)cs.valid,
+        (unsigned long)cs.invalid, (unsigned long)cs.retest,
+        (unsigned long)cs.unsupported, (unsigned long)cs.network_error,
+        (unsigned long)cs.timed_out, (unsigned long)cs.other,
+        (unsigned long)cs.device_offline, (unsigned long)cs.oom,
+        (unsigned long)cs.last_ms, (unsigned long)cs.last_latency_ms,
+        cs.last_result[0] != '\0' ? cs.last_result : "none", cs.last_reason,
+        n >= 0 ? hist : "[]");
+    if (used < 0 || (size_t)used >= sizeof(json)) {
+        return send_err(req, "500 Internal Server Error", "response too large");
+    }
+    return send_json(req, json);
+}
+
+/* POST /api/checks/run: re-check everything now (admin "检测全部"). */
+static esp_err_t api_checks_run(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    if (strcmp(ni_state_current_name(), "running") != 0) {
+        /* The checker only claims work while RUNNING (§9.1); say so instead of
+         * reporting a queued run that would never happen. */
+        return send_err(req, "409 Conflict", "device is not running");
+    }
+    ni_checker_request_all();
+    return send_json(req, "{\"ok\":true,\"queued\":\"all\"}");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Index page: the whole admin UI is one self-contained document              */
+/* ------------------------------------------------------------------------- */
+
+/* The UI is embedded, not fetched: the device lives on a LAN with no internet
+ * and often with no link at all, so a CDN font or a bundled JS framework would
+ * be a dependency it cannot satisfy. Everything below is plain HTML/CSS/JS,
+ * and the page holds no secrets — the data arrives through the authenticated
+ * /api/* endpoints. Served with HTTPD_RESP_USE_STRLEN (it is far larger than
+ * any stack buffer would allow). */
+static const char NI_INDEX_HTML[] =
+    "<!doctype html><html lang=zh><head><meta charset=utf-8>"
+    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>ESP32-S3 Node Inspector</title><style>"
+    ":root{--bg:#0b0f1a;--card:#131a2b;--line:#263155;--fg:#c7d2fe;--dim:#7185b8;"
+    "--ok:#34d399;--warn:#fbbf24;--bad:#f87171;--acc:#818cf8}"
+    "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);"
+    "font:14px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif}"
+    "header{display:flex;gap:12px;align-items:center;padding:12px 18px;"
+    "border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);"
+    "z-index:5;flex-wrap:wrap}h1{font-size:15px;margin:0;font-weight:600}"
+    "main{padding:18px;max-width:1200px;margin:0 auto}"
+    "nav{display:flex;gap:6px;flex-wrap:wrap}"
+    "nav button{background:none;border:1px solid transparent;color:var(--dim);"
+    "padding:5px 10px;border-radius:7px;cursor:pointer;font:inherit}"
+    "nav button.on{background:var(--card);border-color:var(--line);color:var(--fg)}"
+    ".card{background:var(--card);border:1px solid var(--line);border-radius:10px;"
+    "padding:14px 16px;margin:0 0 14px}.row{display:flex;gap:10px;flex-wrap:wrap;"
+    "align-items:center}.grow{flex:1 1 220px}.dim{color:var(--dim)}"
+    ".kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}"
+    ".kv div{background:#0f1725;border-radius:8px;padding:8px 10px}"
+    ".kv b{display:block;font-size:16px;font-weight:600}"
+    ".kv span{font-size:11px;color:var(--dim);letter-spacing:.4px;text-transform:uppercase}"
+    "button.act{background:#1e2740;border:1px solid var(--line);color:var(--fg);"
+    "padding:7px 12px;border-radius:8px;cursor:pointer;font:inherit}"
+    "button.act:hover{border-color:var(--acc)}button.act:disabled{opacity:.45;"
+    "cursor:not-allowed}button.pri{background:var(--acc);border-color:var(--acc);"
+    "color:#0b0f1a;font-weight:600}button.danger{color:var(--bad);"
+    "border-color:#4b2233}input,select,textarea{background:#0f1725;color:var(--fg);"
+    "border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;"
+    "width:100%}label{display:block;font-size:11px;color:var(--dim);margin:0 0 4px;"
+    "letter-spacing:.4px;text-transform:uppercase}.grid2{display:grid;"
+    "grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}"
+    "table{width:100%;border-collapse:collapse;font-size:13px}"
+    "th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #1d2740;"
+    "vertical-align:top}th{font-size:11px;color:var(--dim);text-transform:uppercase;"
+    "letter-spacing:.4px;font-weight:600}tr:last-child td{border-bottom:none}"
+    ".pill{display:inline-block;padding:1px 8px;border-radius:99px;font-size:11px;"
+    "border:1px solid var(--line)}.pill.ok{color:var(--ok);border-color:#14532d}"
+    ".pill.warn{color:var(--warn);border-color:#4a3a10}"
+    ".pill.bad{color:var(--bad);border-color:#4b2233}"
+    ".pill.dim{color:var(--dim)}code{font-family:ui-monospace,Menlo,Consolas,"
+    "monospace;font-size:12px;word-break:break-all;color:#9db2e8}"
+    ".log{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;"
+    "max-height:210px;overflow:auto;white-space:pre-wrap;color:var(--dim)}"
+    "#toast{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;"
+    "gap:8px;z-index:50}#toast div{background:#1b2540;border:1px solid var(--line);"
+    "border-left:3px solid var(--acc);padding:9px 12px;border-radius:8px;"
+    "box-shadow:0 6px 22px #0008;max-width:340px}"
+    "#toast div.bad{border-left-color:var(--bad)}#toast div.ok{border-left-color:var(--ok)}"
+    ".hide{display:none!important}@media(max-width:560px){main{padding:12px}"
+    "th:nth-child(6),td:nth-child(6){display:none}}"
+    "</style></head><body>"
+    "<header><h1>&#128225; Node Inspector</h1>"
+    "<nav id=nav></nav><span class=grow></span>"
+    "<span class=dim id=hdr></span>"
+    "<button class=act id=btnAuth>登录</button>"
+    "<button class=act id=btnStart>开始</button>"
+    "<button class=act danger id=btnStop>停止</button></header>"
+    "<main>"
+    /* --- overview --- */
+    "<section id=p-ov><div class=card><div class=kv id=ovKv></div></div>"
+    "<div class=card><h3 style='margin:0 0 8px'>检测</h3><div class=kv id=ckKv></div>"
+    "<div class=row style='margin-top:12px'>"
+    "<button class=act id=btnRunAll>全部重新检测</button>"
+    "<button class=act id=btnRefNodes>刷新节点</button>"
+    "<span class=dim id=ckStatus></span></div></div>"
+    "<div class=card><h3 style='margin:0 0 8px'>状态变化</h3>"
+    "<div class=log id=ovLog></div></div></section>"
+    /* --- nodes --- */
+    "<section id=p-nd class=hide><div class=card><div class=row>"
+    "<div class=grow><label>筛选（服务器 / 指纹 / 协议）</label>"
+    "<input id=ndFilter placeholder='例如 1.2.3.4 或 vless'></div>"
+    "<div><label>状态</label><select id=ndState><option value=''>全部</option>"
+    "<option>valid</option><option>retest</option><option>invalid</option>"
+    "<option>pending</option><option>unsupported</option>"
+    "<option>config_error</option><option>timeout</option>"
+    "<option>auth_failed</option></select></div></div>"
+    "<div class=row style='margin-top:10px'><span class=dim id=ndInfo></span>"
+    "<span class=grow></span><button class=act id=ndPrev>上一页</button>"
+    "<button class=act id=ndNext>下一页</button></div></div>"
+    "<div class=card><table><thead><tr><th>服务器</th><th>协议</th><th>状态</th>"
+    "<th>延迟</th><th>成败</th><th>最后检测</th><th></th></tr></thead>"
+    "<tbody id=ndBody></tbody></table></div></section>"
+    /* --- history --- */
+    "<section id=p-hi class=hide><div class=card><table><thead><tr>"
+    "<th>时间</th><th>指纹</th><th>协议</th><th>结果</th><th>阶段</th>"
+    "<th>延迟</th><th>原因</th><th>检测器</th></tr></thead>"
+    "<tbody id=hiBody></tbody></table></div></section>"
+    /* --- sources --- */
+    "<section id=p-sr class=hide><div class=card><div class=row>"
+    "<span class=dim>订阅数据源（GitHub raw / 任意 HTTPS 订阅）</span>"
+    "<span class=grow></span><button class=act id=btnFetch>立即拉取</button>"
+    "<button class=act pri id=btnSaveSrc>保存</button></div>"
+    "<div id=srList style='margin-top:12px'></div></div></section>"
+    /* --- config --- */
+    "<section id=p-cf class=hide><div class=card><div class=grid2>"
+    "<div><label>设备名</label><input id=cfName></div>"
+    "<div><label>Wi-Fi SSID</label><input id=cfSsid></div>"
+    "<div><label>Wi-Fi 密码（留空=不改）</label><input id=cfWifi type=password></div>"
+    "<div><label>管理密码（留空=不改）</label><input id=cfPass type=password></div>"
+    "<div><label>批量大小 50-500</label><input id=cfBatch type=number></div>"
+    "<div><label>并发 1-2</label><input id=cfConc type=number></div>"
+    "<div><label>单节点超时 ms</label><input id=cfTo type=number></div>"
+    "<div><label>复检间隔 分钟</label><input id=cfRet type=number></div>"
+    "<div><label>上传批量 1-100</label><input id=cfUp type=number></div>"
+    "<div><label>最大重试 0-5</label><input id=cfRetry type=number></div>"
+    "<div><label>云 API 地址</label><input id=cfApi placeholder='https://...'></div>"
+    "<div><label>云 API 令牌（留空=不改）</label><input id=cfTok type=password></div>"
+    "<div><label>同步间隔 秒</label><input id=cfSync type=number></div></div>"
+    "<div class=row style='margin-top:14px'><button class='act pri' id=btnSaveCf>"
+    "保存配置</button><span class=dim id=cfMsg></span></div></div></section>"
+    "</main><div id=toast></div><script>\"use strict\";"
+    "var $=function(s){return document.querySelector(s)};"
+    "var GRP={valid:'ok',ok:'ok',retest:'warn',pending:'warn',timeout:'warn',"
+    "unsupported:'dim',config_error:'bad',invalid:'bad',auth_failed:'bad',"
+    "tls_error:'bad',remote_error:'bad',network_error:'dim'};"
+    "function el(t,c,h){var e=document.createElement(t);if(c)e.className=c;"
+    "if(h!=null)e.innerHTML=h;return e}"
+    /* HTML-escape built entirely from code-unit comparisons: no markup
+     * character and no backslash escape appears in the source, so the C
+     * literal, the embedded <script> and any validator cannot disagree about
+     * where the string ends. */
+    "function esc(v){var s=String(v==null?'':v);var o='';"
+    "for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);"
+    "if(c===38)o+='&amp;';else if(c===60)o+='&lt;';else if(c===62)o+='&gt;';"
+    "else if(c===34)o+='&quot;';else if(c===39)o+='&#39;';else o+=s.charAt(i)}return o}"
+    "function toast(m,k){var d=el('div',k||'',esc(m));$('#toast').appendChild(d);"
+    "setTimeout(function(){d.remove()},4200)}"
+    /* No password is kept in JS: login exchanges it for an HttpOnly-free but
+     * session-bound cookie, which the browser sends on its own. */
+    "var tab='ov',ndOff=0,NDN=20,ndTotal=0;"
+    "function api(path,opt){opt=opt||{};var h={'Content-Type':'application/json'};"
+    "return fetch(path,{method:opt.method||'GET',"
+    "headers:h,body:opt.body?JSON.stringify(opt.body):undefined,"
+    "credentials:'same-origin'}).then(function(r){return r.json().catch(function(){"
+    "return {ok:false,error:'HTTP '+r.status}}).then(function(j){"
+    "if(!r.ok||j.ok===false)throw new Error(j.error||('HTTP '+r.status));return j})})}"
+    "function pill(s){return '<span class=\"pill '+(GRP[s]||'dim')+'\">'+esc(s)+'</span>'}"
+    "function ts(u){if(!u)return '-';var d=new Date(u*1000);"
+    "return d.toLocaleString('zh-CN',{hour12:false})}"
+    "function ago(u){if(!u)return '-';var s=Math.max(0,Math.floor(Date.now()/1000-u));"
+    "if(s<60)return s+' 秒前';if(s<3600)return Math.floor(s/60)+' 分钟前';"
+    "if(s<86400)return Math.floor(s/3600)+' 小时前';return Math.floor(s/86400)+' 天前'}"
+    "var TABS=[['ov','概览'],['nd','节点'],['hi','检测历史'],['sr','数据源'],['cf','配置']];"
+    "function renderNav(){var n=$('#nav');n.innerHTML='';TABS.forEach(function(t){"
+    "var b=el('button',t[0]===tab?'on':'',t[1]);b.onclick=function(){tab=t[0];"
+    "renderNav();TABS.forEach(function(x){$('#p-'+x[0]).classList.toggle('hide',"
+    "x[0]!==tab)});refresh()};n.appendChild(b)})}"
+    "function loadOverview(){return api('/api/state').then(function(j){"
+    "var d=j.device,h=j.hardware,w=j.wifi,f=j.fw;"
+    "$('#hdr').textContent=f.version+' / '+d.state;"
+    "$('#ovKv').innerHTML=[[d.state,'状态'],[w.ip||'-','IP'],[w.rssi+' dBm','信号'],"
+    "[Math.floor(j.uptime_ms/1e3)+' s','运行时长'],[f.version+' @'+f.slot,'固件'],"
+    "[(h.free_heap/1024).toFixed(0)+' KB','可用堆'],[(h.free_psram/1024).toFixed(0)+' KB','可用 PSRAM'],"
+    "[w.reconnects,'重连次数']].map(function(x){return '<div><span>'+x[1]+'</span><b>'+"
+    "esc(x[0])+'</b></div>'}).join('');"
+    "$('#ovLog').textContent=j.history||'(无)';"
+    /* The device is armed between START and STOP: only one of the two buttons
+     * makes sense at a time. */
+    "var running=d.state==='running'||d.state==='starting';"
+    "$('#btnStart').disabled=running;$('#btnStop').disabled=!running;"
+    "return api('/api/checks')}).then(function(j){var r=j.runs,l=j.last;"
+    "$('#ckKv').innerHTML=[['valid','有效'],['invalid','失效'],['retest','复检'],"
+    "['unsupported','不支持'],['network_error','网络错误'],['timeout','超时']]"
+    ".map(function(k){return '<div><span>'+k[1]+'</span><b>'+r[k[0]]+'</b></div>'}).join('')"
+    "+'<div><span>队列</span><b>'+j.sched.queue+'</b></div>';"
+    "$('#ckStatus').textContent='调度: '+j.sched.status+' · 上次: '+l.result+"
+    "' '+l.reason+' ('+l.latency_ms+' ms)'}).catch(function(e){"
+    "toast('读取失败: '+e.message,'bad')})}"
+    "function loadNodes(){var q='/api/nodes?offset='+ndOff+'&limit='+NDN;"
+    "return api(q).then(function(j){ndTotal=j.total;var f=($('#ndFilter')"
+    ".value||'').toLowerCase(),st=$('#ndState').value;var rows=j.nodes.filter(function(n){"
+    "if(st&&n.state!==st)return false;if(!f)return true;"
+    "return (n.uri||'').toLowerCase().indexOf(f)>=0||n.fp.indexOf(f)>=0||"
+    "n.proto.indexOf(f)>=0});$('#ndInfo').textContent='共 '+j.total+' 个节点，显示 '+"
+    "(j.nodes.length?ndOff+1:0)+'-'+(ndOff+j.nodes.length);"
+    "var tb=$('#ndBody');tb.innerHTML='';"
+    "rows.forEach(function(n){var host=n.uri?((n.uri.split('://')[1]||'').split(/[?#]/)[0]):'-';"
+    "var tr=el('tr','','<td><code>'+esc(host)+'</code><br><span class=dim>'+n.fp+'</span></td>'"
+    "+'<td>'+esc(n.proto)+'</td><td>'+pill(n.state)+'</td>'"
+    "+'<td>'+(n.latency_ms?n.latency_ms+' ms':'-')+'</td>'"
+    "+'<td>'+n.success+'/'+n.fail+'</td><td>'+ago(n.last_check)+'</td>');"
+    "var td=el('td','');var b1=el('button','act','重检');b1.onclick=function(){"
+    "api('/api/nodes',{method:'POST',body:{action:'recheck',fp:n.fp}}).then(function(){"
+    "toast('已排队 '+n.fp,'ok')}).catch(function(e){toast(e.message,'bad')})};"
+    "var b2=el('button','act danger','删除');b2.style.marginLeft='6px';"
+    "b2.onclick=function(){if(!confirm('删除节点 '+n.fp+' ?'))return;"
+    "api('/api/nodes',{method:'POST',body:{action:'delete',fp:n.fp}}).then(function(){"
+    "toast('已删除','ok');loadNodes()}).catch(function(e){toast(e.message,'bad')})};"
+    "td.appendChild(b1);td.appendChild(b2);tr.appendChild(td);tb.appendChild(tr)});"
+    "$('#ndPrev').disabled=ndOff<=0;$('#ndNext').disabled=ndOff+NDN>=j.total;"
+    "if(!rows.length)tb.innerHTML='<tr><td colspan=7 class=dim>没有匹配的节点</td></tr>'})"
+    ".catch(function(e){toast('节点读取失败: '+e.message,'bad')})}"
+    "function loadHistory(){return api('/api/checks').then(function(j){"
+    "var tb=$('#hiBody');tb.innerHTML='';"
+    "var h=(j.history||[]).slice().reverse();"
+    "h.forEach(function(r){var tr=el('tr','','<td>'+ts(r.at)+'</td><td><code>'+r.fp+"
+    "'</code></td><td>'+esc(r.proto)+'</td><td>'+pill(r.state)+'</td><td>L'+r.level+"
+    "' / '+esc(r.reach)+'</td><td>'+(r.latency_ms||0)+' ms</td><td>'+esc(r.reason)+"
+    "'</td><td class=dim>'+esc(r.checker)+'</td>');tb.appendChild(tr)});"
+    "if(!h.length)tb.innerHTML='<tr><td colspan=8 class=dim>还没有完成的检测</td></tr>'})}"
+    "function loadSources(){return api('/api/sources').then(function(j){"
+    "var box=$('#srList');box.innerHTML='';"
+    "(j.sources||[]).forEach(function(s,i){var d=el('div','card');"
+    "d.innerHTML='<div class=grid2><div><label>名称</label><input data-k=name value=\"'+"
+    "esc(s.name)+'\"></div><div><label>URL</label><input data-k=url value=\"'+"
+    "esc(s.url)+'\"></div><div><label>类型</label><select data-k=type>'+"
+    "['raw','repo','api','http'].map(function(t){return '<option'+(t===s.type?"
+    "' selected':'')+'>'+t+'</option>'}).join('')+'</select></div>'"
+    "+'<div><label>解析器</label><select data-k=parser>'+['auto','txt','base64',"
+    "'json','yaml'].map(function(t){return '<option'+(t===s.parser?' selected':'')+"
+    "'>'+t+'</option>'}).join('')+'</select></div>'"
+    "+'<div><label>间隔 秒</label><input data-k=fetch_interval_s type=number value=\"'+"
+    "esc(s.fetch_interval_s)+'\"></div><div><label>启用</label><select data-k=enabled>'"
+    "+'<option value=1'+(s.enabled?' selected':'')+'>是</option><option value=0'+"
+    "(s.enabled?'':' selected')+'>否</option></select></div></div>"
+    "+'<div class=dim style=\"margin-top:8px\">状态 '+esc(s.status)+' · 上次 '+"
+    "ts(s.last_fetch)+' · 解析 '+esc(s.nodes_last||0)+' · '+(s.etag?"
+    "'有 ETag':'无缓存')+'</div>';"
+    "box.appendChild(d)});"
+    "if(!(j.sources||[]).length)box.innerHTML='<div class=dim>还没有数据源</div>'})}"
+    "function saveSources(){var rows=[];"
+    "document.querySelectorAll('#srList .card').forEach(function(d){var o={};"
+    "d.querySelectorAll('[data-k]').forEach(function(f){o[f.dataset.k]=f.value});"
+    "rows.push(o)});"
+    "return api('/api/sources',{method:'POST',body:{sources:rows}}).then(function(j){"
+    "toast('已保存 '+j.stored+' 个数据源','ok');loadSources()})}"
+    "function loadConfig(){return api('/api/config').then(function(j){var c=j.config;"
+    "$('#cfName').value=c.device_name||'';$('#cfSsid').value=c.wifi_ssid||'';"
+    "$('#cfBatch').value=c.batch_size;$('#cfConc').value=c.check_concurrency;"
+    "$('#cfTo').value=c.check_timeout_ms;$('#cfRet').value=c.retest_interval_min;"
+    "$('#cfUp').value=c.batch_upload_size;$('#cfRetry').value=c.max_retry;"
+    "$('#cfApi').value=c.api_base_url||'';$('#cfSync').value=c.sync_interval_s;"
+    "$('#cfMsg').textContent='Wi-Fi '+(c.wifi_pass_set?'已设置':'未设置')})}"
+    "function saveConfig(){var b={device_name:$('#cfName').value,"
+    "wifi_ssid:$('#cfSsid').value,batch_size:+$('#cfBatch').value,"
+    "check_concurrency:+$('#cfConc').value,check_timeout_ms:+$('#cfTo').value,"
+    "retest_interval_min:+$('#cfRet').value,batch_upload_size:+$('#cfUp').value,"
+    "max_retry:+$('#cfRetry').value,api_base_url:$('#cfApi').value,"
+    "sync_interval_s:+$('#cfSync').value};"
+    "if($('#cfWifi').value)b.wifi_pass=$('#cfWifi').value;"
+    "if($('#cfPass').value)b.admin_pass=$('#cfPass').value;"
+    "return api('/api/config',{method:'POST',body:b}).then(function(){"
+    "toast('配置已保存','ok');$('#cfMsg').textContent='已保存'})"
+    ".catch(function(e){toast(e.message,'bad')})}"
+    "function refresh(){if(tab==='ov')return loadOverview();"
+    "if(tab==='nd')return loadNodes();if(tab==='hi')return loadHistory();"
+    "if(tab==='sr')return loadSources();return loadConfig()}"
+    "function ctl(p){return api('/api/control/'+p,{method:'POST'})"
+    ".then(function(){toast(p==='start'?'已开始':'正在停止','ok');loadOverview()})"
+    ".catch(function(e){toast(e.message,'bad')})}"
+    "$('#btnStart').onclick=function(){ctl('start')};"
+    "$('#btnStop').onclick=function(){ctl('stop')};"
+    "$('#btnRunAll').onclick=function(){api('/api/checks/run',{method:'POST'})"
+    ".then(function(){toast('已排队全部检测','ok')})"
+    ".catch(function(e){toast(e.message,'bad')})};"
+    "$('#btnRefNodes').onclick=function(){loadNodes()};"
+    "$('#btnFetch').onclick=function(){api('/api/sources/fetch',{method:'POST'})"
+    ".then(function(){toast('已请求拉取','ok')}).catch(function(e){toast(e.message,'bad')})};"
+    "$('#btnSaveSrc').onclick=saveSources;$('#btnSaveCf').onclick=saveConfig;"
+    "$('#ndPrev').onclick=function(){ndOff=Math.max(0,ndOff-NDN);loadNodes()};"
+    "$('#ndNext').onclick=function(){ndOff+=NDN;loadNodes()};"
+    "$('#ndFilter').oninput=function(){loadNodes()};"
+    "$('#ndState').onchange=function(){loadNodes()};"
+    "$('#btnAuth').onclick=function(){"
+    "if(!window.confirm){return}"
+    "var p=prompt('管理密码（首次使用可留空）');"
+    "if(p===null)return;"
+    "api('/api/login',{method:'POST',body:{password:p}}).then(function(){"
+    "toast('已登录','ok');refresh()}).catch(function(e){toast(e.message,'bad')})};"
+    "$('#btnAuth').title='登录 / 刷新会话';"
+    "renderNav();refresh();setInterval(function(){if(tab==='ov')loadOverview()},5000);"
+    "</script></body></html>";
 
 static esp_err_t index_page(httpd_req_t *req)
 {
-    ni_state_snapshot_t snap;
-    ni_state_snapshot(&snap);
-    ni_hwinfo_t hw;
-    ni_hwinfo_collect(&hw);
-    char page[1536];
-    snprintf(page, sizeof(page),
-             "<!doctype html><meta charset=utf-8>"
-             "<meta name=viewport content='width=device-width,initial-scale=1'>"
-             "<title>Node Inspector</title>"
-             "<style>body{background:#0b0f1a;color:#c7d2fe;font:14px system-ui;"
-             "margin:0;padding:24px}a{color:#818cf8}.c{background:#131a2b;"
-             "border:1px solid #263155;border-radius:10px;padding:16px;margin:12px 0}"
-             "h1{font-size:18px;margin:0 0 4px}</style>"
-             "<h1>ESP32-S3 Node Inspector</h1>"
-             "<div class=c>state <b>%s</b> &middot; armed %s &middot; uptime %u s</div>"
-             "<div class=c>wifi %s &middot; %s &middot; rssi %d dBm</div>"
-             "<div class=c>flash %u B &middot; psram %u B &middot; free heap %u B"
-             " &middot; largest internal %u B</div>"
-             "<div class=c>API: <a href=/api/state>/api/state</a> &middot; "
-             "<a href=/api/config>/api/config</a></div>"
-             "<div class=c>Full UI arrives in phase 6; control via "
-             "POST /api/control/start | /api/control/stop</div>",
-             ni_state_current_name(), snap.shell.armed ? "yes" : "no",
-             (unsigned)(now_ms() / 1000), ni_wifi_state_name(), ni_wifi_ip(),
-             (int)ni_wifi_rssi(), (unsigned)hw.flash_size,
-             (unsigned)hw.psram_size, (unsigned)hw.free_heap,
-             (unsigned)hw.largest_internal);
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
-    return httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
+    /* No caching: the page ships with the firmware, so a stale copy after an
+     * OTA would talk to an API that no longer matches. */
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, NI_INDEX_HTML, HTTPD_RESP_USE_STRLEN);
 }
 
 void ni_web_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 12;
-    config.stack_size = 8192;
+    /* 16 routes below; the IDF default is 8, so raise it explicitly. */
+    config.max_uri_handlers = 20;
+    /* The web task renders node/history JSON (multi-KB) and parses a source
+     * table body, so it needs more stack than the default 4 KB. */
+    config.stack_size = 10240;
     config.recv_wait_timeout = 10;
     config.send_wait_timeout = 10;
     config.lru_purge_enable = true;
@@ -540,6 +1028,10 @@ void ni_web_start(void)
         {.uri = "/api/sources", .method = HTTP_POST, .handler = api_sources_post},
         {.uri = "/api/sources/fetch", .method = HTTP_POST, .handler = api_sources_fetch},
         {.uri = "/api/collect", .method = HTTP_GET, .handler = api_collect},
+        {.uri = "/api/nodes", .method = HTTP_GET, .handler = api_nodes_get},
+        {.uri = "/api/nodes", .method = HTTP_POST, .handler = api_nodes_post},
+        {.uri = "/api/checks", .method = HTTP_GET, .handler = api_checks},
+        {.uri = "/api/checks/run", .method = HTTP_POST, .handler = api_checks_run},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         if (httpd_register_uri_handler(s_server, &routes[i]) != ESP_OK) {
