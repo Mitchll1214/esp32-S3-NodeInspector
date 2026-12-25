@@ -50,8 +50,9 @@ typedef enum {
 } ni_vless_atype_t;
 
 /* Most bytes a VLESS request header can take: version+uuid+addon_len+cmd+
- * port+atype + a 255-byte domain. A buffer of this size always suffices. */
-#define NI_VLESS_HEADER_MAX (1u + 16u + 1u + 1u + 2u + 1u + 255u)
+ * port+atype + a length byte + a 255-byte domain. A buffer of this size
+ * always suffices. */
+#define NI_VLESS_HEADER_MAX (1u + 16u + 1u + 1u + 2u + 1u + 1u + 255u)
 
 /* The L3 test target: what the tunnel is asked to open. */
 #define NI_VLESS_TARGET_MAX 255
@@ -112,6 +113,8 @@ size_t ni_vless_response_need(const uint8_t *seen, size_t seen_len);
  */
 #define NI_VLESS_WS_KEY_MAX 32
 #define NI_VLESS_WS_REQ_MAX 512
+/* Longest ws_path this module builds a request for; node.h keeps ws_path[64]. */
+#define NI_VLESS_WS_PATH_MAX 64
 size_t ni_vless_ws_request(const char *host_header, const char *path,
                            const char *ws_key, uint8_t *out, size_t cap);
 

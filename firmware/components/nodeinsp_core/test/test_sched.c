@@ -148,7 +148,7 @@ static void test_complete_ok(void)
     ni_sched_cfg_t c = cfg_default();
     ni_sched_entry_t q[1] = {mk(1, 0, 0, 0)};
     ni_sched_claim(q, 1, 0, &c, true, 100);
-    ni_sched_complete(q, 0, NI_RESULT_OK, &c, 120);
+    ni_sched_complete(q, 1, 0, NI_RESULT_OK, &c, 120);
     NI_CHECK(q[0].in_flight == 0);
     /* Valid nodes are re-checked after the base interval, not immediately. */
     NI_CHECK(q[0].next_due == 120 + NI_RETEST_DEFAULT_S);
@@ -159,7 +159,7 @@ static void test_complete_failure_backs_off(void)
     ni_sched_cfg_t c = cfg_default();
     ni_sched_entry_t q[1] = {mk(1, 0, 0, 0)};
     ni_sched_claim(q, 1, 0, &c, true, 100);
-    ni_sched_complete(q, 0, NI_RESULT_TIMEOUT, &c, 100);
+    ni_sched_complete(q, 1, 0, NI_RESULT_TIMEOUT, &c, 100);
     /* Must not be claimable again at the same instant. */
     NI_CHECK(q[0].next_due > 100);
     NI_CHECK(ni_sched_pick(q, 1, &c, true, 100) == -1);
@@ -170,7 +170,7 @@ static void test_complete_terminal(void)
     ni_sched_cfg_t c = cfg_default();
     ni_sched_entry_t q[1] = {mk(1, 0, 0, 0)};
     ni_sched_claim(q, 1, 0, &c, true, 0);
-    ni_sched_complete(q, 0, NI_RESULT_UNSUPPORTED, &c, 100);
+    ni_sched_complete(q, 1, 0, NI_RESULT_UNSUPPORTED, &c, 100);
     /* Unsupported nodes are not retried: they would just burn the budget. */
     NI_CHECK(ni_sched_pick(q, 1, &c, true, 100) == -1);
     NI_CHECK(ni_sched_pick(q, 1, &c, true, 0xEFFFFFFFu) == -1);
@@ -182,10 +182,13 @@ static void test_complete_oom_requeues(void)
     ni_sched_cfg_t c = cfg_default();
     ni_sched_entry_t q[1] = {mk(1, 0, 0, 0)};
     ni_sched_claim(q, 1, 0, &c, true, 0);
-    ni_sched_complete(q, 0, NI_RESULT_TOO_MANY, &c, 50);
-    /* Out of memory is not a verdict: retry as soon as a slot is free. */
-    NI_CHECK(q[0].next_due == 50);
-    NI_CHECK(ni_sched_pick(q, 1, &c, true, 50) == 0);
+    ni_sched_complete(q, 1, 0, NI_RESULT_TOO_MANY, &c, 50);
+    /* Out of memory is not a verdict, but it must not re-arm at `now` either:
+     * a fast-failing check would spin claim→complete in a tight loop. One
+     * second of retry delay is far below any retest interval. */
+    NI_CHECK(q[0].next_due == 50 + NI_SCHED_NORETRO_RETRY_S);
+    NI_CHECK(ni_sched_pick(q, 1, &c, true, 50) == -1);
+    NI_CHECK(ni_sched_pick(q, 1, &c, true, 50 + NI_SCHED_NORETRO_RETRY_S) == 0);
 }
 
 static void test_watchdog(void)

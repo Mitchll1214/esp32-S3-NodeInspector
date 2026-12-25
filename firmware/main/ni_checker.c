@@ -324,7 +324,8 @@ static void run_one(int index)
         unlock();
         /* Nothing changed: put it back so a later re-ingest can check it. */
         lock();
-        ni_sched_complete(s_queue, index, NI_RESULT_TOO_MANY, &s_cfg, now_s());
+        ni_sched_complete(s_queue, s_queue_len, index, NI_RESULT_TOO_MANY,
+                          &s_cfg, now_s());
         unlock();
         return;
     }
@@ -389,7 +390,7 @@ static void run_one(int index)
     snprintf(s_stats.last_result, sizeof(s_stats.last_result), "%s",
              ni_result_name(out.result));
     snprintf(s_stats.last_reason, sizeof(s_stats.last_reason), "%s", out.reason);
-    ni_sched_complete(s_queue, index, out.result, &s_cfg, now_s());
+    ni_sched_complete(s_queue, s_queue_len, index, out.result, &s_cfg, now_s());
     unlock();
 
     ESP_LOGI(TAG, "%08x %s -> %s (reach %s, %u ms, %s)", (unsigned)fp,
@@ -444,7 +445,8 @@ static void checker_task(void *arg)
         if (overdue >= 0) {
             ESP_LOGW(TAG, "check %d overran its deadline, reclaiming",
                      (int)s_queue[overdue].fingerprint);
-            ni_sched_complete(s_queue, overdue, NI_RESULT_TIMEOUT, &s_cfg, t);
+            ni_sched_complete(s_queue, s_queue_len, overdue, NI_RESULT_TIMEOUT,
+                              &s_cfg, t);
         }
 
         /* Claim as many slots as the concurrency allows this tick. */

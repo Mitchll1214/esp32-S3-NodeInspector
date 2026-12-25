@@ -33,6 +33,12 @@ extern "C" {
  * claimed again until whatever produced it resets next_due. */
 #define NI_SCHED_DONE_FAR (0xF0000000u)
 
+/* Minimum delay before a TOO_MANY / DEVICE_OFFLINE entry may be re-claimed.
+ * These results are not a verdict on the node, but re-arming at `now` lets a
+ * fast-failing check spin claim→complete in a tight loop; one second is far
+ * below any retest interval yet breaks that loop. */
+#define NI_SCHED_NORETRO_RETRY_S 1u
+
 /* PRD §6.4: start at 1 concurrent check, allow 2 once the link is stable. */
 #define NI_SCHED_CONCURRENCY_MIN 1u
 #define NI_SCHED_CONCURRENCY_MAX 2u
@@ -105,8 +111,9 @@ bool ni_sched_claim(ni_sched_entry_t *q, int n, int index,
 
 /* Releases a claimed entry after its result was applied. A node that should be
  * retested gets next_due = now + retest_s * backoff; a node that is done is
- * left with next_due far in the future so it is not claimed again. */
-void ni_sched_complete(ni_sched_entry_t *q, int index, ni_result_t r,
+ * left with next_due far in the future so it is not claimed again. `index` is
+ * bounds-checked against `n`, mirroring ni_sched_claim(). */
+void ni_sched_complete(ni_sched_entry_t *q, int n, int index, ni_result_t r,
                        const ni_sched_cfg_t *cfg, uint32_t now);
 
 /* Watchdog: returns the index of an entry whose check has overrun its deadline

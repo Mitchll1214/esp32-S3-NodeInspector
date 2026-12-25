@@ -110,6 +110,7 @@ typedef struct {
     bool chunked;               /* Transfer-Encoding: chunked */
     bool content_length_ok;     /* Content-Length parsed */
     bool token_seen;            /* NI_L3_TOKEN found in the body bytes */
+    bool body_overflow;         /* body passed NI_L3_BODY_MAX with no token */
     uint32_t content_length;
     uint32_t header_bytes;      /* bytes consumed by the header block */
     uint32_t body_bytes;        /* body bytes scanned */

@@ -110,9 +110,12 @@ bool ni_shell_event(ni_state_t *st, ni_state_shell_t *sh, ni_event_t ev,
                 return take(sh, t, NI_STATE_PAUSING, "user stop");
             }
             /* The sync is still in flight: remember the stop and let
-             * NI_EV_SYNC_DONE land in STOPPED instead of RUNNING. */
+             * NI_EV_SYNC_DONE land in STOPPED instead of RUNNING. Keep the
+             * request timestamp so the drain-timeout safety net still applies:
+             * if SYNC_DONE never arrives (crashed/stuck sync task), the shell
+             * tick must be able to push PAUSING to STOPPED by itself. */
             sh->stop_pending = true;
-            sh->stop_requested_ms = 0;
+            sh->stop_requested_ms = now_ms;
         }
         *st = NI_STATE_PAUSING;
         return take(sh, t, NI_STATE_PAUSING, "stop during sync");

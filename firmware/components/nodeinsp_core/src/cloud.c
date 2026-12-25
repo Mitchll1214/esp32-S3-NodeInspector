@@ -12,6 +12,15 @@
 
 #include "nodeinsp/json.h"
 
+/* Shared JSON scratch for the three parse functions below. A ni_json_buf_t is
+ * ~6.2 KB (128 value nodes + 2 KB text arena) — far too large for the task
+ * stacks these parsers run on, so it lives in .bss once instead of on every
+ * stack frame. The functions are only ever called from the single cloud task
+ * (and, sequentially, from the host tests), so one shared buffer is enough;
+ * ni_json_init() resets it on every entry. Not thread-safe by design: cloud.h
+ * documents the whole module as single-task. */
+static ni_json_buf_t s_json_scratch;
+
 /* ------------------------------------------------------------------------- */
 /* Queue                                                                      */
 /* ------------------------------------------------------------------------- */
@@ -500,9 +509,8 @@ bool ni_cloud_parse_config(const char *body, ni_cloud_cfg_t *cfg,
         return false;
     }
 
-    ni_json_buf_t buf;
-    ni_json_init(&buf);
-    ni_json_value_t *root = ni_json_parse(&buf.pool, body);
+    ni_json_init(&s_json_scratch);
+    ni_json_value_t *root = ni_json_parse(&s_json_scratch.pool, body);
     if (root == NULL || root->type != NI_JSON_OBJECT) {
         return false;
     }
@@ -569,9 +577,8 @@ int ni_cloud_parse_sources(const char *body, ni_source_t *out, size_t max)
         return -1;
     }
 
-    ni_json_buf_t buf;
-    ni_json_init(&buf);
-    ni_json_value_t *root = ni_json_parse(&buf.pool, body);
+    ni_json_init(&s_json_scratch);
+    ni_json_value_t *root = ni_json_parse(&s_json_scratch.pool, body);
     if (root == NULL || root->type != NI_JSON_OBJECT) {
         return -1;
     }
@@ -701,9 +708,8 @@ int ni_cloud_parse_results(const char *body, ni_cloud_result_t *out, size_t max)
         return -1;
     }
 
-    ni_json_buf_t buf;
-    ni_json_init(&buf);
-    ni_json_value_t *root = ni_json_parse(&buf.pool, body);
+    ni_json_init(&s_json_scratch);
+    ni_json_value_t *root = ni_json_parse(&s_json_scratch.pool, body);
     if (root == NULL || root->type != NI_JSON_OBJECT) {
         return -1;
     }
@@ -727,14 +733,24 @@ int ni_cloud_parse_results(const char *body, ni_cloud_result_t *out, size_t max)
         if (via == NULL || strcmp(via, "cloud") != 0) {
             continue;
         }
-        const long fp = ni_json_get_int(it, "fingerprint", 0);
-        if (fp <= 0) {
+        /* The fingerprint is a full 32-bit CRC: its top bit is set for ~half
+         * of all nodes. Route it through the JSON number (double) instead of
+         * the signed long of ni_json_get_int, or every value >= 2^31 would
+         * compare negative there and be silently dropped. */
+        const ni_json_value_t *fpv = ni_json_get(it, "fingerprint");
+        double fpnum = 0.0;
+        if (fpv == NULL || fpv->type != NI_JSON_NUMBER) {
             continue; /* a row with no usable identity is not mergeable */
+        }
+        fpnum = fpv->number;
+        if (fpnum < 1.0 || fpnum > 4294967295.0 ||
+            fpnum != (double)(uint32_t)fpnum) {
+            continue; /* not an integral uint32: cannot be a CRC */
         }
 
         ni_cloud_result_t r;
         memset(&r, 0, sizeof(r));
-        r.fingerprint = (uint32_t)fp;
+        r.fingerprint = (uint32_t)fpnum;
         r.via = NI_CHECK_VIA_CLOUD;
         r.result = ni_cloud_result_from_name(ni_json_get_str(it, "state", NULL));
         r.state = (uint8_t)ni_check_state_for(r.result);

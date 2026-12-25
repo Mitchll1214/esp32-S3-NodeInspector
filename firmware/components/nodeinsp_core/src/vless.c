@@ -562,8 +562,16 @@ size_t ni_vless_ws_request(const char *host_header, const char *path,
     if (path == NULL || path[0] == '\0') {
         path = "/";
     }
-    /* A path must start with '/'; a URI that omitted it gets the root. */
-    const char *spath = path[0] == '/' ? path : "/";
+    /* A path must start with '/'. A URI whose ws_path omitted the leading
+     * slash (e.g. "ws") means that path, not the site root — prefix it
+     * instead of silently throwing it away (which 404s an obscure-to-debug
+     * way). NI_VLESS_WS_PATH_MAX leaves room for the extra '/'. */
+    char prefixed[NI_VLESS_WS_PATH_MAX + 1];
+    const char *spath = path;
+    if (path[0] != '/') {
+        snprintf(prefixed, sizeof(prefixed), "/%s", path);
+        spath = prefixed;
+    }
     /* Build through a bounded staging buffer so a too-small `cap` is detected
      * before anything is written. */
     char req[NI_VLESS_WS_REQ_MAX];

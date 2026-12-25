@@ -143,6 +143,13 @@ static void body_scan(ni_l3_t *p, const uint8_t *b, size_t n)
         }
     }
     p->body_bytes += (uint32_t)n;
+    if (p->body_bytes >= NI_L3_BODY_MAX) {
+        /* The token decides the verdict and it lives in the first bytes of
+         * the body; a body this long without it is not ours. Stop scanning
+         * so an endless stream (no Content-Length, peer never closes) cannot
+         * pin the check open until the caller's own budget fires. */
+        p->body_overflow = true;
+    }
 }
 
 /* Chunked transfer decoding, only as far as the token needs. Returns true when
@@ -397,7 +404,7 @@ bool ni_l3_feed(ni_l3_t *p, const uint8_t *buf, size_t len)
                 p->phase = NI_L3_PHASE_DONE;
                 return true;
             }
-            if (p->token_seen || p->malformed) {
+            if (p->token_seen || p->malformed || p->body_overflow) {
                 p->phase = NI_L3_PHASE_DONE;
                 return true;
             }
@@ -409,6 +416,12 @@ bool ni_l3_feed(ni_l3_t *p, const uint8_t *buf, size_t len)
         body_scan(p, buf + i, len - i);
     }
     if (p->token_seen) {
+        p->phase = NI_L3_PHASE_DONE;
+        return true;
+    }
+    if (p->body_overflow) {
+        /* Enforces NI_L3_BODY_MAX in the core, not only via the caller's
+         * read budget. */
         p->phase = NI_L3_PHASE_DONE;
         return true;
     }
@@ -513,6 +526,11 @@ ni_result_t ni_l3_verdict(const ni_l3_t *p, bool peer_closed, bool too_large)
     }
     if (p->token_seen) {
         return NI_RESULT_OK;
+    }
+    if (p->body_overflow) {
+        /* A 2xx whose body blew past NI_L3_BODY_MAX without the token: not
+         * our body, and no amount of further reading would make it ours. */
+        return NI_RESULT_PROXY_ERROR;
     }
     /* A 2xx without the token: not our body. Either the tunnel mangled data or
      * something in the middle answered instead of the target. */

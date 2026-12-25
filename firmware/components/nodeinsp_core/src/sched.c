@@ -166,10 +166,10 @@ uint32_t ni_sched_backoff_s(uint32_t base_s, uint16_t fail_count)
     return v > NI_SCHED_BACKOFF_MAX_S ? NI_SCHED_BACKOFF_MAX_S : v;
 }
 
-void ni_sched_complete(ni_sched_entry_t *q, int index, ni_result_t r,
+void ni_sched_complete(ni_sched_entry_t *q, int n, int index, ni_result_t r,
                        const ni_sched_cfg_t *cfg, uint32_t now)
 {
-    if (q == NULL || index < 0) {
+    if (q == NULL || index < 0 || index >= n) {
         return;
     }
     ni_sched_entry_t *e = &q[index];
@@ -185,9 +185,13 @@ void ni_sched_complete(ni_sched_entry_t *q, int index, ni_result_t r,
         return;
     }
     if (r == NI_RESULT_TOO_MANY || r == NI_RESULT_DEVICE_OFFLINE) {
-        /* Not a verdict on the node: put it straight back so the next free
-         * slot retries it once resources/network recover. */
-        e->next_due = now;
+        /* Not a verdict on the node: put it back for retry once resources or
+         * the network recover — but never at `now`. A fast-failing check
+         * (socket creation refusing, an offline-flag race window) with an
+         * empty otherwise-due queue would otherwise spin claim→complete in a
+         * microsecond loop and burn the whole CPU budget. One second is far
+         * below any retest interval yet breaks that hot loop. */
+        e->next_due = now + NI_SCHED_NORETRO_RETRY_S;
         return;
     }
     /* Node fault or a transient network error: back off so a dead node is not
