@@ -79,9 +79,12 @@ static ni_http_result_t read_header(esp_http_client_handle_t cli, const char *na
                                     char *dst, size_t cap)
 {
     dst[0] = '\0';
-    return esp_http_client_get_header(cli, name, dst, cap) == ESP_OK
-               ? NI_HTTP_OK
-               : NI_HTTP_INTERNAL;
+    char *val = NULL;
+    if (esp_http_client_get_header(cli, name, &val) != ESP_OK || val == NULL) {
+        return NI_HTTP_NOT_FOUND;
+    }
+    snprintf(dst, cap, "%s", val);
+    return NI_HTTP_OK;
 }
 
 ni_http_result_t ni_http_fetch(const ni_http_req_t *req, ni_http_resp_t *resp)
@@ -173,10 +176,10 @@ ni_http_result_t ni_http_fetch(const ni_http_req_t *req, ni_http_resp_t *resp)
 
     char etag[64] = {0};
     char lm[40] = {0};
-    if (esp_http_client_get_header(cli, "ETag", etag, sizeof(etag)) != ESP_OK) {
+    if (read_header(cli, "ETag", etag, sizeof(etag)) != NI_HTTP_OK) {
         etag[0] = '\0';
     }
-    if (esp_http_client_get_header(cli, "Last-Modified", lm, sizeof(lm)) != ESP_OK) {
+    if (read_header(cli, "Last-Modified", lm, sizeof(lm)) != NI_HTTP_OK) {
         lm[0] = '\0';
     }
 

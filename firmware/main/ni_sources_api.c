@@ -51,15 +51,6 @@ static int put_json_str(char *out, size_t cap, size_t o, const char *s)
     return (int)o;
 }
 
-static int put_u32(char *out, size_t cap, size_t o, uint32_t v)
-{
-    const int n = snprintf(out + o, cap - o, "%lu", (unsigned long)v);
-    if (n < 0 || (size_t)n >= cap - o) {
-        return -1;
-    }
-    return (int)(o + (size_t)n);
-}
-
 /* One source object. `first` controls the separating comma. */
 static int put_source(char *out, size_t cap, size_t o, const ni_source_t *s, bool first)
 {

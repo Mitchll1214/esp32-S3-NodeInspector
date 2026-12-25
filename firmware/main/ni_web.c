@@ -788,7 +788,7 @@ static esp_err_t api_cloud_pull(httpd_req_t *req)
  * and often with no link at all, so a CDN font or a bundled JS framework would
  * be a dependency it cannot satisfy. Everything below is plain HTML/CSS/JS,
  * and the page holds no secrets — the data arrives through the authenticated
- * /api/* endpoints. Served with HTTPD_RESP_USE_STRLEN (it is far larger than
+ * /api endpoints (any path under /api). Served with HTTPD_RESP_USE_STRLEN (it is far larger than
  * any stack buffer would allow). */
 static const char NI_INDEX_HTML[] =
     "<!doctype html><html lang=zh><head><meta charset=utf-8>"
