@@ -173,15 +173,19 @@ static esp_err_t api_login(httpd_req_t *req)
     if (read_body(req, &len) != 0 || len == 0) {
         return send_err(req, "400 Bad Request", "empty or oversized body");
     }
-    ni_json_pool_t *pool = (ni_json_pool_t *)calloc(1, sizeof(*pool));
-    if (pool == NULL) {
+    /* ni_json_pool_t only *points* at value/arena storage, so a bare calloc
+     * leaves nodes == NULL and every parse fails. ni_json_buf_t carries the
+     * storage inline; ni_json_init() wires the pool to it. */
+    ni_json_buf_t *bufp = (ni_json_buf_t *)malloc(sizeof(*bufp));
+    if (bufp == NULL) {
         return send_err(req, "500 Internal Server Error", "out of memory");
     }
-    const ni_json_value_t *root = ni_json_parse(pool, s_body);
+    ni_json_init(bufp);
+    const ni_json_value_t *root = ni_json_parse(&bufp->pool, s_body);
     const char *pass = ni_json_get_str(root, "password", NULL);
     const bool ok = admin_ok(req) || (pass != NULL && pass[0] != '\0' &&
                                       hash_str(pass) == hash_str(ni_cfg_get()->admin_pass));
-    free(pool);
+    free(bufp);
     if (!ok) {
         session_clear();
         return send_err(req, "401 Unauthorized", "wrong password");
@@ -330,13 +334,15 @@ static esp_err_t api_config_post(httpd_req_t *req)
     if (read_body(req, &len) != 0 || len == 0) {
         return send_err(req, "400 Bad Request", "empty or oversized body");
     }
-    ni_json_pool_t *pool = (ni_json_pool_t *)calloc(1, sizeof(*pool));
-    if (pool == NULL) {
+    /* See api_login(): the pool must be bound to real storage. */
+    ni_json_buf_t *bufp = (ni_json_buf_t *)malloc(sizeof(*bufp));
+    if (bufp == NULL) {
         return send_err(req, "500 Internal Server Error", "out of memory");
     }
-    const ni_json_value_t *root = ni_json_parse(pool, s_body);
+    ni_json_init(bufp);
+    const ni_json_value_t *root = ni_json_parse(&bufp->pool, s_body);
     if (root == NULL || root->type != NI_JSON_OBJECT) {
-        free(pool);
+        free(bufp);
         return send_err(req, "400 Bad Request", "body is not a JSON object");
     }
 
@@ -366,7 +372,7 @@ static esp_err_t api_config_post(httpd_req_t *req)
         root, "upload_min_interval_s", (long)next.upload_min_interval_s);
     next.cloud_heartbeat_enabled = ni_json_get_bool(root, "cloud_heartbeat_enabled",
                                                    next.cloud_heartbeat_enabled);
-    free(pool);
+    free(bufp);
 
     const char *why = ni_cfg_validate(&next);
     if (why != NULL) {
@@ -645,13 +651,15 @@ static esp_err_t api_nodes_post(httpd_req_t *req)
     }
     s_nodes_req[total] = '\0';
 
-    ni_json_pool_t *pool = (ni_json_pool_t *)calloc(1, sizeof(*pool));
-    if (pool == NULL) {
+    /* See api_login(): the pool must be bound to real storage. */
+    ni_json_buf_t *bufp = (ni_json_buf_t *)malloc(sizeof(*bufp));
+    if (bufp == NULL) {
         return send_err(req, "500 Internal Server Error", "out of memory");
     }
-    const ni_json_value_t *root = ni_json_parse(pool, s_nodes_req);
+    ni_json_init(bufp);
+    const ni_json_value_t *root = ni_json_parse(&bufp->pool, s_nodes_req);
     if (root == NULL || root->type != NI_JSON_OBJECT) {
-        free(pool);
+        free(bufp);
         return send_err(req, "400 Bad Request", "body is not a JSON object");
     }
     char action[16];
@@ -660,7 +668,7 @@ static esp_err_t api_nodes_post(httpd_req_t *req)
     /* Fingerprint travels as 8 hex chars so JSON number precision cannot
      * mangle it (a 32-bit value is fine, but hex matches the UI and logs). */
     const char *fps = ni_json_get_str(root, "fp", "");
-    free(pool);
+    free(bufp);
 
     if (strcmp(action, "recheck_all") == 0) {
         ni_checker_request_all();
