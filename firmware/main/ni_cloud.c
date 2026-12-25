@@ -41,19 +41,15 @@ typedef struct {
     /* Buffers are static (not on the task stack) because the upload body is
      * the largest thing the firmware builds and the task stack is small. */
     char body[NI_CLOUD_UPLOAD_MAX_BYTES];
-    char resp[NI_CLOUD_CFG_MAX_BYTES];
-    /* Decoded source table from the last successful pull (parsed in place from
-     * `resp`, so it must live as long as the caller's store replace). */
-    ni_source_t src_buf[NI_MAX_SOURCES];
+    char resp[NI_CLOUD_HB_MAX_BYTES];
+    /* Stale-history notices riding along with the next write (§2 delete). */
+    ni_cloud_del_t del[NI_CLOUD_DEL_MAX];
+    uint16_t del_count;
 
     bool started;
-    bool pull_requested;
-    uint32_t pull_next;
-    uint32_t results_next;     /* next GET /checks (cloud-side results) */
     uint32_t hb_next;
-    uint32_t cfg_version;
+    uint32_t req_seq;          /* write request counter (protocol `seq`) */
     uint32_t last_sync;        /* unix seconds of the last successful upload */
-    uint32_t last_pull;        /* unix seconds of the last config pull */
     uint32_t sent_ok;
     uint32_t sent_records;
     uint32_t failed;
@@ -84,25 +80,19 @@ static void set_status(const char *fmt, ...)
     va_end(ap);
 }
 
-/* True when a base URL is configured and looks like an http(s) URL. */
+/* True when the write endpoint is configured. The sync is one-way, so there is
+ * no second URL to fall back on: no upload URL means the layer is off. */
 static bool cloud_enabled(void)
 {
-    const ni_cfg_t *c = ni_cfg_get();
-    return c != NULL && c->api_base_url[0] != '\0';
+    char url[NI_CLOUD_URL_MAX];
+    return ni_cfg_upload_url(url, sizeof(url));
 }
 
-/* Build "<base>/api/v1/device/<path>". The base may or may not end in '/'. */
-static bool build_url(const char *path, char *out, size_t cap)
+/* Resolve the write endpoint from the config (`api_upload_url`, or the legacy
+ * base + /upload). */
+static bool upload_url(char *out, size_t cap)
 {
-    const ni_cfg_t *c = ni_cfg_get();
-    if (c == NULL || c->api_base_url[0] == '\0') {
-        return false;
-    }
-    const size_t len = strlen(c->api_base_url);
-    const bool slash = len > 0 && c->api_base_url[len - 1] == '/';
-    const int n = snprintf(out, cap, "%s%sapi/v1/device/%s", c->api_base_url,
-                           slash ? "" : "/", path);
-    return n > 0 && (size_t)n < cap;
+    return ni_cfg_upload_url(out, cap);
 }
 
 /* Authorization + JSON headers. The token goes into the header only: it is
@@ -126,15 +116,14 @@ static void build_headers(const char *const *extra, char *auth, size_t auth_cap,
     *out = storage;
 }
 
-/* One request. `resp` may be NULL. Returns the ni_http_result_t and fills
- * `status`. Never logs the URL query, headers or body. */
-static ni_http_result_t do_request(const char *method, const char *path,
-                                   const char *body, size_t body_len,
-                                   char *out, size_t out_cap, uint32_t max_bytes,
-                                   int *status)
+/* One request against a fully built URL. `out` may be NULL. Returns the
+ * ni_http_result_t and fills `status`. Never logs the URL, headers or body:
+ * the URL may carry a query and the headers carry the token. */
+static ni_http_result_t do_request(const char *url, const char *body,
+                                   size_t body_len, char *out, size_t out_cap,
+                                   uint32_t max_bytes, int *status)
 {
-    char url[256];
-    if (!build_url(path, url, sizeof(url))) {
+    if (url == NULL || url[0] == '\0') {
         if (status != NULL) {
             *status = 0;
         }
@@ -153,7 +142,6 @@ static ni_http_result_t do_request(const char *method, const char *path,
         const char *extra[1] = {accept};
         build_headers(extra, auth, sizeof(auth), &headers, storage, 3);
     }
-    (void)method; /* esp_http_client picks POST from body != NULL */
 
     ni_http_req_t req;
     memset(&req, 0, sizeof(req));
@@ -179,84 +167,96 @@ static ni_http_result_t do_request(const char *method, const char *path,
 /* upload                                                                     */
 /* ------------------------------------------------------------------------- */
 
-/* Sends one batch of `kind`. Returns true when the batch was accounted for
- * (sent or permanently rejected); a transient failure leaves it queued. */
+/* Sends one batch of `kind` to the write endpoint. Returns true when the batch
+ * was accounted for (confirmed by the server, or permanently rejected); a
+ * transient failure leaves it queued and stops the flush loop. */
 static bool send_batch(ni_cloud_rec_kind_t kind, uint32_t now)
 {
     const ni_cfg_t *c = ni_cfg_get();
-    const uint16_t want = ni_cloud_batch_size(&s_cloud.q, kind,
-                                              c != NULL ? c->batch_upload_size : 20,
-                                              now);
+    const char *name = kind == NI_CLOUD_REC_NODE ? "nodes" : "checks";
+    const uint16_t threshold = c != NULL ? c->batch_upload_size : 20u;
+    const uint32_t gap = c != NULL ? c->upload_min_interval_s : 0u;
+
+    /* Quota gates: threshold first (do not talk to the server below N
+     * records), then the minimum gap between two uploads. */
+    const uint16_t want = ni_cloud_batch_ready(&s_cloud.q, kind, threshold, gap, now);
     if (want == 0) {
         return false;
     }
 
+    char url[NI_CLOUD_URL_MAX];
+    if (!upload_url(url, sizeof(url))) {
+        return false; /* no write endpoint configured: nothing to do */
+    }
+
     uint16_t sent = 0;
-    const int n = ni_cloud_encode_batch(&s_cloud.q, kind, want,
-                                        c != NULL ? c->device_name : "nodeinspector",
-                                        s_cloud.body, sizeof(s_cloud.body), &sent);
+    const int n = ni_cloud_encode_write(&s_cloud.q, kind, want,
+                                       c != NULL ? c->device_name : "nodeinspector",
+                                       s_cloud.req_seq + 1u, s_cloud.del,
+                                       s_cloud.del_count, s_cloud.body,
+                                       sizeof(s_cloud.body), &sent);
     if (n <= 0 || sent == 0) {
         /* The encoder could not fit a single record: that is a firmware bug
          * (the buffer is sized for the worst case), so drop one record and
          * move on rather than spinning on it forever. */
-        ESP_LOGW(TAG, "encode failed for %s batch", kind == NI_CLOUD_REC_NODE ? "nodes" : "checks");
-        set_status("encode-failed %s", kind == NI_CLOUD_REC_NODE ? "nodes" : "checks");
+        ESP_LOGW(TAG, "encode failed for %s batch", name);
+        set_status("encode-failed %s", name);
         ni_cloud_queue_result(&s_cloud.q, kind, 1, false, false, now);
         return false;
     }
+    s_cloud.req_seq++;
 
-    const char *path = kind == NI_CLOUD_REC_NODE ? "nodes" : "checks";
+    /* The response is read so the confirmation bit can be checked: a 2xx
+     * without {"ok":true} is not a save, and deleting local records on it
+     * would silently lose data. */
     int status = 0;
-    const ni_http_result_t res = do_request("POST", path, s_cloud.body,
-                                            (size_t)n, NULL, 0, 0, &status);
+    const ni_http_result_t res = do_request(url, s_cloud.body, (size_t)n, s_cloud.resp,
+                                            sizeof(s_cloud.resp),
+                                            sizeof(s_cloud.resp) - 1, &status);
     const bool network_ok = res == NI_HTTP_OK || res == NI_HTTP_HTTP_ERROR;
-    const ni_cloud_send_t verdict = ni_cloud_classify_status(status, network_ok);
+    const ni_cloud_send_t verdict =
+        ni_cloud_classify_response(status, network_ok, s_cloud.resp);
 
     switch (verdict) {
     case NI_CLOUD_SEND_OK:
+        /* Confirmed: the records leave the ring, which is the "delete local
+         * data after a successful upload" rule. The stale-history notices were
+         * delivered in the same request, so they leave too. */
         ni_cloud_queue_result(&s_cloud.q, kind, sent, true, true, now);
+        s_cloud.del_count = 0;
         s_cloud.sent_ok++;
         s_cloud.sent_records += sent;
         s_cloud.last_sync = now;
-        set_status("ok %s=%u", path, (unsigned)sent);
-        ESP_LOGI(TAG, "uploaded %u %s", (unsigned)sent, path);
+        set_status("ok %s=%u", name, (unsigned)sent);
+        ESP_LOGI(TAG, "uploaded %u %s", (unsigned)sent, name);
         return true;
     case NI_CLOUD_SEND_RETRY:
         ni_cloud_queue_result(&s_cloud.q, kind, sent, false, true, now);
         s_cloud.failed++;
-        set_status("retry %s=%u http=%d", path, (unsigned)sent, status);
+        set_status("retry %s=%u http=%d", name, (unsigned)sent, status);
         /* Warning, not error: a flaky link is expected and the records are
          * still queued. The token never appears here. */
-        ESP_LOGW(TAG, "upload %s deferred (http=%d, %u queued)", path, status,
+        ESP_LOGW(TAG, "upload %s deferred (http=%d, %u queued)", name, status,
                  (unsigned)ni_cloud_queue_len(&s_cloud.q));
         return false;
     case NI_CLOUD_SEND_DROP:
     default:
         ni_cloud_queue_result(&s_cloud.q, kind, sent, false, false, now);
         s_cloud.failed++;
-        set_status("rejected %s http=%d", path, status);
-        ESP_LOGW(TAG, "upload %s rejected (http=%d), %u records dropped", path,
+        set_status("rejected %s http=%d", name, status);
+        ESP_LOGW(TAG, "upload %s rejected (http=%d), %u records dropped", name,
                  status, (unsigned)sent);
         return true;
     }
 }
 
-/* Drains both queues until empty or until a send defers (the backoff in the
- * core then stops the loop on its own). */
+/* Flushes at most one batch per kind. The gates make further passes
+ * pointless: the batch that just went out moved `last_ok` forward, so the
+ * interval gate stops the loop on its own (and a deferral stops it too). */
 static void flush_queues(uint32_t now)
 {
-    for (int pass = 0; pass < 64; pass++) {
-        bool did = false;
-        if (send_batch(NI_CLOUD_REC_NODE, now)) {
-            did = true;
-        }
-        if (send_batch(NI_CLOUD_REC_CHECK, now)) {
-            did = true;
-        }
-        if (!did) {
-            break;
-        }
-    }
+    (void)send_batch(NI_CLOUD_REC_NODE, now);
+    (void)send_batch(NI_CLOUD_REC_CHECK, now);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -274,6 +274,10 @@ static const char *state_name(void)
 
 static void send_heartbeat(void)
 {
+    char url[NI_CLOUD_URL_MAX];
+    if (!upload_url(url, sizeof(url))) {
+        return;
+    }
     ni_cloud_heartbeat_t hb;
     memset(&hb, 0, sizeof(hb));
     const ni_cfg_t *c = ni_cfg_get();
@@ -290,7 +294,9 @@ static void send_heartbeat(void)
      * type cannot reach (-Wtype-limits). */
     hb.queue = ni_cloud_queue_len(&s_cloud.q);
     hb.sources = ni_store_source_count();
-    hb.cfg_version = s_cloud.cfg_version;
+    /* 配置完全由本地后台维护，云端不再下发，因此固定报 0：让云端知道
+     * 这个字段没有意义，而不是误以为设备应用过某个版本。 */
+    hb.cfg_version = 0;
 
     char buf[NI_CLOUD_HB_MAX_BYTES];
     const int n = ni_cloud_encode_heartbeat(&hb, buf, sizeof(buf));
@@ -298,207 +304,13 @@ static void send_heartbeat(void)
         return;
     }
     int status = 0;
-    const ni_http_result_t res = do_request("POST", "heartbeat", buf, (size_t)n,
-                                            NULL, 0, 0, &status);
+    const ni_http_result_t res = do_request(url, buf, (size_t)n, NULL, 0, 0, &status);
     if (res == NI_HTTP_OK) {
         ESP_LOGI(TAG, "heartbeat ok");
     } else {
         /* Debug level: a missed heartbeat is not worth a warning every minute. */
         ESP_LOGD(TAG, "heartbeat failed (http=%d)", status);
     }
-}
-
-/* ------------------------------------------------------------------------- */
-/* configuration pull                                                         */
-/* ------------------------------------------------------------------------- */
-
-/* Applies a parsed config to the live device config. Returns how many fields
- * changed. Only the fields the server sent are touched (see cloud.h). */
-static int apply_config(const ni_cloud_cfg_t *cc)
-{
-    ni_cfg_t *c = ni_cfg_mut();
-    if (c == NULL) {
-        return 0;
-    }
-    int changed = 0;
-    if (cc->batch_size != 0) {
-        c->batch_size = cc->batch_size;
-        changed++;
-    }
-    if (cc->check_concurrency != 0) {
-        c->check_concurrency = cc->check_concurrency;
-        changed++;
-    }
-    if (cc->check_timeout_ms != 0) {
-        c->check_timeout_ms = cc->check_timeout_ms;
-        changed++;
-    }
-    if (cc->retest_interval_min != 0) {
-        c->retest_interval_min = cc->retest_interval_min;
-        changed++;
-    }
-    if (cc->batch_upload_size != 0) {
-        c->batch_upload_size = cc->batch_upload_size;
-        changed++;
-    }
-    if (cc->sync_interval_s != 0) {
-        c->sync_interval_s = cc->sync_interval_s;
-        changed++;
-    }
-    if (cc->max_retry != 0 || cc->retest_on_fail != 0xFF) {
-        if (cc->max_retry != 0) {
-            c->max_retry = cc->max_retry;
-        }
-        if (cc->retest_on_fail != 0xFF) {
-            c->retest_on_fail = cc->retest_on_fail != 0;
-        }
-        changed++;
-    }
-    if (changed > 0) {
-        ni_cfg_sanitize(c);
-        ni_cfg_save(c);
-        /* A new timeout/concurrency must reach the checker immediately. */
-        ni_checker_reload();
-    }
-    return changed;
-}
-
-bool ni_cloud_pull_now(const char **err)
-{
-    if (err != NULL) {
-        *err = NULL;
-    }
-    if (!cloud_enabled()) {
-        if (err != NULL) {
-            *err = "cloud disabled: set api_base_url";
-        }
-        return false;
-    }
-    if (!ni_wifi_is_connected()) {
-        if (err != NULL) {
-            *err = "offline";
-        }
-        return false;
-    }
-
-    int status = 0;
-    const ni_http_result_t res = do_request("GET", "config", NULL, 0,
-                                            s_cloud.resp, sizeof(s_cloud.resp),
-                                            NI_CLOUD_CFG_MAX_BYTES - 1, &status);
-    if (res != NI_HTTP_OK) {
-        s_cloud.failed++;
-        set_status("config pull failed http=%d", status);
-        if (err != NULL) {
-            *err = status > 0 ? "config pull: http error" : "config pull: network";
-        }
-        return false;
-    }
-
-    ni_cloud_cfg_t cc;
-    ni_cloud_cfg_init(&cc);
-    size_t applied = 0;
-    if (!ni_cloud_parse_config(s_cloud.resp, &cc, &applied)) {
-        set_status("config rejected");
-        if (err != NULL) {
-            *err = "config rejected: malformed or ok=false";
-        }
-        return false;
-    }
-
-    /* A newer version than the one we applied is the normal case; an equal or
-     * older version still applies, because the server is the source of truth
-     * and a rollback must be able to take effect. */
-    const int changed = apply_config(&cc);
-    s_cloud.cfg_version = cc.version;
-
-    int sources = ni_cloud_parse_sources(s_cloud.resp, s_cloud.src_buf,
-                                         NI_MAX_SOURCES);
-    if (sources >= 0) {
-        const int stored = ni_store_sources_replace(s_cloud.src_buf, sources);
-        if (stored < 0) {
-            ESP_LOGW(TAG, "source table rejected by store");
-        } else {
-            ESP_LOGI(TAG, "cloud pushed %d source(s)", stored);
-        }
-    }
-
-    s_cloud.pull_next = now_s() + (ni_cfg_get()->sync_interval_s > 600
-                                       ? ni_cfg_get()->sync_interval_s
-                                       : 600);
-    s_cloud.last_pull = now_s();
-    set_status("config v%u applied=%u changed=%d sources=%d",
-               (unsigned)cc.version, (unsigned)applied, changed, sources);
-    return true;
-}
-
-/* ------------------------------------------------------------------------- */
-/* cloud-side check results (stage 5: Hysteria2 and other QUIC modes)         */
-/* ------------------------------------------------------------------------- */
-
-/* Merge one cloud verdict into the local node table. The device never runs a
- * QUIC check itself (§ D7), so a `via:"cloud"` record is the only thing that
- * can move such a node off UNSUPPORTED. A fingerprint the device no longer
- * knows is skipped: the cloud may still hold results for deleted nodes. */
-static bool merge_cloud_result(const ni_cloud_result_t *r)
-{
-    ni_known_node_t known;
-    memset(&known, 0, sizeof(known));
-    if (!ni_store_node_get(r->fingerprint, &known)) {
-        return false;
-    }
-    /* The parser already mapped the server's `state` name onto ni_result_t
-     * (`r->result`); re-mapping it here was passing the uint8_t state. */
-    const ni_result_t res = r->result;
-    known.last_check = r->checked_at;
-    ni_check_apply(&known, res, r->checked_at, r->latency_ms);
-    ni_store_node_put(&known);
-
-    ni_check_record_t rec;
-    memset(&rec, 0, sizeof(rec));
-    rec.fingerprint = r->fingerprint;
-    rec.protocol = known.protocol;
-    rec.checked_at = r->checked_at;
-    rec.latency_ms = r->latency_ms;
-    rec.state = known.state;
-    rec.level = (uint8_t)NI_LEVEL_L3;
-    rec.reach = (uint8_t)ni_check_reach_for(res);
-    rec.via = NI_CHECK_VIA_CLOUD;
-    snprintf(rec.reason, sizeof(rec.reason), "%s", r->reason);
-    snprintf(rec.checker_version, sizeof(rec.checker_version), "%s", "cloud/1");
-    ni_checker_history_add(&rec);
-    /* Feed the node back to the queue so a later device pass still sees it. */
-    return true;
-}
-
-/* GET /api/v1/device/checks. Failures are soft: the next tick retries and the
- * local table simply keeps whatever it had. */
-static void pull_cloud_results(void)
-{
-    int status = 0;
-    const ni_http_result_t res = do_request("GET", "checks", NULL, 0, s_cloud.resp,
-                                            sizeof(s_cloud.resp),
-                                            NI_CLOUD_CFG_MAX_BYTES - 1, &status);
-    if (res != NI_HTTP_OK) {
-        set_status("checks pull failed http=%d", status);
-        return;
-    }
-
-    ni_cloud_result_t results[NI_CLOUD_RESULTS_MAX];
-    const int n = ni_cloud_parse_results(s_cloud.resp, results, NI_CLOUD_RESULTS_MAX);
-    if (n < 0) {
-        set_status("checks rejected");
-        return;
-    }
-    int merged = 0;
-    for (int i = 0; i < n; i++) {
-        if (merge_cloud_result(&results[i])) {
-            merged++;
-        }
-    }
-    s_cloud.results_next = now_s() + (ni_cfg_get()->sync_interval_s > 600
-                                          ? ni_cfg_get()->sync_interval_s
-                                          : 600);
-    set_status("cloud results=%d merged=%d", n, merged);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -510,10 +322,8 @@ static void cloud_task(void *arg)
     (void)arg;
     ESP_LOGI(TAG, "cloud task started (enabled=%d)", (int)cloud_enabled());
 
-    /* First attempt shortly after boot, not immediately: the state machine and
-     * Wi-Fi are still coming up. */
-    s_cloud.pull_next = now_s() + 20;
-    s_cloud.results_next = now_s() + 45; /* after the first config pull lands */
+    /* First heartbeat shortly after boot, not immediately: the state machine
+     * and Wi-Fi are still coming up. */
     s_cloud.hb_next = now_s() + 30;
 
     for (;;) {
@@ -536,20 +346,6 @@ static void cloud_task(void *arg)
             continue;
         }
 
-        const bool want_pull = s_cloud.pull_requested ||
-                               (int32_t)(now - s_cloud.pull_next) >= 0;
-        if (want_pull) {
-            s_cloud.pull_requested = false;
-            (void)ni_cloud_pull_now(NULL);
-        }
-
-        /* Cloud-side verdicts (Hysteria2/QUIC and other modes this device
-         * cannot check): fetched on their own slower schedule, because a node
-         * the server has not finished with yet simply has nothing to merge. */
-        if ((int32_t)(now - s_cloud.results_next) >= 0) {
-            pull_cloud_results();
-        }
-
         /* Uploads run in IDLE as well: a device that is parked still reports
          * what it already collected. Only *checking* is gated on RUNNING. */
         flush_queues(now);
@@ -558,7 +354,11 @@ static void cloud_task(void *arg)
             const ni_cfg_t *c = ni_cfg_get();
             const uint32_t interval = c != NULL ? (c->sync_interval_s > 60 ? c->sync_interval_s : 60) : 300;
             s_cloud.hb_next = now + interval;
-            send_heartbeat();
+            /* Optional: a device that only uploads records does not need this,
+             * so it costs a request only when the operator turned it on. */
+            if (c != NULL && c->cloud_heartbeat_enabled) {
+                send_heartbeat();
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(NI_CLOUD_TICK_MS));
     }
@@ -581,14 +381,8 @@ bool ni_cloud_start(void)
 
 void ni_cloud_kick(void)
 {
-    s_cloud.pull_requested = false;
     /* Wake by clearing the backoff; the task picks it up on the next tick. */
     s_cloud.q.next_due = 0;
-}
-
-void ni_cloud_request_pull(void)
-{
-    s_cloud.pull_requested = true;
 }
 
 void ni_cloud_stats(ni_cloud_stats_t *out)
@@ -605,11 +399,11 @@ void ni_cloud_stats(ni_cloud_stats_t *out)
     out->queued = ni_cloud_queue_len(&s_cloud.q);
     out->pending_nodes = ni_cloud_queue_has(&s_cloud.q, NI_CLOUD_REC_NODE) ? 1 : 0;
     out->last_sync = s_cloud.last_sync;
-    out->last_pull = s_cloud.last_pull;
-    out->cfg_version = s_cloud.cfg_version;
     out->next_due = s_cloud.q.next_due;
     out->streak = s_cloud.q.streak;
     out->dropped = s_cloud.q.dropped;
+    const ni_cfg_t *c = ni_cfg_get();
+    out->threshold = c != NULL ? c->batch_upload_size : 0;
     taskENTER_CRITICAL(&s_cloud.lock);
     snprintf(out->last_status, sizeof(out->last_status), "%s",
              s_cloud.last_status);
@@ -634,4 +428,31 @@ void ni_cloud_report_node(const ni_known_node_t *known)
         return;
     }
     ni_cloud_queue_node(&s_cloud.q, known, now_s());
+}
+
+void ni_cloud_note_stale(uint32_t fingerprint, uint32_t before)
+{
+    /* One entry per fingerprint: a later notice for the same node supersedes
+     * the earlier one (the newest `before` already covers the older range). */
+    uint16_t slot = NI_CLOUD_DEL_MAX;
+    for (uint16_t i = 0; i < s_cloud.del_count; i++) {
+        if (s_cloud.del[i].fingerprint == fingerprint) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == NI_CLOUD_DEL_MAX) {
+        if (s_cloud.del_count < NI_CLOUD_DEL_MAX) {
+            slot = s_cloud.del_count++;
+        } else {
+            /* Full: drop the oldest notice rather than the newest. Losing one
+             * notice only leaves stale rows on the server; blocking the new
+             * ones would leave them there forever. */
+            memmove(&s_cloud.del[0], &s_cloud.del[1],
+                    (NI_CLOUD_DEL_MAX - 1) * sizeof(s_cloud.del[0]));
+            slot = (uint16_t)(NI_CLOUD_DEL_MAX - 1);
+        }
+    }
+    s_cloud.del[slot].fingerprint = fingerprint;
+    s_cloud.del[slot].before = before;
 }

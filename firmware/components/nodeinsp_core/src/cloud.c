@@ -143,6 +143,41 @@ bool ni_cloud_queue_has(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind)
     return false;
 }
 
+uint16_t ni_cloud_batch_ready(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
+                             uint16_t threshold, uint32_t min_interval_s,
+                             uint32_t now_s)
+{
+    if (q == NULL) {
+        return 0;
+    }
+    /* Threshold gate: with a 10-record setting the device must not talk to the
+     * server at all until the 10th record exists. That is the whole point of
+     * the setting (free-tier quota), so it is checked before anything else. */
+    uint16_t th = threshold;
+    if (th < NI_CLOUD_BATCH_MIN) {
+        th = NI_CLOUD_BATCH_MIN;
+    }
+    if (th > NI_CLOUD_BATCH_MAX) {
+        th = NI_CLOUD_BATCH_MAX;
+    }
+    const uint16_t have = ni_cloud_batch_size(q, kind, NI_CLOUD_BATCH_MAX, now_s);
+    if (have < th) {
+        return 0;
+    }
+    /* Interval gate: whichever the operator set (threshold or minimum gap)
+     * holds the request back. */
+    uint32_t gap = min_interval_s;
+    if (gap > NI_CLOUD_MIN_INTERVAL_MAX_S) {
+        gap = NI_CLOUD_MIN_INTERVAL_MAX_S;
+    }
+    if (gap > 0 && q->sent_once && (int32_t)(now_s - (q->last_ok + gap)) < 0) {
+        return 0;
+    }
+    /* Send the whole backlog in one request, never more than the server's
+     * per-request maximum. */
+    return have;
+}
+
 uint32_t ni_cloud_backoff_s(uint8_t failed)
 {
     if (failed == 0) {
@@ -208,6 +243,8 @@ uint16_t ni_cloud_queue_result(ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
         if (ok) {
             q->streak = 0;
             q->next_due = 0;
+            q->last_ok = now_s;
+            q->sent_once = true;
         }
         return removed;
     }
@@ -415,6 +452,166 @@ int ni_cloud_encode_batch(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
         *sent = n;
     }
     return o;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Upload payload v2 (save + delete in one request)                           */
+/* ------------------------------------------------------------------------- */
+
+int ni_cloud_encode_write(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
+                          uint16_t max_records, const char *device,
+                          uint32_t request_seq, const ni_cloud_del_t *del,
+                          uint16_t del_count, char *out, size_t cap,
+                          uint16_t *sent)
+{
+    if (sent != NULL) {
+        *sent = 0;
+    }
+    if (q == NULL || out == NULL || cap < 96) {
+        return -1;
+    }
+
+    /* Two-pass on purpose: the record array is rendered into the tail of the
+     * buffer so that the delete list can be appended after it without knowing
+     * its size up front. The list is bounded (NI_CLOUD_DEL_MAX x ~40 B), so a
+     * fixed reservation keeps this allocation-free. */
+    const size_t del_cap = (size_t)NI_CLOUD_DEL_MAX * 48u + 16u;
+    if (cap <= del_cap + 64u) {
+        return -1;
+    }
+    const size_t rec_cap = cap - del_cap;
+
+    const char *key = kind == NI_CLOUD_REC_NODE ? "nodes" : "checks";
+    int o = put_fmt(out, rec_cap, 0,
+                    "{\"v\":2,\"device\":");
+    if (o < 0) {
+        return -1;
+    }
+    o = put_str(out, rec_cap, (size_t)o, device != NULL ? device : "");
+    if (o < 0) {
+        return -1;
+    }
+    o = put_fmt(out, rec_cap, (size_t)o,
+                ",\"seq\":%u,\"kind\":\"%s\",\"count\":",
+                (unsigned)request_seq, key);
+    if (o < 0) {
+        return -1;
+    }
+    /* `count` is written after the records are rendered; remember where. */
+    const size_t count_at = (size_t)o;
+    o = put_fmt(out, rec_cap, count_at, "0,\"records\":[");
+    if (o < 0) {
+        return -1;
+    }
+
+    uint16_t n = 0;
+    for (uint16_t i = 0; i < q->count && n < max_records; i++) {
+        const ni_cloud_rec_t *r = cslot_at(q, i);
+        if (r == NULL || r->kind != (uint8_t)kind) {
+            continue;
+        }
+        const int w = kind == NI_CLOUD_REC_NODE ? encode_node(out, rec_cap, (size_t)o, r, n == 0)
+                                                : encode_check(out, rec_cap, (size_t)o, r, n == 0);
+        if (w < 0) {
+            break; /* this record does not fit; send what we have */
+        }
+        o = w;
+        n++;
+    }
+    if (n == 0) {
+        return -1;
+    }
+
+    /* Patch the count: it is what lets the server validate before parsing. */
+    char cnt[8];
+    const int cl = snprintf(cnt, sizeof(cnt), "%u", (unsigned)n);
+    if (cl <= 0 || count_at + (size_t)cl > (size_t)o) {
+        return -1;
+    }
+    memmove(out + count_at + (size_t)cl, out + count_at,
+            (size_t)o - count_at);
+    memcpy(out + count_at, cnt, (size_t)cl);
+    o += cl;
+
+    o = put_fmt(out, cap, (size_t)o, "]");
+    if (o < 0) {
+        return -1;
+    }
+
+    uint16_t d = 0;
+    if (del != NULL) {
+        for (uint16_t i = 0; i < del_count && d < NI_CLOUD_DEL_MAX; i++) {
+            o = put_fmt(out, cap, (size_t)o,
+                        "%s{\"fingerprint\":\"%08x\",\"before\":%u}",
+                        d == 0 ? ",\"delete\":[" : ",",
+                        (unsigned)del[i].fingerprint, (unsigned)del[i].before);
+            if (o < 0) {
+                return -1;
+            }
+            d++;
+        }
+        if (d > 0) {
+            o = put_fmt(out, cap, (size_t)o, "]");
+            if (o < 0) {
+                return -1;
+            }
+        }
+    }
+
+    o = put_fmt(out, cap, (size_t)o, "}");
+    if (o < 0) {
+        return -1;
+    }
+    if (sent != NULL) {
+        *sent = n;
+    }
+    return o;
+}
+
+/* Find `"ok"` at the top level of a response object. Deliberately narrow: the
+ * only thing the device needs from a write response is the confirmation bit,
+ * so it does not pull in the JSON parser (and its 6 KB scratch buffer) for it. */
+bool ni_cloud_resp_ok(const char *body)
+{
+    if (body == NULL) {
+        return false;
+    }
+    for (const char *p = body; *p != '\0'; p++) {
+        if (*p != '"') {
+            continue;
+        }
+        if (strncmp(p, "\"ok\"", 4) != 0) {
+            continue;
+        }
+        const char *q = p + 4;
+        while (*q == ' ' || *q == '\t') {
+            q++;
+        }
+        if (*q != ':') {
+            continue;
+        }
+        q++;
+        while (*q == ' ' || *q == '\t') {
+            q++;
+        }
+        /* Only an explicit `true` confirms; `false`, `1`, `"true"` and a
+         * truncated body all mean "not confirmed". */
+        return strncmp(q, "true", 4) == 0;
+    }
+    return false;
+}
+
+ni_cloud_send_t ni_cloud_classify_response(int http_status, bool network_ok,
+                                           const char *body)
+{
+    const ni_cloud_send_t base = ni_cloud_classify_status(http_status, network_ok);
+    if (base != NI_CLOUD_SEND_OK) {
+        return base;
+    }
+    /* 2xx: the body decides. An unconfirmed 200 is treated as a permanent
+     * refusal so a server that never answers `ok:true` cannot wedge the queue
+     * with a batch it silently keeps rejecting. */
+    return ni_cloud_resp_ok(body) ? NI_CLOUD_SEND_OK : NI_CLOUD_SEND_DROP;
 }
 
 /* ------------------------------------------------------------------------- */

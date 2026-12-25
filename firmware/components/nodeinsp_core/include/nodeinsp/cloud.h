@@ -53,9 +53,16 @@ typedef struct {
  * long offline stretch without competing with the check path for PSRAM. */
 #define NI_CLOUD_QUEUE_LEN 256u
 
-/* Batch bounds (PRD §7: batch + de-dup; §6.4 default 10-20 per upload). */
+/* Batch bounds (PRD §7: batch + de-dup; §6.4 default 10-20 per upload).
+ * `batch_upload_size` is a *threshold*, not a ceiling: an upload is only
+ * attempted once that many records of one kind are queued, which is how the
+ * device stays inside a free-tier request quota. */
 #define NI_CLOUD_BATCH_MIN 1u
 #define NI_CLOUD_BATCH_MAX 100u
+
+/* Smallest gap between two successful uploads, so a device that produces
+ * records faster than the quota allows still cannot exceed it. 0 = no gate. */
+#define NI_CLOUD_MIN_INTERVAL_MAX_S 3600u
 
 /* Retry policy. A record that fails this many sends is dropped: keeping it
  * forever would let one poison row block the queue. */
@@ -71,6 +78,8 @@ typedef struct {
     uint32_t seq;           /* next sequence number */
     uint32_t dropped;       /* dropped after exhausting attempts or full */
     uint32_t next_due;      /* unix seconds: no send before this */
+    uint32_t last_ok;       /* unix seconds of the last successful upload */
+    bool sent_once;         /* `last_ok` is meaningful (0 is a real time) */
     uint8_t streak;         /* consecutive failed sends, drives backoff */
 } ni_cloud_queue_t;
 
@@ -95,6 +104,17 @@ bool ni_cloud_queue_has(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind);
  * Returns 0 when nothing is due or the backoff timer has not expired. */
 uint16_t ni_cloud_batch_size(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
                              uint16_t configured, uint32_t now_s);
+
+/* Same, but `configured` is a *threshold*: 0 is returned until at least that
+ * many records of `kind` are queued, and the gap between two successful
+ * uploads is at least `min_interval_s` (0 = no gap). This is the quota guard:
+ * a device on a free tier decides "one request per N records, at most one
+ * request per M seconds" instead of streaming every record as it arrives.
+ * Once the threshold is met the whole backlog goes in one request, capped at
+ * NI_CLOUD_BATCH_MAX. */
+uint16_t ni_cloud_batch_ready(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
+                             uint16_t threshold, uint32_t min_interval_s,
+                             uint32_t now_s);
 
 /* Account for one send attempt of `sent` records of `kind`.
  *   ok         - success: they are removed and the backoff resets
@@ -122,16 +142,60 @@ int ni_cloud_encode_batch(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
                           uint16_t max_records, const char *device,
                           char *out, size_t cap, uint16_t *sent);
 
-/* Map an HTTP status to the retry classification used above.
- *   2xx            -> ok
- *   408/425/429/5xx-> retryable
- *   other 4xx      -> permanent (the server will never accept this payload) */
+/* Record ids and fingerprints are 8 hex digits, so one record is bounded even
+ * with a full-length reason. */
+#define NI_CLOUD_DEL_MAX 30
+#define NI_CLOUD_FP_MAX 12
+
+/* One stale-record notice for the server: "this node's checks older than
+ * `before` are gone on the device". Only checks carry history; `nodes` keeps
+ * one row per fingerprint and is overwritten, never deleted. */
+typedef struct {
+    uint32_t fingerprint;
+    uint32_t before;
+} ni_cloud_del_t;
+
+/* ------------------------------------------------------------------------- */
+/* Upload payload (v2: one write endpoint for both save and delete)          */
+/* ------------------------------------------------------------------------- */
+
+/* Wire shape (POST <api_upload_url>):
+ *
+ *   {"v":2,"device":"ni-one","seq":41,"kind":"checks","count":10,
+ *    "records":[{"fingerprint":"00110000","checked_at":...,"seq":31}, ...],
+ *    "delete":[{"fingerprint":"abc12345","before":1729999000}]}
+ *
+ * One request carries one `kind` (checks or nodes) plus the stale-record
+ * notices that ride along with it. `delete` may be omitted when nothing is
+ * stale. See docs/api/CLOUD_API.md §3 for the field-by-field contract. */
+int ni_cloud_encode_write(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
+                          uint16_t max_records, const char *device,
+                          uint32_t request_seq, const ni_cloud_del_t *del,
+                          uint16_t del_count, char *out, size_t cap,
+                          uint16_t *sent);
+
+/* Read `ok` out of a write response. Only an explicit `true` counts: a 2xx
+ * with a missing or malformed body is *not* a confirmation, so the batch stays
+ * queued rather than being deleted on a guess. */
+bool ni_cloud_resp_ok(const char *body);
+
+/* Retry classification of one write exchange. */
 typedef enum {
     NI_CLOUD_SEND_OK = 0,
     NI_CLOUD_SEND_RETRY,
     NI_CLOUD_SEND_DROP,
 } ni_cloud_send_t;
 
+/* Map a full write exchange (HTTP status + body) onto the retry policy.
+ *   network_ok false                                   -> retry
+ *   2xx + {"ok":true}                                  -> ok
+ *   2xx + {"ok":false} or unusable body                -> drop (permanent)
+ *   408/425/429/5xx                                    -> retry
+ *   other 4xx                                          -> drop */
+ni_cloud_send_t ni_cloud_classify_response(int http_status, bool network_ok,
+                                           const char *body);
+
+/* Status-only mapping (used by the heartbeat, which has no confirmation bit). */
 ni_cloud_send_t ni_cloud_classify_status(int http_status, bool network_ok);
 
 const char *ni_cloud_send_name(ni_cloud_send_t r);

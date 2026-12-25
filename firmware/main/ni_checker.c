@@ -372,7 +372,25 @@ static void run_one(int index)
         return;
     }
     ni_check_apply(&known, out.result, now_s(), elapsed);
-    ni_store_node_put(&known);
+
+    /* Failure policy: a node that accumulates `max_retry` consecutive node
+     * faults is dropped from the store entirely instead of lingering as
+     * INVALID forever. max_retry == 0 disables the removal. The verdict is
+     * applied first so a web delete / recheck racing this point still sees the
+     * final counters. */
+    const ni_cfg_t *cfg = ni_cfg_get();
+    const uint16_t max_retry = cfg != NULL ? cfg->max_retry : 0;
+    const bool drop = max_retry > 0u && known.fail_count > 0u &&
+                      known.fail_count >= (uint16_t)max_retry;
+    if (drop) {
+        /* ni_store_node_del() bumps the table generation, so the checker
+         * reloads on its next tick and stops claiming this fingerprint. */
+        ni_store_node_del(fp);
+        ESP_LOGW(TAG, "%08x dropped after %u consecutive failures (max_retry)",
+                 (unsigned)fp, (unsigned)known.fail_count);
+    } else {
+        ni_store_node_put(&known);
+    }
 
     ni_check_record_t rec;
     memset(&rec, 0, sizeof(rec));
@@ -390,10 +408,15 @@ static void run_one(int index)
              out.checker_version);
     ni_checker_history_add(&rec);
     count_result(out.result, known.state);
-    /* Report to the cloud queue. Never blocks and never fails: an offline
-     * device just accumulates records (bounded ring) and flushes later. */
-    ni_cloud_report_node(&known);
-    ni_cloud_report_check(&rec);
+    /* Only a VALID verdict goes to the cloud: the server keeps a table of good
+     * nodes, so a failing node is noise there, and a node we just deleted (or
+     * one whose row VANISHED mid-check) must not reappear on the server. The
+     * report never blocks and never fails: an offline device just accumulates
+     * records (bounded ring) and flushes them later. */
+    if (!drop && known.state == NI_CHECK_VALID) {
+        ni_cloud_report_node(&known);
+        ni_cloud_report_check(&rec);
+    }
 
     lock();
     s_stats.claims++;

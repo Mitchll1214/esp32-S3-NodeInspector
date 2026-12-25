@@ -17,6 +17,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "esp_wifi_types.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -48,6 +50,20 @@ const char *ni_wifi_ip(void);
 int8_t ni_wifi_rssi(void);
 /* Setup AP name when in AP-only mode, else "". */
 const char *ni_wifi_ap_ssid(void);
+
+/* Start an asynchronous scan (2.4 GHz, active, short dwell). The caller then
+ * polls ni_wifi_scan_collect() to get the sorted-by-RSSI result. Returns false
+ * when the radio is not started or a scan is already in flight; `err` receives
+ * a short, log-safe reason. */
+bool ni_wifi_scan_start(const char **err);
+
+/* Wait up to `timeout_ms` for the scan started above, then copy up to *count
+ * access points into `out` (strongest first) and store how many were written.
+ * Returns false on timeout or driver error; *count is then 0. */
+bool ni_wifi_scan_collect(wifi_ap_record_t *out, uint16_t *count, uint32_t timeout_ms);
+
+/* Called from the WIFI_EVENT_SCAN_DONE handler. */
+void ni_wifi_scan_done_from_event(void);
 
 #ifdef __cplusplus
 }

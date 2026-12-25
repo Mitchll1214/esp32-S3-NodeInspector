@@ -34,6 +34,8 @@ extern "C" {
 #define NI_UPLOAD_MAX 100
 #define NI_SYNC_MIN 30
 #define NI_SYNC_MAX 86400
+#define NI_UPLOAD_GAP_MAX 3600
+#define NI_URL_MAX 254
 
 typedef struct {
     /* identity */
@@ -48,13 +50,18 @@ typedef struct {
     uint16_t check_concurrency;   /* 1..2 */
     uint16_t check_timeout_ms;    /* 3000..30000 */
     uint16_t retest_interval_min; /* 5..1440 */
-    uint16_t batch_upload_size;   /* 1..100 */
-    uint16_t max_retry;           /* 0..5 */
+    uint16_t batch_upload_size;   /* 1..100: records per upload (threshold) */
+    uint16_t max_retry;           /* 0..5: consecutive node faults before the
+                                   * node is deleted from the store (0 = keep
+                                   * failures forever, never delete) */
     bool retest_on_fail;
-    /* cloud API (stage 4). Empty base_url = cloud layer disabled. */
-    char api_base_url[128];
+    /* cloud API. Empty url = that direction of the cloud layer is disabled. */
+    char api_base_url[128];       /* legacy v1 base; derives both urls when set */
+    char api_upload_url[255];     /* write endpoint: save + delete (v2) */
     char api_token[129];
     uint32_t sync_interval_s;     /* 30..86400 */
+    uint32_t upload_min_interval_s; /* 0..3600: gap between two uploads */
+    bool cloud_heartbeat_enabled; /* send the heartbeat with sync */
 } ni_cfg_t;
 
 void ni_cfg_defaults(ni_cfg_t *c);
@@ -75,6 +82,10 @@ const ni_cfg_t *ni_cfg_get(void);
 
 /* Firmware version string (esp_app_desc), for the cloud heartbeat. */
 const char *ni_fw_version(void);
+
+/* Resolve the write endpoint. Prefers `api_upload_url`; falls back to the
+ * legacy `api_base_url` + "/upload". Returns false when neither is set. */
+bool ni_cfg_upload_url(char *out, size_t cap);
 
 #ifdef __cplusplus
 }

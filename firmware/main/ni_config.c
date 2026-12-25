@@ -50,9 +50,13 @@ void ni_cfg_defaults(ni_cfg_t *c)
     c->check_timeout_ms = 12000;
     c->retest_interval_min = 45;
     c->batch_upload_size = 20;
-    c->max_retry = 2;
+    /* Consecutive node faults allowed before the node is dropped from the
+     * store (see ni_checker.c). 3 is the documented default. */
+    c->max_retry = 3;
     c->retest_on_fail = true;
     c->sync_interval_s = 300;
+    c->upload_min_interval_s = 60;
+    c->cloud_heartbeat_enabled = false;
 }
 
 /* Clamp one unsigned value and report whether it moved. */
@@ -81,6 +85,7 @@ bool ni_cfg_sanitize(ni_cfg_t *c)
     c->wifi_pass[sizeof(c->wifi_pass) - 1] = '\0';
     c->admin_pass[sizeof(c->admin_pass) - 1] = '\0';
     c->api_base_url[sizeof(c->api_base_url) - 1] = '\0';
+    c->api_upload_url[sizeof(c->api_upload_url) - 1] = '\0';
     c->api_token[sizeof(c->api_token) - 1] = '\0';
 
     if (c->device_name[0] == '\0') {
@@ -102,6 +107,10 @@ bool ni_cfg_sanitize(ni_cfg_t *c)
     }
     if (c->sync_interval_s > NI_SYNC_MAX) {
         c->sync_interval_s = NI_SYNC_MAX;
+        changed = true;
+    }
+    if (c->upload_min_interval_s > NI_UPLOAD_GAP_MAX) {
+        c->upload_min_interval_s = NI_UPLOAD_GAP_MAX;
         changed = true;
     }
     return changed;
@@ -140,6 +149,14 @@ const char *ni_cfg_validate(const ni_cfg_t *c)
           strncmp(c->api_base_url, "https://", 8) == 0)) {
         return "api_base_url must start with http:// or https://";
     }
+    if (c->api_upload_url[0] != '\0' &&
+        !(strncmp(c->api_upload_url, "http://", 7) == 0 ||
+          strncmp(c->api_upload_url, "https://", 8) == 0)) {
+        return "api_upload_url must start with http:// or https://";
+    }
+    if (c->upload_min_interval_s > NI_UPLOAD_GAP_MAX) {
+        return "upload_min_interval_s must be 0..3600";
+    }
     return NULL;
 }
 
@@ -163,13 +180,19 @@ static bool cfg_to_json(const ni_cfg_t *c, char *out, size_t cap)
         "\"check_concurrency\":%u,\"check_timeout_ms\":%u,"
         "\"retest_interval_min\":%u,\"batch_upload_size\":%u,"
         "\"max_retry\":%u,\"retest_on_fail\":%s,"
-        "\"api_base_url\":\"%s\",\"api_token\":\"%s\",\"sync_interval_s\":%lu}",
+        "\"api_base_url\":\"%s\",\"api_upload_url\":\"%s\","
+        "\"api_token\":\"%s\","
+        "\"sync_interval_s\":%lu,\"upload_min_interval_s\":%lu,"
+        "\"cloud_heartbeat_enabled\":%s}",
         NI_CFG_VERSION, c->device_name, c->wifi_ssid, c->wifi_pass,
         c->admin_pass, (unsigned)c->batch_size, (unsigned)c->check_concurrency,
         (unsigned)c->check_timeout_ms, (unsigned)c->retest_interval_min,
         (unsigned)c->batch_upload_size, (unsigned)c->max_retry,
-        c->retest_on_fail ? "true" : "false", c->api_base_url, c->api_token,
-        (unsigned long)c->sync_interval_s);
+        c->retest_on_fail ? "true" : "false", c->api_base_url,
+        c->api_upload_url, c->api_token,
+        (unsigned long)c->sync_interval_s,
+        (unsigned long)c->upload_min_interval_s,
+        c->cloud_heartbeat_enabled ? "true" : "false");
     if (n < 0 || (size_t)n >= cap) {
         return false;
     }
@@ -183,7 +206,8 @@ static bool cfg_to_json(const ni_cfg_t *c, char *out, size_t cap)
 static bool cfg_strings_safe(const ni_cfg_t *c)
 {
     const char *fields[] = {c->device_name, c->wifi_ssid, c->wifi_pass,
-                            c->admin_pass, c->api_base_url, c->api_token};
+                            c->admin_pass, c->api_base_url, c->api_upload_url,
+                            c->api_token};
     for (size_t f = 0; f < sizeof(fields) / sizeof(fields[0]); f++) {
         for (const char *p = fields[f]; *p; p++) {
             if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) {
@@ -212,6 +236,8 @@ static void cfg_from_json(ni_cfg_t *c, const ni_json_value_t *root)
              ni_json_get_str(root, "admin_pass", c->admin_pass));
     copy_str(c->api_base_url, sizeof(c->api_base_url),
              ni_json_get_str(root, "api_base_url", c->api_base_url));
+    copy_str(c->api_upload_url, sizeof(c->api_upload_url),
+             ni_json_get_str(root, "api_upload_url", c->api_upload_url));
     copy_str(c->api_token, sizeof(c->api_token),
              ni_json_get_str(root, "api_token", c->api_token));
 
@@ -228,6 +254,10 @@ static void cfg_from_json(ni_cfg_t *c, const ni_json_value_t *root)
     c->retest_on_fail = ni_json_get_bool(root, "retest_on_fail", c->retest_on_fail);
     c->sync_interval_s =
         (uint32_t)ni_json_get_int(root, "sync_interval_s", (long)c->sync_interval_s);
+    c->upload_min_interval_s = (uint32_t)ni_json_get_int(
+        root, "upload_min_interval_s", (long)c->upload_min_interval_s);
+    c->cloud_heartbeat_enabled = ni_json_get_bool(root, "cloud_heartbeat_enabled",
+                                                 c->cloud_heartbeat_enabled);
 }
 
 void ni_cfg_load(void)
@@ -296,3 +326,30 @@ const char *ni_fw_version(void)
     const esp_app_desc_t *app = esp_app_get_description();
     return app != NULL ? app->version : "unknown";
 }
+
+/* "<base>/<suffix>" with the legacy base, tolerating a trailing slash. */
+static bool legacy_url(const char *base, const char *suffix, char *out,
+                       size_t cap)
+{
+    if (base == NULL || base[0] == '\0') {
+        return false;
+    }
+    const size_t len = strlen(base);
+    const bool slash = len > 0 && base[len - 1] == '/';
+    const int n = snprintf(out, cap, "%s%s", base, slash ? suffix + 1 : suffix);
+    return n > 0 && (size_t)n < cap;
+}
+
+bool ni_cfg_upload_url(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (s_cfg.api_upload_url[0] != '\0') {
+        copy_str(out, cap, s_cfg.api_upload_url);
+        return out[0] != '\0';
+    }
+    return legacy_url(s_cfg.api_base_url, "/api/v1/device/upload", out, cap);
+}
+

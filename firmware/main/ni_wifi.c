@@ -95,6 +95,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     (void)arg;
     if (base == WIFI_EVENT) {
         switch (id) {
+        case WIFI_EVENT_SCAN_DONE:
+            ni_wifi_scan_done_from_event();
+            break;
         case WIFI_EVENT_STA_START:
             s_state = NI_WIFI_CONNECTING;
             s_last_attempt_ms = now_ms();
@@ -320,4 +323,101 @@ int8_t ni_wifi_rssi(void)
 const char *ni_wifi_ap_ssid(void)
 {
     return s_state == NI_WIFI_AP_ONLY ? s_ap_ssid : "";
+}
+
+/* ------------------------------------------------------------------------- */
+/* Active scan (web "扫描" button)                                            */
+/* ------------------------------------------------------------------------- */
+
+/* esp_wifi_scan_start() with blocking=false is asynchronous: the driver posts
+ * WIFI_EVENT_SCAN_DONE when it is finished. The flag below records that event
+ * so the poller in ni_wifi_scan_collect() can tell "still scanning" from
+ * "finished". A scan is refused while the radio is not started, because the
+ * driver would return ESP_ERR_WIFI_STATE and the UI could not explain why. */
+static volatile bool s_scan_done;
+static volatile bool s_scan_running;
+
+bool ni_wifi_scan_start(const char **err)
+{
+    if (err != NULL) {
+        *err = NULL;
+    }
+    if (!s_inited) {
+        if (err != NULL) {
+            *err = "wifi not started";
+        }
+        return false;
+    }
+    if (s_scan_running) {
+        if (err != NULL) {
+            *err = "scan already running";
+        }
+        return false;
+    }
+    /* The scan blocks the radio for its duration, so it is capped to the 2.4 GHz
+     * band this chip can join and to a short dwell time; the picker does not
+     * need a thorough survey. */
+    wifi_scan_config_t cfg = {
+        .ssid = NULL,
+        .bssid = NULL,
+        .channel = 0,
+        .show_hidden = false,
+        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
+        .scan_time = {.active = {.min = 60, .max = 150}},
+    };
+    s_scan_done = false;
+    const esp_err_t rc = esp_wifi_scan_start(&cfg, false);
+    if (rc != ESP_OK) {
+        if (err != NULL) {
+            *err = esp_err_to_name(rc);
+        }
+        return false;
+    }
+    s_scan_running = true;
+    return true;
+}
+
+bool ni_wifi_scan_collect(wifi_ap_record_t *out, uint16_t *count, uint32_t timeout_ms)
+{
+    if (out == NULL || count == NULL) {
+        return false;
+    }
+    const uint32_t deadline = now_ms() + timeout_ms;
+    while (!s_scan_done) {
+        if (now_ms() > deadline) {
+            /* Abandon the scan so the next click starts clean. */
+            esp_wifi_scan_stop();
+            s_scan_running = false;
+            *count = 0;
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    uint16_t found = *count;
+    const esp_err_t rc = esp_wifi_scan_get_ap_records(&found, out);
+    s_scan_running = false;
+    s_scan_done = false;
+    if (rc != ESP_OK) {
+        *count = 0;
+        return false;
+    }
+    *count = found;
+    /* Strongest first: the picker shows the most likely network on top. */
+    for (uint16_t i = 0; i < found; i++) {
+        for (uint16_t j = i + 1; j < found; j++) {
+            if (out[j].rssi > out[i].rssi) {
+                const wifi_ap_record_t tmp = out[i];
+                out[i] = out[j];
+                out[j] = tmp;
+            }
+        }
+    }
+    return true;
+}
+
+void ni_wifi_scan_done_from_event(void)
+{
+    if (s_scan_running) {
+        s_scan_done = true;
+    }
 }

@@ -11,6 +11,7 @@
 #include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 
 #include "ni_checker.h"
 #include "ni_cloud.h"
@@ -294,14 +295,19 @@ static esp_err_t api_config_get(httpd_req_t *req)
              "\"batch_size\":%u,\"check_concurrency\":%u,\"check_timeout_ms\":%u,"
              "\"retest_interval_min\":%u,\"batch_upload_size\":%u,\"max_retry\":%u,"
              "\"retest_on_fail\":%s,\"api_base_url\":\"%s\","
-             "\"api_token_set\":%s,\"sync_interval_s\":%lu}}",
+             "\"api_upload_url\":\"%s\","
+             "\"api_token_set\":%s,\"sync_interval_s\":%lu,"
+             "\"upload_min_interval_s\":%lu,\"cloud_heartbeat_enabled\":%s}}",
              c->device_name, c->wifi_ssid, c->wifi_pass[0] ? "true" : "false",
              c->admin_pass[0] ? "true" : "false", (unsigned)c->batch_size,
              (unsigned)c->check_concurrency, (unsigned)c->check_timeout_ms,
              (unsigned)c->retest_interval_min, (unsigned)c->batch_upload_size,
              (unsigned)c->max_retry, c->retest_on_fail ? "true" : "false",
-             c->api_base_url, c->api_token[0] ? "true" : "false",
-             (unsigned long)c->sync_interval_s);
+             c->api_base_url, c->api_upload_url,
+             c->api_token[0] ? "true" : "false",
+             (unsigned long)c->sync_interval_s,
+             (unsigned long)c->upload_min_interval_s,
+             c->cloud_heartbeat_enabled ? "true" : "false");
     return send_json(req, json);
 }
 
@@ -340,6 +346,7 @@ static esp_err_t api_config_post(httpd_req_t *req)
     copy_field(next.wifi_pass, sizeof(next.wifi_pass), root, "wifi_pass");
     copy_field(next.admin_pass, sizeof(next.admin_pass), root, "admin_pass");
     copy_field(next.api_base_url, sizeof(next.api_base_url), root, "api_base_url");
+    copy_field(next.api_upload_url, sizeof(next.api_upload_url), root, "api_upload_url");
     copy_field(next.api_token, sizeof(next.api_token), root, "api_token");
 
     next.batch_size = (uint16_t)ni_json_get_int(root, "batch_size", next.batch_size);
@@ -355,6 +362,10 @@ static esp_err_t api_config_post(httpd_req_t *req)
     next.retest_on_fail = ni_json_get_bool(root, "retest_on_fail", next.retest_on_fail);
     next.sync_interval_s =
         (uint32_t)ni_json_get_int(root, "sync_interval_s", (long)next.sync_interval_s);
+    next.upload_min_interval_s = (uint32_t)ni_json_get_int(
+        root, "upload_min_interval_s", (long)next.upload_min_interval_s);
+    next.cloud_heartbeat_enabled = ni_json_get_bool(root, "cloud_heartbeat_enabled",
+                                                   next.cloud_heartbeat_enabled);
     free(pool);
 
     const char *why = ni_cfg_validate(&next);
@@ -730,8 +741,7 @@ static esp_err_t api_checks_run(httpd_req_t *req)
 }
 
 /* GET /api/cloud: cloud sync state (queue depth, last result, config version).
- * GET /api/cloud/sync: kick the task; /api/cloud/pull runs a config pull now so
- * the UI can report the outcome synchronously. */
+ * GET /api/cloud/sync: kick the task (flush the queues now). */
 static esp_err_t api_cloud_get(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
@@ -744,15 +754,15 @@ static esp_err_t api_cloud_get(httpd_req_t *req)
              "{\"ok\":true,\"cloud\":{\"enabled\":%s,\"online\":%s,"
              "\"sent_ok\":%lu,\"sent_records\":%lu,\"failed\":%lu,"
              "\"dropped\":%lu,\"queued\":%lu,\"last_sync\":%lu,"
-             "\"last_pull\":%lu,\"cfg_version\":%lu,\"next_due\":%lu,"
+             "\"cfg_version\":%lu,\"next_due\":%lu,\"threshold\":%u,"
              "\"streak\":%u,\"last_status\":\"%s\"}}",
              cs.enabled ? "true" : "false", cs.online ? "true" : "false",
              (unsigned long)cs.sent_ok, (unsigned long)cs.sent_records,
              (unsigned long)cs.failed, (unsigned long)cs.dropped,
              (unsigned long)cs.queued, (unsigned long)cs.last_sync,
-             (unsigned long)cs.last_pull, (unsigned long)cs.cfg_version,
-             (unsigned long)cs.next_due, (unsigned)cs.streak,
-             cs.last_status);
+             (unsigned long)cs.cfg_version,
+             (unsigned long)cs.next_due, (unsigned)cs.threshold,
+             (unsigned)cs.streak, cs.last_status);
     return send_json(req, json);
 }
 
@@ -761,30 +771,70 @@ static esp_err_t api_cloud_sync(httpd_req_t *req)
     if (!admin_ok(req)) {
         return send_err(req, "401 Unauthorized", "admin password required");
     }
-    const ni_cfg_t *c = ni_cfg_get();
-    if (c == NULL || c->api_base_url[0] == '\0') {
-        return send_err(req, "409 Conflict", "cloud disabled: set api_base_url");
+    char url[NI_CLOUD_URL_MAX];
+    if (!ni_cfg_upload_url(url, sizeof(url))) {
+        return send_err(req, "409 Conflict", "cloud disabled: set api_upload_url");
     }
     ni_cloud_kick();
     return send_json(req, "{\"ok\":true,\"queued\":\"sync\"}");
 }
 
-static esp_err_t api_cloud_pull(httpd_req_t *req)
+/* GET /api/wifi/scan: list the 2.4 GHz APs in range so the config form can
+ * offer them instead of making the user type an SSID blind. Results are
+ * sorted by RSSI; at most NI_SCAN_MAX entries are returned. */
+#define NI_SCAN_MAX 16
+
+static esp_err_t api_wifi_scan(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
         return send_err(req, "401 Unauthorized", "admin password required");
     }
     const char *err = NULL;
-    if (!ni_cloud_pull_now(&err)) {
-        return send_err(req, "502 Bad Gateway", err != NULL ? err : "pull failed");
+    if (!ni_wifi_scan_start(&err)) {
+        return send_err(req, "409 Conflict", err != NULL ? err : "scan failed");
     }
-    ni_cloud_stats_t cs;
-    ni_cloud_stats(&cs);
-    char json[160];
-    snprintf(json, sizeof(json),
-             "{\"ok\":true,\"version\":%lu,\"sources\":%lu}",
-             (unsigned long)cs.cfg_version,
-             (unsigned long)ni_store_source_count());
+    static wifi_ap_record_t recs[NI_SCAN_MAX];
+    uint16_t n = NI_SCAN_MAX;
+    if (!ni_wifi_scan_collect(recs, &n, 8000)) {
+        return send_err(req, "504 Gateway Timeout", "scan timed out");
+    }
+    char json[1200];
+    size_t off = (size_t)snprintf(json, sizeof(json), "{\"ok\":true,\"aps\":[");
+    bool first = true;
+    uint16_t seen = 0;
+    for (uint16_t i = 0; i < n && seen < NI_SCAN_MAX; i++) {
+        const char *ssid = (const char *)recs[i].ssid;
+        if (ssid[0] == '\0') {
+            continue; /* hidden network: nothing to offer in the picker */
+        }
+        size_t need = strlen(ssid) * 2u + 64u;
+        if (off + need >= sizeof(json)) {
+            break;
+        }
+        if (!first) {
+            json[off++] = ',';
+        }
+        first = false;
+        off += (size_t)snprintf(json + off, sizeof(json) - off,
+                                "{\"ssid\":\"");
+        for (const char *p = ssid; *p != '\0' && off + 8 < sizeof(json); p++) {
+            const unsigned char u = (unsigned char)*p;
+            if (u == '"' || u == '\\') {
+                json[off++] = '\\';
+                json[off++] = (char)u;
+            } else if (u < 0x20) {
+                off += (size_t)snprintf(json + off, sizeof(json) - off, "\\u%04x", u);
+            } else {
+                json[off++] = (char)u;
+            }
+        }
+        off += (size_t)snprintf(json + off, sizeof(json) - off,
+                                "\",\"rssi\":%d,\"secure\":%s}",
+                                (int)recs[i].rssi,
+                                recs[i].authmode == WIFI_AUTH_OPEN ? "false" : "true");
+        seen++;
+    }
+    snprintf(json + off, sizeof(json) - off, "]}");
     return send_json(req, json);
 }
 
@@ -896,22 +946,27 @@ static const char NI_INDEX_HTML[] =
     /* --- config --- */
     "<section id=p-cf class=hide><div class=card><div class=grid2>"
     "<div><label>设备名</label><input id=cfName></div>"
-    "<div><label>Wi-Fi SSID</label><input id=cfSsid></div>"
+    "<div><label>Wi-Fi SSID</label><div class=row>"
+    "<select id=cfSsid style='flex:1'><option value=''>扫描中…</option></select>"
+    "<button class=act id=btnScan type=button>扫描</button></div></div>"
     "<div><label>Wi-Fi 密码（留空=不改）</label><input id=cfWifi type=password></div>"
     "<div><label>管理密码（留空=不改）</label><input id=cfPass type=password></div>"
     "<div><label>批量大小 50-500</label><input id=cfBatch type=number></div>"
     "<div><label>并发 1-2</label><input id=cfConc type=number></div>"
     "<div><label>单节点超时 ms</label><input id=cfTo type=number></div>"
     "<div><label>复检间隔 分钟</label><input id=cfRet type=number></div>"
-    "<div><label>上传批量 1-100</label><input id=cfUp type=number></div>"
+    "<div><label>上传条数阈值 1-100</label><input id=cfUp type=number></div>"
     "<div><label>最大重试 0-5</label><input id=cfRetry type=number></div>"
-    "<div><label>云 API 地址</label><input id=cfApi placeholder='https://...'></div>"
+    "<div><label>云 写入地址（保存+删除）</label><input id=cfUpUrl placeholder='https://.../ingest'></div>"
     "<div><label>云 API 令牌（留空=不改）</label><input id=cfTok type=password></div>"
-    "<div><label>同步间隔 秒</label><input id=cfSync type=number></div></div>"
+    "<div><label>同步间隔 秒</label><input id=cfSync type=number></div>"
+    "<div><label>最小上传间隔 秒（0=不限）</label><input id=cfGap type=number></div>"
+    "<div><label>上报心跳</label><select id=cfHb><option value=0>关闭</option>"
+    "<option value=1>开启</option></select></div></div>"
     "<div class=row style='margin-top:14px'><button class='act pri' id=btnSaveCf>"
     "保存配置</button><span class=dim id=cfMsg></span></div>"
     "<div class=row style='margin-top:10px'><button class=act id=btnCloudSync>"
-    "立即同步</button><button class=act id=btnCloudPull>拉取云端配置</button>"
+    "立即同步</button>"
     "<span class=dim id=clMsg>云端状态加载中…</span></div>"
     "<div class=dim id=clStat style='margin-top:8px'></div></div></section>"
     "</main><div id=toast></div><script>\"use strict\";"
@@ -1035,14 +1090,18 @@ static const char NI_INDEX_HTML[] =
     "$('#cfBatch').value=c.batch_size;$('#cfConc').value=c.check_concurrency;"
     "$('#cfTo').value=c.check_timeout_ms;$('#cfRet').value=c.retest_interval_min;"
     "$('#cfUp').value=c.batch_upload_size;$('#cfRetry').value=c.max_retry;"
-    "$('#cfApi').value=c.api_base_url||'';$('#cfSync').value=c.sync_interval_s;"
+    "$('#cfUpUrl').value=c.api_upload_url||'';"
+    "$('#cfSync').value=c.sync_interval_s;$('#cfGap').value=c.upload_min_interval_s;"
+    "$('#cfHb').value=c.cloud_heartbeat_enabled?'1':'0';"
     "$('#cfMsg').textContent='Wi-Fi '+(c.wifi_pass_set?'已设置':'未设置')})}"
     "function saveConfig(){var b={device_name:$('#cfName').value,"
     "wifi_ssid:$('#cfSsid').value,batch_size:+$('#cfBatch').value,"
     "check_concurrency:+$('#cfConc').value,check_timeout_ms:+$('#cfTo').value,"
     "retest_interval_min:+$('#cfRet').value,batch_upload_size:+$('#cfUp').value,"
-    "max_retry:+$('#cfRetry').value,api_base_url:$('#cfApi').value,"
-    "sync_interval_s:+$('#cfSync').value};"
+    "max_retry:+$('#cfRetry').value,api_upload_url:$('#cfUpUrl').value,"
+    "sync_interval_s:+$('#cfSync').value,"
+    "upload_min_interval_s:+$('#cfGap').value,"
+    "cloud_heartbeat_enabled:$('#cfHb').value==='1'};"
     "if($('#cfWifi').value)b.wifi_pass=$('#cfWifi').value;"
     "if($('#cfPass').value)b.admin_pass=$('#cfPass').value;"
     "return api('/api/config',{method:'POST',body:b}).then(function(){"
@@ -1059,9 +1118,18 @@ static const char NI_INDEX_HTML[] =
     "$('#btnCloudSync').onclick=function(){api('/api/cloud/sync',{method:'POST'})"
     ".then(function(){toast('已请求同步','ok');loadCloud()})"
     ".catch(function(e){toast(e.message,'bad')})};"
-    "$('#btnCloudPull').onclick=function(){api('/api/cloud/pull',{method:'POST'})"
-    ".then(function(j){toast('已应用云端配置 v'+j.version,'ok');loadConfig();loadCloud()})"
-    ".catch(function(e){toast(e.message,'bad')})};"
+    "$('#btnScan').onclick=function(){scanWifi()};"
+    "function scanWifi(){var sel=$('#cfSsid');var keep=sel.value;"
+    "sel.innerHTML='<option value=\"\">扫描中…</option>';"
+    "return api('/api/wifi/scan').then(function(j){var aps=j.aps||[];"
+    "sel.innerHTML='';if(!aps.length){sel.innerHTML='<option value=\"\">未发现网络</option>';return}"
+    "aps.forEach(function(a){var o=document.createElement('option');"
+    "o.value=a.ssid;o.textContent=a.ssid+' ('+a.rssi+'dBm)';sel.appendChild(o)});"
+    "if(keep){var hit=aps.some(function(a){return a.ssid===keep});"
+    "if(hit){sel.value=keep}else{var o=document.createElement('option');"
+    "o.value=keep;o.textContent=keep+' (当前)';sel.insertBefore(o,sel.firstChild);sel.value=keep}}"
+    "}).catch(function(e){sel.innerHTML='<option value=\"\">扫描失败</option>'"
+    ";toast(e.message,'bad')})}"
     "function ctl(p){return api('/api/control/'+p,{method:'POST'})"
     ".then(function(){toast(p==='start'?'已开始':'正在停止','ok');loadOverview()})"
     ".catch(function(e){toast(e.message,'bad')})}"
@@ -1133,7 +1201,7 @@ void ni_web_start(void)
         {.uri = "/api/checks/run", .method = HTTP_POST, .handler = api_checks_run},
         {.uri = "/api/cloud", .method = HTTP_GET, .handler = api_cloud_get},
         {.uri = "/api/cloud/sync", .method = HTTP_POST, .handler = api_cloud_sync},
-        {.uri = "/api/cloud/pull", .method = HTTP_POST, .handler = api_cloud_pull},
+        {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = api_wifi_scan},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         if (httpd_register_uri_handler(s_server, &routes[i]) != ESP_OK) {

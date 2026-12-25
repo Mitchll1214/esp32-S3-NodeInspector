@@ -497,11 +497,158 @@ static void test_heartbeat(void)
     NI_CHECK(ni_cloud_encode_heartbeat(NULL, buf, sizeof(buf)) < 0);
 }
 
+static void test_batch_ready_threshold(void)
+{
+    ni_cloud_queue_t q;
+    ni_cloud_queue_init(&q);
+    /* Nothing queued: never due. */
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 10, 0, 1000) == 0);
+
+    for (uint32_t i = 0; i < 9; i++) {
+        ni_check_record_t c = mk_check(i + 1, 100 + i);
+        ni_cloud_queue_check(&q, &c, 100 + i);
+    }
+    /* 9 of 10: below the threshold, so no request at all. This is the quota
+     * guarantee behind `batch_upload_size`. */
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 10, 60, 1000) == 0);
+
+    ni_check_record_t c = mk_check(10, 200);
+    ni_cloud_queue_check(&q, &c, 200);
+    /* 10 of 10: the whole backlog goes in one request. */
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 10, 60, 1000) == 10);
+    /* A threshold below the minimum is clamped up to 1, not treated as "off". */
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 0, 0, 1000) == 10);
+
+    /* Record (10, ...) does not exist, but the kinds are independent. */
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_NODE, 1, 0, 1000) == 0);
+}
+
+static void test_batch_ready_interval(void)
+{
+    ni_cloud_queue_t q;
+    ni_cloud_queue_init(&q);
+    for (uint32_t i = 0; i < 12; i++) {
+        ni_check_record_t c = mk_check(i + 1, 100 + i);
+        ni_cloud_queue_check(&q, &c, 100 + i);
+    }
+    /* First send is not gated by the interval: there is no previous upload. */
+    q.sent_once = false;
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 10, 60, 1000) == 12);
+
+    /* After a success at t=1000, the next one waits 60 s. */
+    q.sent_once = true;
+    q.last_ok = 1000;
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 10, 60, 1000) == 0);
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 10, 60, 1059) == 0);
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 10, 60, 1060) == 12);
+    /* 0 = no interval gate at all. */
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 10, 0, 1001) == 12);
+}
+
+static void test_success_records_last_ok(void)
+{
+    ni_cloud_queue_t q;
+    ni_cloud_queue_init(&q);
+    for (uint32_t i = 0; i < 10; i++) {
+        ni_check_record_t c = mk_check(i + 1, 100 + i);
+        ni_cloud_queue_check(&q, &c, 100 + i);
+    }
+    /* Send at t = 0: `sent_once` must record the success even though the
+     * timestamp is 0 (a real time, not "never"). */
+    NI_CHECK(ni_cloud_queue_result(&q, NI_CLOUD_REC_CHECK, 10, true, true, 0) == 10);
+    NI_CHECK(q.sent_once);
+    NI_CHECK(q.last_ok == 0);
+    NI_CHECK(ni_cloud_queue_len(&q) == 0);
+}
+
+static void test_encode_write(void)
+{
+    ni_cloud_queue_t q;
+    ni_cloud_queue_init(&q);
+    for (uint32_t i = 0; i < 3; i++) {
+        ni_check_record_t c = mk_check(i + 1, 100 + i);
+        ni_cloud_queue_check(&q, &c, 100 + i);
+    }
+    ni_cloud_del_t del[2];
+    del[0].fingerprint = 0xabc12345u;
+    del[1].before = 1729999000u;
+    del[0].before = 1729999000u;
+    del[1].fingerprint = 0x00110000u;
+
+    char buf[4096];
+    uint16_t sent = 0;
+    const int n = ni_cloud_encode_write(&q, NI_CLOUD_REC_CHECK, 3, "ni-one", 41, del,
+                                        2, buf, sizeof(buf), &sent);
+    NI_CHECK(n > 0);
+    NI_CHECK(sent == 3);
+    /* v2 envelope: version, request seq, kind and a count that matches. */
+    NI_CHECK(strstr(buf, "\"v\":2") != NULL);
+    NI_CHECK(strstr(buf, "\"device\":\"ni-one\"") != NULL);
+    NI_CHECK(strstr(buf, "\"seq\":41") != NULL);
+    NI_CHECK(strstr(buf, "\"kind\":\"checks\"") != NULL);
+    NI_CHECK(strstr(buf, "\"count\":3") != NULL);
+    /* Delete list rides along in the same request. */
+    NI_CHECK(strstr(buf, "\"delete\":[{\"fingerprint\":\"abc12345\",\"before\":1729999000}") != NULL);
+    NI_CHECK(strstr(buf, "{\"fingerprint\":\"00110000\",\"before\":1729999000}]") != NULL);
+    /* No URI, no credential: the payload carries the fingerprint only. */
+    NI_CHECK(strstr(buf, "vless://") == NULL);
+    NI_CHECK(strstr(buf, "password") == NULL);
+
+    /* Without a delete list the key is simply absent. */
+    const int m = ni_cloud_encode_write(&q, NI_CLOUD_REC_CHECK, 2, "ni-one", 42, NULL,
+                                       0, buf, sizeof(buf), &sent);
+    NI_CHECK(m > 0 && sent == 2);
+    NI_CHECK(strstr(buf, "\"delete\"") == NULL);
+    NI_CHECK(strstr(buf, "\"count\":2") != NULL);
+
+    /* Nodes go through the same envelope. */
+    ni_known_node_t k = mk_node(0xdeadbeefu, NI_CHECK_VALID);
+    ni_cloud_queue_node(&q, &k, 300);
+    const int w = ni_cloud_encode_write(&q, NI_CLOUD_REC_NODE, 1, "ni-one", 43, NULL, 0,
+                                        buf, sizeof(buf), &sent);
+    NI_CHECK(w > 0 && sent == 1);
+    NI_CHECK(strstr(buf, "\"kind\":\"nodes\"") != NULL);
+
+    /* Buffer too small for even the envelope. */
+    NI_CHECK(ni_cloud_encode_write(&q, NI_CLOUD_REC_CHECK, 100, "ni-one", 44, del, 2,
+                                   buf, 128, &sent) < 0);
+    NI_CHECK(sent == 0);
+}
+
+static void test_resp_ok_and_classify_response(void)
+{
+    /* Only an explicit `ok:true` confirms a write. */
+    NI_CHECK(ni_cloud_resp_ok("{\"ok\":true,\"accepted\":10}"));
+    NI_CHECK(ni_cloud_resp_ok("{ \"ok\" :  true }"));
+    NI_CHECK(ni_cloud_resp_ok("{\"error\":\"\",\"ok\":true}"));
+    NI_CHECK(!ni_cloud_resp_ok("{\"ok\":false,\"error\":\"bad\"}"));
+    NI_CHECK(!ni_cloud_resp_ok("{\"ok\":\"true\"}"));
+    NI_CHECK(!ni_cloud_resp_ok("{\"ok\":1}"));
+    NI_CHECK(!ni_cloud_resp_ok("{}"));
+    NI_CHECK(!ni_cloud_resp_ok(""));
+    NI_CHECK(!ni_cloud_resp_ok(NULL));
+    NI_CHECK(!ni_cloud_resp_ok("{\"ok\""));
+
+    /* A 2xx only counts when the body confirms; otherwise the batch is a
+     * permanent rejection (dropped) rather than silently lost or retried
+     * forever. */
+    NI_CHECK(ni_cloud_classify_response(200, true, "{\"ok\":true}") == NI_CLOUD_SEND_OK);
+    NI_CHECK(ni_cloud_classify_response(200, true, "{\"ok\":false}") == NI_CLOUD_SEND_DROP);
+    NI_CHECK(ni_cloud_classify_response(200, true, "") == NI_CLOUD_SEND_DROP);
+    NI_CHECK(ni_cloud_classify_response(503, true, "{\"ok\":true}") == NI_CLOUD_SEND_RETRY);
+    NI_CHECK(ni_cloud_classify_response(429, true, "{\"ok\":true}") == NI_CLOUD_SEND_RETRY);
+    NI_CHECK(ni_cloud_classify_response(0, false, NULL) == NI_CLOUD_SEND_RETRY);
+    NI_CHECK(ni_cloud_classify_response(400, true, "{\"ok\":true}") == NI_CLOUD_SEND_DROP);
+}
+
 int main(void)
 {
     test_ring_is_bounded();
     test_node_dedup();
     test_batch_size();
+    test_batch_ready_threshold();
+    test_batch_ready_interval();
+    test_success_records_last_ok();
     test_backoff();
     test_retry_then_drop();
     test_success_and_permanent();
@@ -510,6 +657,8 @@ int main(void)
     test_encode_checks_and_escaping();
     test_encode_small_buffer();
     test_encode_partial_batch();
+    test_encode_write();
+    test_resp_ok_and_classify_response();
     test_parse_config();
     test_parse_sources();
     test_parse_results();
