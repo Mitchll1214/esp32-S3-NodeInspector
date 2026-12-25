@@ -29,10 +29,10 @@ CONFIG_SPIRAM_USE_MALLOC=y
 # must not live across the PSRAM bus.
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
-# Large static buffers may live in PSRAM (.ext_ram_bss / EXT_RAM_BSS_ATTR).
-# The checker queue and the /api/nodes row scratch (~300 KB together) only fit
-# here: in internal DRAM the link fails with "dram0_0_seg overflowed".
-CONFIG_SPIRAM_ALLOW_BSS_ATTR_EXTERNAL_MEMORY=y
+# Large static buffers may live in PSRAM (~462 KB total).
+# The checker queue and the /api/nodes row scratch only fit here: in internal
+# DRAM the link fails with "dram0_0_seg overflowed".
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 
 # --- CPU: fix the clock explicitly instead of trusting the Kconfig default --
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

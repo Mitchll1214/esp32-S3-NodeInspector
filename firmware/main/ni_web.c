@@ -43,7 +43,7 @@ static char s_body[NI_BODY_MAX + 1];
 static char s_sources_body[NI_SOURCES_BODY_MAX + 1];
 /* Rendered table for GET /api/sources: ~12 KB of JSON, written and drained
  * inside one request. PSRAM (.ext_ram_bss) keeps it off internal DRAM. */
-static EXT_RAM_BSS_ATTR(char) s_sources_json[NI_SOURCES_JSON_BUF];
+static EXT_RAM_BSS_ATTR char s_sources_json[NI_SOURCES_JSON_BUF];
 
 static char s_cookie_header[96];
 /* Only one admin session at a time: a single-user device, and this keeps the
@@ -510,9 +510,9 @@ static esp_err_t api_collect(httpd_req_t *req)
  * 16 KB and 4096 x sizeof(ni_known_node_t) (~112 KB), which internal DRAM on the
  * S3 cannot spare next to the TLS and Wi-Fi stacks, so they go to .ext_ram_bss
  * via EXT_RAM_BSS_ATTR (expands to nothing without PSRAM: still links in DRAM). */
-static EXT_RAM_BSS_ATTR(char) s_nodes_json[NI_WEB_NODES_BODY_MAX];
+static EXT_RAM_BSS_ATTR char s_nodes_json[NI_WEB_NODES_BODY_MAX];
 static char s_nodes_req[NI_NODES_REQ_MAX + 1];
-static EXT_RAM_BSS_ATTR(ni_known_node_t) s_nodes_rows[NI_CHECKER_QUEUE_MAX];
+static EXT_RAM_BSS_ATTR ni_known_node_t s_nodes_rows[NI_CHECKER_QUEUE_MAX];
 
 /* Rows are rendered in insertion order; `offset`/`limit` bound the work so a
  * full 4096-row table cannot exceed the server's send timeout in one call. */
@@ -688,8 +688,8 @@ static esp_err_t api_checks(httpd_req_t *req)
     /* esp_http_server serves requests on a single worker, so one request runs
      * at a time: static keeps these ~12 KB off the 10 KB httpd stack, and PSRAM
      * (.ext_ram_bss) keeps them off internal DRAM. */
-    static EXT_RAM_BSS_ATTR(char) hist[4096];
-    static EXT_RAM_BSS_ATTR(char) json[8192];
+    static EXT_RAM_BSS_ATTR char hist[4096];
+    static EXT_RAM_BSS_ATTR char json[8192];
     const int n = ni_checker_history_json(hist, sizeof(hist));
     const int used = snprintf(
         json, sizeof(json),

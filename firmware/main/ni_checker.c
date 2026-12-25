@@ -48,7 +48,7 @@ static const char *TAG = "ni_checker";
  * EXT_RAM_BSS_ATTR comes from esp_attr.h and expands to nothing unless PSRAM is
  * enabled AND CONFIG_SPIRAM_ALLOW_BSS_ATTR_EXTERNAL_MEMORY is set (both are in
  * sdkconfig.defaults), so a PSRAM-less build still links — just in DRAM. */
-static EXT_RAM_BSS_ATTR(ni_sched_entry_t) s_queue[NI_CHECKER_QUEUE_MAX];
+static EXT_RAM_BSS_ATTR ni_sched_entry_t s_queue[NI_CHECKER_QUEUE_MAX];
 static int s_queue_len;
 static ni_sched_cfg_t s_cfg;
 static SemaphoreHandle_t s_lock;
@@ -106,7 +106,7 @@ void ni_checker_reload(void)
      * store's own RAM view and must not hold the checker lock while doing it.
      * Static scratch rather than a stack frame: 4096 x sizeof(ni_known_node_t)
      * will not fit in the task stack, and PSRAM placement keeps it out of DRAM. */
-    static EXT_RAM_BSS_ATTR(ni_known_node_t) rows[NI_CHECKER_QUEUE_MAX];
+    static EXT_RAM_BSS_ATTR ni_known_node_t rows[NI_CHECKER_QUEUE_MAX];
     const int n = ni_store_nodes(rows, NI_CHECKER_QUEUE_MAX);
 
     lock();
