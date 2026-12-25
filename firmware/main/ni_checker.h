@@ -88,6 +88,11 @@ int ni_checker_history_json(char *out, size_t cap);
 /* One history record by index (0 = oldest). Returns false when out of range. */
 bool ni_checker_history_at(int index, ni_check_record_t *out);
 
+/* Append a record to the history ring. Exposed for the cloud sync task: a
+ * verdict computed off-device (via:"cloud") belongs in the same history as a
+ * local one, so the web UI shows one timeline. */
+void ni_checker_history_add(const ni_check_record_t *rec);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,0 +1,16 @@
+{
+  "name": "nodeinspector-cloud",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Node Inspector — Cloudflare Worker + D1 reference backend",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "schema:local": "wrangler d1 execute nodeinspector --file=../schema.sql --local",
+    "schema:remote": "wrangler d1 execute nodeinspector --file=../schema.sql --remote",
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "wrangler": "^3.90.0"
+  }
+}

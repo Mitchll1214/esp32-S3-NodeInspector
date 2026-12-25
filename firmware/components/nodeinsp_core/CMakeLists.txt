@@ -9,6 +9,8 @@ idf_component_register(
         "src/sched.c"
         "src/vless.c"
         "src/trojan.c"
+        "src/cloud.c"
+        "src/vmess.c"
     INCLUDE_DIRS
         "include"
 )

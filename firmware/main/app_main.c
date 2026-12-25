@@ -21,6 +21,7 @@
 #include "nvs_flash.h"
 
 #include "ni_checker.h"
+#include "ni_cloud.h"
 #include "ni_config.h"
 #include "ni_fetch.h"
 #include "ni_hwinfo.h"
@@ -66,6 +67,11 @@ void app_main(void)
      * and never while the device has no network (§6.3). */
     if (!ni_checker_start()) {
         ESP_LOGE(TAG, "checker task failed to start");
+    }
+    /* Cloud sync: pulls the config/source table, uploads nodes and check
+     * results, sends the heartbeat. Disabled until api_base_url is set. */
+    if (!ni_cloud_start()) {
+        ESP_LOGE(TAG, "cloud task failed to start");
     }
 
     /* Boot is complete: the state machine enters IDLE (unarmed). The device

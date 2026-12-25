@@ -912,3 +912,30 @@ bool ni_store_progress_put(const ni_progress_t *p)
     s_dirty_progress = true;
     return true;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Counters for the heartbeat                                                  */
+/* ------------------------------------------------------------------------- */
+
+uint32_t ni_store_node_count(void)
+{
+    return (uint32_t)s_node_n;
+}
+
+/* "Valid" is the L3-passed state only (§6.2: 只有通过 L3 的节点才能进入有效节点库).
+ * Counted with the same predicate the web UI uses, so the two never disagree. */
+uint32_t ni_store_node_count_valid(void)
+{
+    uint32_t n = 0;
+    for (int i = 0; i < s_node_n; i++) {
+        if (s_nodes[i].state == NI_CHECK_VALID) {
+            n++;
+        }
+    }
+    return n;
+}
+
+uint32_t ni_store_source_count(void)
+{
+    return (uint32_t)s_source_n;
+}

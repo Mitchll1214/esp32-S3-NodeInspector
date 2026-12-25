@@ -8,6 +8,8 @@
  */
 #include "ni_checker.h"
 
+#include "ni_cloud.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -155,7 +157,7 @@ void ni_checker_request_all(void)
 /* History                                                                    */
 /* ------------------------------------------------------------------------- */
 
-static void history_add(const ni_check_record_t *rec)
+void ni_checker_history_add(const ni_check_record_t *rec)
 {
     lock();
     s_history[s_history_head] = *rec;
@@ -373,8 +375,12 @@ static void run_one(int index)
     snprintf(rec.reason, sizeof(rec.reason), "%s", out.reason);
     snprintf(rec.checker_version, sizeof(rec.checker_version), "%s",
              out.checker_version);
-    history_add(&rec);
+    ni_checker_history_add(&rec);
     count_result(out.result, known.state);
+    /* Report to the cloud queue. Never blocks and never fails: an offline
+     * device just accumulates records (bounded ring) and flushes later. */
+    ni_cloud_report_node(&known);
+    ni_cloud_report_check(&rec);
 
     lock();
     s_stats.claims++;

@@ -73,6 +73,9 @@ bool ni_cfg_save(const ni_cfg_t *c);
 ni_cfg_t *ni_cfg_mut(void);
 const ni_cfg_t *ni_cfg_get(void);
 
+/* Firmware version string (esp_app_desc), for the cloud heartbeat. */
+const char *ni_fw_version(void);
+
 #ifdef __cplusplus
 }
 #endif

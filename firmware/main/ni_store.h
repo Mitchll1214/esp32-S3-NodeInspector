@@ -77,6 +77,11 @@ bool ni_store_source_update(uint16_t id, const ni_source_t *s);
 /* Allocate the next free source id (1..65535) or 0 when full. */
 uint16_t ni_store_source_next_id(void);
 
+/* How many nodes / sources the store currently holds. Used by the heartbeat. */
+uint32_t ni_store_node_count(void);
+uint32_t ni_store_node_count_valid(void);
+uint32_t ni_store_source_count(void);
+
 /* ------------------------------------------------------------------------- */
 /* Accepted nodes + dedup ring                                                */
 /* ------------------------------------------------------------------------- */

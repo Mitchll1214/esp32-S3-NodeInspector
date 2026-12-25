@@ -1,0 +1,191 @@
+# Node Inspector — 固件构建与发布
+#
+# 目标板：ESP32-S3-R8N16（8 MB 八线 PSRAM + 16 MB flash），ESP-IDF v5.5.x。
+#
+# 三条路径：
+#   build   每次 push / PR：主机单元测试 + idf.py build，产物作为 workflow
+#           artifact 上传（含 factory 合并镜像、OTA 镜像、bootloader/分区表）。
+#   release 打 tag（v*）或手动指定 tag：构建后创建 GitHub Release，附带
+#           合并后的 factory 镜像和 OTA 镜像，页面上的烧录命令可直接复制。
+#   pages   把 ESP Web Tools 的在线烧录页发布到 GitHub Pages（可选）。
+#
+# 本地等价命令见 docs/testing/gha-build.md。
+name: firmware
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      idf_version:
+        description: "ESP-IDF 版本（docker tag，如 v5.5.1）"
+        required: false
+        default: "v5.5.1"
+      release_tag:
+        description: "手动发布时创建的 tag（留空则只构建）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  # 与 sdkconfig.defaults 的注释保持一致：v5.5.x LTS。
+  IDF_VERSION: ${{ github.event.inputs.idf_version || 'v5.5.1' }}
+  IDF_PATH: /opt/esp/idf
+  IDF_TARGET: esp32s3
+  APP_NAME: nodeinspector
+
+jobs:
+  # ---------------------------------------------------------------------
+  # 主机侧纯 C 核心测试：编译快、失败原因精确，先跑，不让固件构建掩盖逻辑
+  # 回归。tools/host_test.sh 在仓库里已可独立运行。
+  # ---------------------------------------------------------------------
+  host-tests:
+    name: host tests (nodeinsp_core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run host test suites
+        run: |
+          set -eu
+          CC=gcc sh tools/host_test.sh
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: host-test-log
+          path: |
+            /tmp/nodeinsp_host_test/*.log
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------
+  # 固件构建
+  # ---------------------------------------------------------------------
+  build:
+    name: build firmware
+    needs: host-tests
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:${{ inputs.idf_version || 'v5.5.1' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache managed components / ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ccache
+            firmware/managed_components
+          key: idf-${{ env.IDF_VERSION }}-${{ hashFiles('firmware/main/idf_component.yml', 'firmware/sdkconfig.defaults', 'firmware/partitions.csv') }}
+          restore-keys: |
+            idf-${{ env.IDF_VERSION }}-
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          . "$IDF_PATH/export.sh" >/dev/null
+          cd firmware
+          # 每次从 sdkconfig.defaults 重新生成，避免缓存里残留旧配置。
+          rm -f sdkconfig sdkconfig.old
+          idf.py set-target esp32s3
+          idf.py build 2>&1 | tee /tmp/build.log
+          # 记录版本信息，便于真机上核对烧录的是哪一次构建。
+          idf.py size > /tmp/size.txt || true
+          idf.py size-components > /tmp/size-components.txt || true
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="dist"
+          mkdir -p "$out"
+          cd firmware/build
+          cp bootloader/bootloader.bin "$out"/ 2>/dev/null || true
+          cp partition_table/partition-table.bin "$out"/ 2>/dev/null || true
+          cp ota_data_initial.bin "$out"/ 2>/dev/null || true
+          cp "$APP_NAME.bin" "$out"/ || cp *.bin "$out"/
+          cp flasher_args.json "$out"/ 2>/dev/null || true
+          cd ../..
+          # 合并成单文件 factory 镜像（0x0 起，含 bootloader/分区表/boot_app0/app），
+          # 适合 ESP Web Tools 与 esptool 单文件烧录。
+          . "$IDF_PATH/export.sh" >/dev/null
+          python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
+            --chip esp32s3 merge_bin --fill-flash-size 16MB \
+            -o "dist/nodeinspector-factory-16MB.bin" \
+            @firmware/build/flash_args 2>/dev/null \
+            || python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
+                 --chip esp32s3 merge_bin --fill-flash-size 16MB \
+                 -o "dist/nodeinspector-factory-16MB.bin" \
+                 0x0 firmware/build/bootloader/bootloader.bin \
+                 0x8000 firmware/build/partition_table/partition-table.bin \
+                 0xf000 firmware/build/ota_data_initial.bin \
+                 0x20000 firmware/build/"$APP_NAME".bin
+          # OTA 镜像：只含应用分区，供 /ota 与 app_update 使用。
+          cp firmware/build/"$APP_NAME".bin "dist/nodeinspector-ota.bin"
+          git -C . rev-parse --short HEAD > dist/build-rev.txt
+          cp /tmp/build.log /tmp/size.txt /tmp/size-components.txt dist/ 2>/dev/null || true
+          ls -lh dist
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32s3-${{ github.sha }}
+          path: dist/
+          retention-days: 30
+
+  # ---------------------------------------------------------------------
+  # 发布：tag v* 或手动给 release_tag 时创建 Release
+  # ---------------------------------------------------------------------
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware-esp32s3-${{ github.sha }}
+          path: dist
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: Node Inspector ${{ inputs.release_tag || github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ESP32-S3-R8N16 (16 MB flash / 8 MB octal PSRAM) 固件。
+
+            **首次烧录（USB）**
+            ```sh
+            esptool.py --chip esp32s3 -p <PORT> -b 460800 \
+              write_flash 0x0 nodeinspector-factory-16MB.bin
+            ```
+            或按 flash_args 分片烧录（bootloader 0x0 / 分区表 0x8000 /
+            ota_data 0xf000 / 应用 0x20000），详见 `flasher_args.json`。
+
+            **升级（重烧）**
+            当前版本固件**没有** Web 后台 OTA 上传接口，升级仍需 USB 重烧
+            `nodeinspector-factory-16MB.bin`（会保留一遍 NVS 之外的设置，
+            节点表与历史在 `storage` 分区，重烧 factory 镜像会清空）。
+            `nodeinspector-ota.bin` 只含应用分区，留给以后接入的 OTA 通道，
+            现在不能直接上传到设备。
+
+            详细步骤见仓库 `docs/testing/gha-build.md`。
+          files: |
+            dist/nodeinspector-factory-16MB.bin
+            dist/nodeinspector-ota.bin
+            dist/*.bin
+            dist/flasher_args.json
+            dist/build-rev.txt
+          fail_on_unmatched_files: false

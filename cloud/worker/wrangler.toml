@@ -1,0 +1,23 @@
+#:schema node_modules/wrangler/config-schema.json
+name = "nodeinspector-cloud"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+# D1 binding used by src/index.js (env.DB). Create the database with:
+#   npx wrangler d1 create nodeinspector
+# and paste the id printed by that command below.
+[[d1_databases]]
+binding = "DB"
+database_name = "nodeinspector"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[observability]
+enabled = true
+
+# Retention window for node_checks / sync_logs / finished cloud checks.
+[vars]
+DATA_RETENTION_DAYS = "30"
+
+# Daily retention + a cron slot the deployment docs can point at.
+[triggers]
+crons = ["17 3 * * *"]

@@ -16,6 +16,7 @@ idf_component_register(
         "ni_tls.c"
         "ni_checker_exec.c"
         "ni_checker.c"
+        "ni_cloud.c"
     INCLUDE_DIRS "."
     REQUIRES
         nodeinsp_core

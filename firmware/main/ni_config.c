@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -280,4 +281,13 @@ bool ni_cfg_save(const ni_cfg_t *c)
         return false;
     }
     return true;
+}
+
+/* Firmware version as reported to the cloud heartbeat. The IDF app description
+ * carries the value from CMakeLists (PROJECT_VER) or, when that is unset, from
+ * the git tag used by the GitHub build. */
+const char *ni_fw_version(void)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+    return app != NULL ? app->version : "unknown";
 }

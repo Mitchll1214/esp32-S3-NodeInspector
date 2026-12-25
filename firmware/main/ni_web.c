@@ -12,6 +12,7 @@
 #include "esp_timer.h"
 
 #include "ni_checker.h"
+#include "ni_cloud.h"
 #include "ni_config.h"
 #include "ni_collector.h"
 #include "ni_fetch.h"
@@ -704,6 +705,65 @@ static esp_err_t api_checks_run(httpd_req_t *req)
     return send_json(req, "{\"ok\":true,\"queued\":\"all\"}");
 }
 
+/* GET /api/cloud: cloud sync state (queue depth, last result, config version).
+ * GET /api/cloud/sync: kick the task; /api/cloud/pull runs a config pull now so
+ * the UI can report the outcome synchronously. */
+static esp_err_t api_cloud_get(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    ni_cloud_stats_t cs;
+    ni_cloud_stats(&cs);
+    char json[640];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"cloud\":{\"enabled\":%s,\"online\":%s,"
+             "\"sent_ok\":%lu,\"sent_records\":%lu,\"failed\":%lu,"
+             "\"dropped\":%lu,\"queued\":%lu,\"last_sync\":%lu,"
+             "\"last_pull\":%lu,\"cfg_version\":%lu,\"next_due\":%lu,"
+             "\"streak\":%u,\"last_status\":\"%s\"}}",
+             cs.enabled ? "true" : "false", cs.online ? "true" : "false",
+             (unsigned long)cs.sent_ok, (unsigned long)cs.sent_records,
+             (unsigned long)cs.failed, (unsigned long)cs.dropped,
+             (unsigned long)cs.queued, (unsigned long)cs.last_sync,
+             (unsigned long)cs.last_pull, (unsigned long)cs.cfg_version,
+             (unsigned long)cs.next_due, (unsigned)cs.streak,
+             cs.last_status);
+    return send_json(req, json);
+}
+
+static esp_err_t api_cloud_sync(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    const ni_cfg_t *c = ni_cfg_get();
+    if (c == NULL || c->api_base_url[0] == '\0') {
+        return send_err(req, "409 Conflict", "cloud disabled: set api_base_url");
+    }
+    ni_cloud_kick();
+    return send_json(req, "{\"ok\":true,\"queued\":\"sync\"}");
+}
+
+static esp_err_t api_cloud_pull(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    const char *err = NULL;
+    if (!ni_cloud_pull_now(&err)) {
+        return send_err(req, "502 Bad Gateway", err != NULL ? err : "pull failed");
+    }
+    ni_cloud_stats_t cs;
+    ni_cloud_stats(&cs);
+    char json[160];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"version\":%lu,\"sources\":%lu}",
+             (unsigned long)cs.cfg_version,
+             (unsigned long)ni_store_source_count());
+    return send_json(req, json);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Index page: the whole admin UI is one self-contained document              */
 /* ------------------------------------------------------------------------- */
@@ -825,7 +885,11 @@ static const char NI_INDEX_HTML[] =
     "<div><label>云 API 令牌（留空=不改）</label><input id=cfTok type=password></div>"
     "<div><label>同步间隔 秒</label><input id=cfSync type=number></div></div>"
     "<div class=row style='margin-top:14px'><button class='act pri' id=btnSaveCf>"
-    "保存配置</button><span class=dim id=cfMsg></span></div></div></section>"
+    "保存配置</button><span class=dim id=cfMsg></span></div>"
+    "<div class=row style='margin-top:10px'><button class=act id=btnCloudSync>"
+    "立即同步</button><button class=act id=btnCloudPull>拉取云端配置</button>"
+    "<span class=dim id=clMsg>云端状态加载中…</span></div>"
+    "<div class=dim id=clStat style='margin-top:8px'></div></div></section>"
     "</main><div id=toast></div><script>\"use strict\";"
     "var $=function(s){return document.querySelector(s)};"
     "var GRP={valid:'ok',ok:'ok',retest:'warn',pending:'warn',timeout:'warn',"
@@ -962,7 +1026,18 @@ static const char NI_INDEX_HTML[] =
     ".catch(function(e){toast(e.message,'bad')})}"
     "function refresh(){if(tab==='ov')return loadOverview();"
     "if(tab==='nd')return loadNodes();if(tab==='hi')return loadHistory();"
-    "if(tab==='sr')return loadSources();return loadConfig()}"
+    "if(tab==='sr')return loadSources();return Promise.all([loadConfig(),loadCloud()])}"
+    "function loadCloud(){return api('/api/cloud').then(function(j){var s=j.cloud;"
+    "$('#clMsg').textContent=s.enabled?(s.online?'云端已连接':'云端已配置（离线）'):'云端未启用（填 API 地址后生效）';"
+    "$('#clStat').textContent='队列 '+s.queued+' 条 / 已上传 '+s.sent_records+' 条 /"
+    "' 失败 '+s.failed+' / 丢弃 '+s.dropped+' / 配置版本 v'+s.cfg_version+"
+    "' / '+(s.last_status||'—')}).catch(function(){})}"
+    "$('#btnCloudSync').onclick=function(){api('/api/cloud/sync',{method:'POST'})"
+    ".then(function(){toast('已请求同步','ok');loadCloud()})"
+    ".catch(function(e){toast(e.message,'bad')})};"
+    "$('#btnCloudPull').onclick=function(){api('/api/cloud/pull',{method:'POST'})"
+    ".then(function(j){toast('已应用云端配置 v'+j.version,'ok');loadConfig();loadCloud()})"
+    ".catch(function(e){toast(e.message,'bad')})};"
     "function ctl(p){return api('/api/control/'+p,{method:'POST'})"
     ".then(function(){toast(p==='start'?'已开始':'正在停止','ok');loadOverview()})"
     ".catch(function(e){toast(e.message,'bad')})}"
@@ -1032,6 +1107,9 @@ void ni_web_start(void)
         {.uri = "/api/nodes", .method = HTTP_POST, .handler = api_nodes_post},
         {.uri = "/api/checks", .method = HTTP_GET, .handler = api_checks},
         {.uri = "/api/checks/run", .method = HTTP_POST, .handler = api_checks_run},
+        {.uri = "/api/cloud", .method = HTTP_GET, .handler = api_cloud_get},
+        {.uri = "/api/cloud/sync", .method = HTTP_POST, .handler = api_cloud_sync},
+        {.uri = "/api/cloud/pull", .method = HTTP_POST, .handler = api_cloud_pull},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         if (httpd_register_uri_handler(s_server, &routes[i]) != ESP_OK) {

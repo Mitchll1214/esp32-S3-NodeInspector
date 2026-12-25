@@ -9,6 +9,7 @@
 #include "ni_checker_exec.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
@@ -19,6 +20,7 @@
 #include "nodeinsp/l3.h"
 #include "nodeinsp/trojan.h"
 #include "nodeinsp/vless.h"
+#include "nodeinsp/vmess.h"
 
 static const char *TAG = "ni_exec";
 
@@ -379,6 +381,196 @@ static ni_result_t check_trojan(const ni_node_t *n, ni_tls_t *t, bool ws,
 }
 
 /* ------------------------------------------------------------------------- */
+/* VMess AEAD                                                                */
+/* ------------------------------------------------------------------------- */
+
+/* Read the VMess response header: response_v(1) + option(1) + command(1) +
+ * command_len(1) + command body. A server that did not accept the request
+ * (wrong UUID, alterId mismatch, rejected request) closes instead of replying,
+ * so a short read here is reported as an auth failure rather than a timeout. */
+static bool vmess_read_response(ni_tls_t *t, const ni_vmess_conn_t *conn,
+                                ni_vmess_stream_t *stream, const char **why)
+{
+    uint8_t hdr[NI_VMESS_RESP_HDR_MIN + 255u];
+    size_t got = 0;
+    while (got < NI_VMESS_RESP_HDR_MIN) {
+        const int r = ni_tls_read(t, hdr + got, NI_VMESS_RESP_HDR_MIN - got);
+        if (r <= 0) {
+            *why = "vmess reply";
+            return false;
+        }
+        got += (size_t)r;
+    }
+    const int need = ni_vmess_response_need(hdr, got);
+    if (need < 0) {
+        *why = "vmess version";
+        return false;
+    }
+    const size_t total = NI_VMESS_RESP_HDR_MIN + (size_t)hdr[3];
+    while (got < total && got < sizeof(hdr)) {
+        const int r = ni_tls_read(t, hdr + got, total - got);
+        if (r <= 0) {
+            *why = "vmess reply";
+            return false;
+        }
+        got += (size_t)r;
+    }
+    if (!ni_vmess_open_response(hdr, got, conn, stream)) {
+        *why = "vmess reply";
+        return false;
+    }
+    return true;
+}
+
+/* One tunnelled chunk, read and opened. `frame` must hold NI_VMESS_OVERHEAD +
+ * NI_VMESS_CHUNK_MAX bytes; the caller owns it so nothing here is large on the
+ * stack of the check task. */
+static int vmess_read_chunk(ni_tls_t *t, const ni_vmess_stream_t *s, uint16_t counter,
+                            uint8_t *frame, size_t frame_cap, uint8_t *plain, size_t plain_cap)
+{
+    size_t got = 0;
+    while (got < NI_VMESS_OVERHEAD) {
+        const int r = ni_tls_read(t, frame + got, NI_VMESS_OVERHEAD - got);
+        if (r <= 0) {
+            return r == 0 ? 0 : -1;
+        }
+        got += (size_t)r;
+    }
+    const size_t len = ((size_t)frame[0] << 8) | frame[1];
+    if (len + NI_VMESS_OVERHEAD > frame_cap) {
+        return -1; /* not a frame this device produced or understands */
+    }
+    while (got < len + NI_VMESS_OVERHEAD) {
+        const int r = ni_tls_read(t, frame + got, len + NI_VMESS_OVERHEAD - got);
+        if (r <= 0) {
+            return r == 0 ? 0 : -1;
+        }
+        got += (size_t)r;
+    }
+    return ni_vmess_open_stream_chunk(s, counter, frame, got, plain, plain_cap);
+}
+
+/* The AES-128-GCM tables this module needs are ~1 KB of constants plus a 16-B
+ * buffer for the whole frame; allocating them keeps the check task's stack the
+ * same size it was before VMess existed. */
+static ni_result_t check_vmess(const ni_node_t *n, ni_tls_t *t, ni_exec_out_t *out,
+                               const char **why)
+{
+    ni_l3_target_t target;
+    if (!ni_l3_default_target(&target)) {
+        *why = "l3 target";
+        return NI_RESULT_TOO_MANY;
+    }
+
+    uint8_t *frame = malloc(NI_VMESS_OPEN_MAX);
+    uint8_t *chunk = malloc(NI_VMESS_OVERHEAD + NI_VMESS_CHUNK_MAX);
+    uint8_t *plain = malloc(NI_VMESS_CHUNK_MAX);
+    uint8_t *req = malloc(NI_L3_REQ_MAX);
+    if (frame == NULL || chunk == NULL || plain == NULL || req == NULL) {
+        free(frame);
+        free(chunk);
+        free(plain);
+        free(req);
+        *why = "vmess oom";
+        return NI_RESULT_TOO_MANY;
+    }
+
+    ni_result_t res = NI_RESULT_PROTOCOL_ERROR;
+    uint8_t rnd[16];
+    esp_fill_random(rnd, sizeof(rnd));
+
+    ni_vmess_req_t vr;
+    memset(&vr, 0, sizeof(vr));
+    vr.uuid = n->credential;
+    vr.host = target.host;
+    vr.port = 80;
+    /* "auto" is what nearly every node asks for; it means AES-128-GCM for the
+     * request payload, which is the only encrypted mode this device speaks. */
+    vr.security = (n->vmess_cipher == 3) ? NI_VMESS_SEC_NONE : NI_VMESS_SEC_AES128GCM;
+    vr.seq = (uint32_t)(now_ms() & 0x7FFFFFFFu) + 1u;
+
+    ni_vmess_conn_t conn;
+    size_t frame_len = 0;
+    const int64_t now_s = (int64_t)(now_ms() / 1000u);
+    if (!ni_vmess_build_request(&vr, now_s, rnd, frame, NI_VMESS_OPEN_MAX, &frame_len,
+                                &conn)) {
+        *why = "vmess header";
+        res = NI_RESULT_CONFIG_ERROR;
+        goto done;
+    }
+    if (ni_tls_write_all(t, frame, frame_len) != (int)frame_len) {
+        *why = "vmess send";
+        res = NI_RESULT_PROXY_ERROR;
+        goto done;
+    }
+    out->reach = NI_REACH_AUTH;
+
+    ni_vmess_stream_t stream;
+    if (!vmess_read_response(t, &conn, &stream, why)) {
+        /* No response header at all is the documented shape of "the server did
+         * not accept this UUID", which is a node problem, not a network one. */
+        res = NI_RESULT_AUTH_FAILED;
+        goto done;
+    }
+
+    const size_t req_len = ni_l3_build_request(NULL, req, NI_L3_REQ_MAX);
+    if (req_len == 0) {
+        *why = "l3 request";
+        res = NI_RESULT_TOO_MANY;
+        goto done;
+    }
+    const size_t sealed = ni_vmess_seal_stream_chunk(&stream, 0, req, req_len, chunk,
+                                                     NI_VMESS_OVERHEAD + NI_VMESS_CHUNK_MAX);
+    if (sealed == 0) {
+        *why = "vmess seal";
+        res = NI_RESULT_TOO_MANY;
+        goto done;
+    }
+    if (ni_tls_write_all(t, chunk, sealed) != (int)sealed) {
+        *why = "vmess send";
+        res = NI_RESULT_PROXY_ERROR;
+        goto done;
+    }
+
+    ni_l3_t verdict;
+    ni_l3_init(&verdict);
+    bool settled = false;
+    bool peer_closed = false;
+    uint32_t total = 0;
+    uint16_t counter = 0;
+    for (int i = 0; i < NI_EXEC_READS_MAX && !settled; i++) {
+        const int got = vmess_read_chunk(t, &stream, counter, chunk,
+                                         NI_VMESS_OVERHEAD + NI_VMESS_CHUNK_MAX, plain,
+                                         NI_VMESS_CHUNK_MAX);
+        if (got <= 0) {
+            if (got == 0) {
+                peer_closed = true;
+            }
+            break;
+        }
+        counter++;
+        total += (uint32_t)got;
+        if (ni_l3_feed(&verdict, plain, (size_t)got)) {
+            settled = true;
+        }
+    }
+
+    out->l3_bytes = total > 0xFFFFu ? 0xFFFFu : (uint16_t)total;
+    if (verdict.status > 0 && verdict.status < 600) {
+        out->http_status = (uint8_t)(verdict.status / 100);
+    }
+    out->reach = (settled || ni_l3_is_valid(&verdict, peer_closed)) ? NI_REACH_PROXY
+                                                                    : NI_REACH_AUTH;
+    res = ni_l3_verdict(&verdict, peer_closed, !settled && !peer_closed);
+    *why = res == NI_RESULT_OK ? "ok" : "vmess l3";
+
+done:
+    free(frame);
+    free(chunk);
+    free(plain);
+    free(req);
+    return res;
+}
 
 bool ni_exec_supported(const ni_node_t *n)
 {
@@ -398,6 +590,17 @@ bool ni_exec_supported(const ni_node_t *n)
             return false;
         }
         return n->transport == NI_TRANSPORT_NONE || n->transport == NI_TRANSPORT_WS;
+    case NI_PROTO_VMESS:
+        /* AEAD (alterId 0) over plain TCP or TLS. WS and alterId > 0 are not
+         * implemented in the framer, and chacha20 has no implementation in a
+         * trimmed IDF build: all of those are UNSUPPORTED, never INVALID. */
+        if (n->security == NI_SECURITY_REALITY || n->alter_id != 0) {
+            return false;
+        }
+        if (n->vmess_cipher == 2) { /* chacha20-poly1305 */
+            return false;
+        }
+        return n->transport == NI_TRANSPORT_NONE;
     default:
         return false;
     }
@@ -432,9 +635,10 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
         return;
     }
     copy_str(out->checker_version, sizeof(out->checker_version),
-             node->protocol == NI_PROTO_VLESS ? "vless/1"
-                                              : node->protocol == NI_PROTO_TROJAN ? "trojan/1"
-                                                                                  : "none/0");
+             node->protocol == NI_PROTO_VLESS      ? "vless/1"
+             : node->protocol == NI_PROTO_TROJAN   ? "trojan/1"
+             : node->protocol == NI_PROTO_VMESS    ? "vmess/1"
+                                                   : "none/0");
     if (!ni_exec_supported(node)) {
         out->result = NI_RESULT_UNSUPPORTED;
         copy_str(out->reason, sizeof(out->reason), "mode");
@@ -487,6 +691,8 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
         r = check_vless(node, t, want_ws, out, &why);
     } else if (node->protocol == NI_PROTO_TROJAN) {
         r = check_trojan(node, t, want_ws, out, &why);
+    } else if (node->protocol == NI_PROTO_VMESS) {
+        r = check_vmess(node, t, out, &why);
     } else {
         r = NI_RESULT_UNSUPPORTED;
         why = "protocol";
