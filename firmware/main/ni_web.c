@@ -754,13 +754,12 @@ static esp_err_t api_cloud_get(httpd_req_t *req)
              "{\"ok\":true,\"cloud\":{\"enabled\":%s,\"online\":%s,"
              "\"sent_ok\":%lu,\"sent_records\":%lu,\"failed\":%lu,"
              "\"dropped\":%lu,\"queued\":%lu,\"last_sync\":%lu,"
-             "\"cfg_version\":%lu,\"next_due\":%lu,\"threshold\":%u,"
+             "\"next_due\":%lu,\"threshold\":%u,"
              "\"streak\":%u,\"last_status\":\"%s\"}}",
              cs.enabled ? "true" : "false", cs.online ? "true" : "false",
              (unsigned long)cs.sent_ok, (unsigned long)cs.sent_records,
              (unsigned long)cs.failed, (unsigned long)cs.dropped,
              (unsigned long)cs.queued, (unsigned long)cs.last_sync,
-             (unsigned long)cs.cfg_version,
              (unsigned long)cs.next_due, (unsigned)cs.threshold,
              (unsigned)cs.streak, cs.last_status);
     return send_json(req, json);
@@ -1113,7 +1112,7 @@ static const char NI_INDEX_HTML[] =
     "function loadCloud(){return api('/api/cloud').then(function(j){var s=j.cloud;"
     "$('#clMsg').textContent=s.enabled?(s.online?'云端已连接':'云端已配置（离线）'):'云端未启用（填 API 地址后生效）';"
     "$('#clStat').textContent='队列 '+s.queued+' 条 / 已上传 '+s.sent_records"
-    "+' 条 / 失败 '+s.failed+' / 丢弃 '+s.dropped+' / 配置版本 v'+s.cfg_version"
+    "+' 条 / 失败 '+s.failed+' / 丢弃 '+s.dropped"
     "+' / '+(s.last_status||'—')}).catch(function(){})}"
     "$('#btnCloudSync').onclick=function(){api('/api/cloud/sync',{method:'POST'})"
     ".then(function(){toast('已请求同步','ok');loadCloud()})"
