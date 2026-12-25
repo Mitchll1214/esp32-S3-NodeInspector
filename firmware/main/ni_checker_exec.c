@@ -77,7 +77,8 @@ static ni_result_t result_from_tls_err(const char *err)
 /* WebSocket (only what VLESS needs: one upgrade, then one masked frame)      */
 /* ------------------------------------------------------------------------- */
 
-static bool ws_upgrade(ni_tls_t *t, const ni_node_t *n, char *resp, size_t cap)
+static bool ws_upgrade(ni_tls_t *t, const ni_node_t *n, char *resp, size_t cap,
+                       ws_rx_t *rx)
 {
     /* The Host header is the ws host when the URI specified one; otherwise
      * the server address. The port is included only when it is not 443/80. */
@@ -115,7 +116,9 @@ static bool ws_upgrade(ni_tls_t *t, const ni_node_t *n, char *resp, size_t cap)
     }
 
     /* Read until the end of the header block (bounded), then verify 101 and
-     * the accept value. Bytes after the header (a 1-RTT frame) are kept. */
+     * the accept value. Bytes after the header (the first frame and its
+     * header) are kept in `rx`: they are tunnel stream data and must be handed
+     * out before the transport is touched again, or the frame sync is lost. */
     size_t used = 0;
     for (;;) {
         if (used >= cap - 1u) {
@@ -131,56 +134,221 @@ static bool ws_upgrade(ni_tls_t *t, const ni_node_t *n, char *resp, size_t cap)
             break;
         }
     }
+    if (rx != NULL) {
+        const char *eoh = strstr(resp, "\r\n\r\n") + 4;
+        const size_t tail = (size_t)(resp + used - eoh);
+        if (tail > 0) {
+            if (tail > NI_WS_PENDING_MAX) {
+                return false; /* a first frame this small a reader does not want */
+            }
+            memcpy(rx->pending, eoh, tail);
+            rx->pending_len = tail;
+        }
+    }
     return ni_vless_ws_accept_ok(resp, used, key);
 }
 
-/* One masked binary frame carrying `payload`; the server's reply frames are
- * read by the L3 reader and never parsed as frames — the payload of a binary
- * frame starts with the HTTP status line, which is all the verdict needs. */
+/* One masked binary frame per <=125-byte slice; larger payloads are split
+ * across frames (RFC 6455 allows any framing of a stream — the tunnel sees
+ * the reassembled bytes). The server's reply frames are unwrapped by ws_rx_t
+ * below. */
 static bool ws_send(ni_tls_t *t, const uint8_t *payload, size_t len)
 {
-    uint8_t mask[4];
     uint8_t frame[2 + 4 + 125];
-    esp_fill_random(mask, sizeof(mask));
-    const size_t n = ni_vless_ws_frame(payload, len, mask, frame, sizeof(frame));
-    if (n == 0) {
-        return false;
+    size_t off = 0;
+    while (off < len) {
+        const size_t chunk = len - off > 125u ? 125u : len - off;
+        uint8_t mask[4];
+        esp_fill_random(mask, sizeof(mask));
+        const size_t n = ni_vless_ws_frame(payload + off, chunk, mask, frame,
+                                           sizeof(frame));
+        if (n == 0) {
+            return false;
+        }
+        if (ni_tls_write_all(t, frame, n) != (int)n) {
+            return false;
+        }
+        off += chunk;
     }
-    return ni_tls_write_all(t, frame, n) == (int)n;
+    return true;
 }
 
 /* ------------------------------------------------------------------------- */
-/* Return true once the server WS frame header has been consumed (payload
- * continues inline). The masked bit must be clear: a server frame is never
- * masked, and a masked one means we are not talking to a real WS endpoint. */
-static bool ws_read_frame_header(ni_tls_t *t)
+/* ------------------------------------------------------------------------- */
+/* Server-frame unwrapping (receive side)                                    */
+/* ------------------------------------------------------------------------- */
+
+/* State for unwrapping the server's WS frames across reads. The tunnelled
+ * bytes (VLESS reply, then the L3 HTTP response) arrive as the payload of
+ * binary frames; frame boundaries have nothing to do with protocol
+ * boundaries, so the reader keeps `frame_left` payload bytes pending and
+ * fetches a new frame header whenever it hits zero. `pending` holds bytes the
+ * 101-handshake read swallowed past the header terminator: that is tunnel
+ * stream data and must be handed out before the transport is touched again,
+ * or the frame sync is lost. */
+#define NI_WS_PENDING_MAX 128u
+typedef struct {
+    uint32_t frame_left; /* payload bytes remaining in the current frame */
+    bool need_hdr;       /* next read must consume a frame header */
+    uint8_t pending[NI_WS_PENDING_MAX];
+    size_t pending_len;
+} ws_rx_t;
+
+static void ws_rx_init(ws_rx_t *rx)
 {
-    uint8_t h[2];
+    rx->frame_left = 0;
+    rx->need_hdr = true;
+    rx->pending_len = 0;
+}
+
+/* Read exactly n tunnel-stream bytes: pending (bytes the 101-handshake read
+ * swallowed past the header terminator) first, then the raw transport. All
+ * frame-header and payload reads go through this so the frame sync survives a
+ * handshake that swallowed the first frame's first bytes. */
+static bool read_exact(ni_tls_t *t, ws_rx_t *rx, uint8_t *dst, size_t n)
+{
     size_t got = 0;
-    while (got < sizeof(h)) {
-        const int r = ni_tls_read(t, h + got, sizeof(h) - got);
+    while (got < n) {
+        size_t r = 0;
+        if (rx != NULL && rx->pending_len > 0) {
+            r = rx->pending_len < n - got ? rx->pending_len : n - got;
+            memcpy(dst + got, rx->pending, r);
+            memmove(rx->pending, rx->pending + r, rx->pending_len - r);
+            rx->pending_len -= r;
+        } else {
+            const int b = ni_tls_read(t, dst + got, n - got);
+            if (b <= 0) {
+                return false;
+            }
+            r = (size_t)b;
+        }
+        got += r;
+    }
+    return true;
+}
+
+/* Unwrap server frame headers until a data frame is pending. Control frames
+ * (close / ping / pong) carry no tunnel data: close ends the stream, ping and
+ * pong are drained and skipped. Returns false on a read failure, a close
+ * frame, or a frame no real WS server sends (masked server frame, absurd
+ * length, endless control-frame run). */
+static bool ws_rx_next_frame(ni_tls_t *t, ws_rx_t *rx)
+{
+    for (int frames = 0; frames < 16; frames++) {
+        uint8_t h[2];
+        if (!read_exact(t, rx, h, sizeof(h))) {
+            return false;
+        }
+        /* The masked bit must be clear: a server frame is never masked, and a
+         * masked one means we are not talking to a real WS endpoint. */
+        if ((h[1] & 0x80u) != 0) {
+            return false;
+        }
+        const uint8_t opcode = h[0] & 0x0Fu;
+        uint64_t len = h[1] & 0x7Fu;
+        if (len == 126u) {
+            uint8_t e[2];
+            if (!read_exact(t, rx, e, sizeof(e))) {
+                return false;
+            }
+            len = ((uint64_t)e[0] << 8) | e[1];
+        } else if (len == 127u) {
+            uint8_t e[8];
+            if (!read_exact(t, rx, e, sizeof(e))) {
+                return false;
+            }
+            len = 0;
+            for (int i = 0; i < 8; i++) {
+                len = (len << 8) | e[i];
+            }
+            if (len > 0x00FFFFFFu) {
+                return false; /* a 16 MB "frame": not a tunnel we want to read */
+            }
+        }
+        if (opcode == 0x8u) {
+            return false; /* close: the tunnel is over */
+        }
+        if (opcode == 0x9u || opcode == 0xAu) {
+            /* ping / pong: no tunnel data, drain and keep reading headers. */
+            uint8_t discard[64];
+            while (len > 0) {
+                const size_t take = len > sizeof(discard) ? sizeof(discard) : (size_t)len;
+                if (!read_exact(t, rx, discard, take)) {
+                    return false;
+                }
+                len -= take;
+            }
+            continue;
+        }
+        rx->frame_left = (uint32_t)len;
+        rx->need_hdr = false;
+        return true;
+    }
+    return false;
+}
+
+/* Read up to cap tunnelled bytes through the WS framing layer. Returns the
+ * byte count (>0), 0 on orderly end (close frame or transport EOF with
+ * nothing pending), -1 on a framing/read error. `rx` may be NULL for a
+ * plain (non-WS) stream, which makes this the single read path for both. */
+static int ws_read(ni_tls_t *t, ws_rx_t *rx, uint8_t *buf, size_t cap)
+{
+    if (rx == NULL) {
+        return ni_tls_read(t, buf, cap);
+    }
+    size_t out = 0;
+    /* Hand out swallowed post-handshake bytes before any new transport read:
+     * they precede everything still in flight. */
+    if (rx->pending_len > 0) {
+        const size_t take = rx->pending_len < cap ? rx->pending_len : cap;
+        memcpy(buf, rx->pending, take);
+        memmove(rx->pending, rx->pending + take, rx->pending_len - take);
+        rx->pending_len -= take;
+        out = take;
+        if (out == cap) {
+            return (int)out;
+        }
+    }
+    while (out < cap) {
+        if (rx->need_hdr) {
+            if (!ws_rx_next_frame(t, rx)) {
+                return out > 0 ? (int)out : -1;
+            }
+            if (rx->frame_left == 0) {
+                /* Zero-length data frame: nothing to hand out, keep going. */
+                rx->need_hdr = true;
+            }
+            continue;
+        }
+        const size_t want = cap - out > rx->frame_left ? rx->frame_left
+                                                       : cap - out;
+        const int r = ni_tls_read(t, buf + out, want);
+        if (r == 0) {
+            return out > 0 ? (int)out : 0;
+        }
+        if (r < 0) {
+            return out > 0 ? (int)out : -1;
+        }
+        out += (size_t)r;
+        rx->frame_left -= (size_t)r;
+        if (rx->frame_left == 0) {
+            rx->need_hdr = true;
+        }
+    }
+    return (int)out;
+}
+
+/* Read exactly n tunnelled bytes through the framing layer. */
+static bool ws_read_exact(ni_tls_t *t, ws_rx_t *rx, uint8_t *dst, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        const int r = rx != NULL ? ws_read(t, rx, dst + got, n - got)
+                                 : ni_tls_read(t, dst + got, n - got);
         if (r <= 0) {
             return false;
         }
         got += (size_t)r;
-    }
-    if ((h[1] & 0x80u) != 0) {
-        return false;
-    }
-    const uint8_t len7 = (uint8_t)(h[1] & 0x7Fu);
-    if (len7 < 126u) {
-        return true; /* payload follows directly */
-    }
-    /* Extended length: drain it. 126 -> 2 bytes, 127 -> 8 bytes. */
-    uint8_t ext[8];
-    const size_t ext_len = (len7 == 126u) ? 2u : 8u;
-    size_t drained = 0;
-    while (drained < ext_len) {
-        const int r = ni_tls_read(t, ext + drained, ext_len - drained);
-        if (r <= 0) {
-            return false;
-        }
-        drained += (size_t)r;
     }
     return true;
 }
@@ -188,7 +356,7 @@ static bool ws_read_frame_header(ni_tls_t *t)
 /* L3: drive the probe through the tunnel and let ni_l3_t judge              */
 /* ------------------------------------------------------------------------- */
 
-static ni_result_t l3_run(ni_tls_t *t, bool ws, const char *req_id,
+static ni_result_t l3_run(ni_tls_t *t, ws_rx_t *rx, const char *req_id,
                           ni_exec_out_t *out)
 {
     uint8_t req[NI_L3_REQ_MAX];
@@ -196,8 +364,9 @@ static ni_result_t l3_run(ni_tls_t *t, bool ws, const char *req_id,
     if (req_len == 0) {
         return NI_RESULT_TOO_MANY;
     }
-    const bool sent = ws ? ws_send(t, req, req_len)
-                         : ni_tls_write_all(t, req, req_len) == (int)req_len;
+    const bool sent = rx != NULL
+                          ? ws_send(t, req, req_len)
+                          : ni_tls_write_all(t, req, req_len) == (int)req_len;
     if (!sent) {
         return NI_RESULT_PROXY_ERROR;
     }
@@ -210,14 +379,10 @@ static ni_result_t l3_run(ni_tls_t *t, bool ws, const char *req_id,
     uint32_t total = 0;
 
     for (int i = 0; i < NI_EXEC_READS_MAX && !settled; i++) {
-        const int r = ni_tls_read(t, buf, sizeof(buf));
-        if (r == 0) {
-            peer_closed = true;
-            break;
-        }
-        if (r < 0) {
-            /* Read failure: either the peer dropped us or the budget ran
-             * out. The verdict decides which it was for the node. */
+        const int r = ws_read(t, rx, buf, sizeof(buf));
+        if (r <= 0) {
+            /* 0: orderly end of stream; < 0: read or WS framing failure.
+             * Either way the peer is gone as far as this check is concerned. */
             peer_closed = true;
             break;
         }
@@ -251,9 +416,9 @@ static ni_result_t l3_run(ni_tls_t *t, bool ws, const char *req_id,
  * Returns false when the peer did not speak VLESS (bad version) or the read
  * failed. The caller treats that as PROTOCOL_ERROR: a node that accepts the
  * request header but does not answer like a VLESS server is not usable. */
-static bool vless_read_reply_header(ni_tls_t *t, bool frame_skip)
+static bool vless_read_reply_header(ni_tls_t *t, ws_rx_t *rx)
 {
-    if (frame_skip && !ws_read_frame_header(t)) {
+    if (rx != NULL && !ws_rx_next_frame(t, rx)) {
         /* No frame yet: the server may forward the probe and answer inside a
          * single frame that our L3 reader can still parse once it is unwrapped
          * — but without the header we cannot separate header from payload, so
@@ -261,35 +426,23 @@ static bool vless_read_reply_header(ni_tls_t *t, bool frame_skip)
         return false;
     }
     uint8_t hdr[2];
-    size_t got = 0;
-    while (got < sizeof(hdr)) {
-        const int r = ni_tls_read(t, hdr + got, sizeof(hdr) - got);
-        if (r <= 0) {
-            return false;
-        }
-        got += (size_t)r;
+    if (!ws_read_exact(t, rx, hdr, sizeof(hdr))) {
+        return false;
     }
-    const size_t need = ni_vless_response_need(hdr, got);
+    const size_t need = ni_vless_response_need(hdr, sizeof(hdr));
     if (need == 0) {
         return false; /* not a VLESS server */
     }
     if (need > sizeof(hdr)) {
         /* addon bytes follow: drain them, bounded (addon_len is one byte). */
         uint8_t addon[255];
-        const size_t addon_len = need - got;
-        size_t drained = 0;
-        while (drained < addon_len) {
-            const int a = ni_tls_read(t, addon, addon_len - drained);
-            if (a <= 0) {
-                return false;
-            }
-            drained += (size_t)a;
-        }
+        const size_t addon_len = need - sizeof(hdr);
+        return ws_read_exact(t, rx, addon, addon_len);
     }
     return true;
 }
 
-static ni_result_t check_vless(const ni_node_t *n, ni_tls_t *t, bool ws,
+static ni_result_t check_vless(const ni_node_t *n, ni_tls_t *t, ws_rx_t *wsrx,
                                ni_exec_out_t *out, const char **why)
 {
     uint8_t hdr[NI_VLESS_HEADER_MAX];
@@ -304,15 +457,7 @@ static ni_result_t check_vless(const ni_node_t *n, ni_tls_t *t, bool ws,
         *why = "vless header";
         return NI_RESULT_CONFIG_ERROR;
     }
-    if (hdr_len > 125u) {
-        /* Would need an extended WS frame; a target host never gets here. */
-        if (ws) {
-            *why = "vless frame";
-            return NI_RESULT_UNSUPPORTED;
-        }
-    }
-
-    if (ws) {
+    if (wsrx != NULL) {
         if (!ws_send(t, hdr, hdr_len)) {
             *why = "ws send";
             return NI_RESULT_PROXY_ERROR;
@@ -324,17 +469,20 @@ static ni_result_t check_vless(const ni_node_t *n, ni_tls_t *t, bool ws,
 
     out->reach = NI_REACH_AUTH;
     /* The reply header is the first thing a VLESS server sends, before any
-     * tunnelled byte. On a WS node those bytes arrive inside a server frame,
-     * so the frame header is consumed first and the header is read after it. */
-    if (!vless_read_reply_header(t, ws)) {
+     * tunnelled byte. On a WS node those bytes arrive inside a server frame
+     * (or in the bytes the handshake read already swallowed), so the unwrap
+     * state carried in `wsrx` — shared with the L3 exchange below — decides
+     * where the header starts. */
+    if (!vless_read_reply_header(t, wsrx)) {
         *why = "vless reply";
         return NI_RESULT_PROTOCOL_ERROR;
     }
-    return l3_run(t, false, NULL, out);
+    return l3_run(t, wsrx, NULL, out);
 }
 
-static ni_result_t check_trojan(const ni_node_t *n, ni_tls_t *t, bool ws,
-                                ni_exec_out_t *out, const char **why)
+static ni_result_t check_trojan(const ni_node_t *n, ni_tls_t *t,
+                                ws_rx_t *wsrx, ni_exec_out_t *out,
+                                const char **why)
 {
     ni_l3_target_t target;
     if (!ni_l3_default_target(&target)) {
@@ -350,11 +498,7 @@ static ni_result_t check_trojan(const ni_node_t *n, ni_tls_t *t, bool ws,
     }
     /* The Trojan request header is the first tunnel payload, so on a WS node it
      * travels inside a masked binary frame like any other tunnelled byte. */
-    if (ws) {
-        if (hdr_len > 125u) {
-            *why = "trojan frame";
-            return NI_RESULT_UNSUPPORTED;
-        }
+    if (wsrx != NULL) {
         if (!ws_send(t, hdr, hdr_len)) {
             *why = "ws send";
             return NI_RESULT_PROXY_ERROR;
@@ -366,7 +510,9 @@ static ni_result_t check_trojan(const ni_node_t *n, ni_tls_t *t, bool ws,
     /* Trojan servers do not acknowledge the request header; a wrong password
      * shows up as a closed connection during the L3 exchange. */
     out->reach = NI_REACH_AUTH;
-    const ni_result_t r = l3_run(t, ws, NULL, out);
+    /* WS frames wrap the whole L3 exchange (request and response); the unwrap
+     * state in `wsrx` spans the send above and the read below. */
+    const ni_result_t r = l3_run(t, wsrx, NULL, out);
     if (r == NI_RESULT_PROXY_ERROR || r == NI_RESULT_TIMEOUT) {
         /* Trojan's only failure signal is the connection closing. That is the
          * documented "auth failed or tunnel refused" shape, and it is a node
@@ -677,20 +823,27 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
 
     const char *why = "ok";
     ni_result_t r;
+    /* One WS unwrap state for the whole exchange: the handshake may swallow
+     * the first frame's bytes (kept in `pending`), and the same frame stream
+     * then continues through the reply header and the L3 response. */
+    ws_rx_t wsrx_storage;
+    ws_rx_init(&wsrx_storage);
+    ws_rx_t *wsrx = NULL;
     if (want_ws) {
         char ws_resp[NI_EXEC_HDR_MAX];
-        if (!ws_upgrade(t, node, ws_resp, sizeof(ws_resp))) {
+        if (!ws_upgrade(t, node, ws_resp, sizeof(ws_resp), &wsrx_storage)) {
             out->result = NI_RESULT_PROTOCOL_ERROR;
             copy_str(out->reason, sizeof(out->reason), "ws upgrade");
             out->latency_ms = now_ms() - started;
             ni_tls_close(t);
             return;
         }
+        wsrx = &wsrx_storage;
     }
     if (node->protocol == NI_PROTO_VLESS) {
-        r = check_vless(node, t, want_ws, out, &why);
+        r = check_vless(node, t, wsrx, out, &why);
     } else if (node->protocol == NI_PROTO_TROJAN) {
-        r = check_trojan(node, t, want_ws, out, &why);
+        r = check_trojan(node, t, wsrx, out, &why);
     } else if (node->protocol == NI_PROTO_VMESS) {
         r = check_vmess(node, t, out, &why);
     } else {
