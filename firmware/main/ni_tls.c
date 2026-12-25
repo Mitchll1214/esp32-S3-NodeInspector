@@ -241,15 +241,14 @@ static void fill_verify_state(ni_tls_t *t, tls_ctx_t *c)
         return;
     }
 
-    char buf[128];
-    const int sn = mbedtls_x509_dn_gets(buf, sizeof(buf), &peer->subject);
-    if (sn > 0) {
-        snprintf(t->cert_subject, sizeof(t->cert_subject), "%s", buf);
-    }
-    const int in = mbedtls_x509_dn_gets(buf, sizeof(buf), &peer->issuer);
-    if (in > 0) {
-        snprintf(t->cert_issuer, sizeof(t->cert_issuer), "%s", buf);
-    }
+    /* Write the DN straight into its field: mbedtls_x509_dn_gets truncates at
+     * the destination size, and a fixed 128-byte scratch copied into a 96-byte
+     * field is a possible truncation gcc rejects under -Werror. A DN longer
+     * than the field still yields a usable prefix. */
+    const int sn = mbedtls_x509_dn_gets(t->cert_subject,
+                                        sizeof(t->cert_subject), &peer->subject);
+    const int in = mbedtls_x509_dn_gets(t->cert_issuer, sizeof(t->cert_issuer),
+                                        &peer->issuer);
     /* X.509 v3 "self-issued" is a subject/issuer match; mbedTLS 3.x does not
      * ship mbedtls_x509_crt_is_self_signed (that is a 4.x API). The certificate
      * summary only reports this to the UI, so compare the DN strings instead of
