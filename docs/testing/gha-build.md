@@ -1,7 +1,9 @@
 # 用 GitHub Actions 构建固件（并烧录到真机）
 
-本仓库已包含 `.github/workflows/firmware.yml`。推送到 GitHub 后，CI 会自动
-在 Linux + ESP-IDF 容器里跑主机单元测试、构建固件，并发布可直接烧录的镜像。
+本仓库已包含 `.github/workflows/firmware.yml`。构建**只手动触发**：在 GitHub
+Actions 页面选 `firmware` → Run workflow，CI 在 Linux + ESP-IDF 容器里跑
+主机单元测试、构建固件，并发布可直接烧录的镜像。push / PR / 打 tag 都不会
+自动触发，避免每次提交都消耗 CI 时间、也避免未经确认就发出固件。
 
 目标板：**ESP32-S3-R8N16**（16 MB flash + 8 MB 八线 PSRAM），ESP-IDF **v5.5.x**。
 
@@ -9,19 +11,19 @@
 
 ## 1. 触发方式
 
-| 触发 | 结果 |
-| --- | --- |
-| push 到 `main` / `master` | 跑主机测试 + 构建，产物作为 workflow artifact |
-| Pull Request | 同上，用来拦住不能编译的改动 |
-| 打 `v*` tag（如 `v0.1.0`） | 构建并创建 GitHub Release，附带烧录镜像 |
-| 手动 `workflow_dispatch` | 可指定 IDF 版本；填 `release_tag` 时同时发 Release |
+只有一种：**手动 `workflow_dispatch`**。
 
-打 tag 发布：
+在 Actions 页面点击 `firmware` → **Run workflow**，可填两个输入：
 
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
+| 输入 | 说明 | 默认 |
+| --- | --- | --- |
+| `idf_version` | ESP-IDF 容器 tag | `v5.5.1` |
+| `release_tag` | 填了才创建 GitHub Release（如 `v0.1.0`）；留空只构建并上传 artifact | 空 |
+
+- 只填 `idf_version`：跑主机测试 + 构建，产物作为 workflow artifact 上传。
+- 填了 `release_tag`：构建完成后再创建同名 GitHub Release，附带烧录镜像。
+
+发布示例：在 Actions 页面手动触发时把 `release_tag` 填成 `v0.1.0` 即可。
 
 ---
 
