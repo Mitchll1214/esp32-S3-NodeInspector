@@ -315,14 +315,25 @@ static esp_err_t api_config_get(httpd_req_t *req)
     return send_json(req, json);
 }
 
-static void copy_field(char *dst, size_t cap, const ni_json_value_t *root,
-                       const char *key)
+/* Copy one string member into a fixed field. Truncation is refused rather than
+ * performed: a silently shortened URL or password would be stored as if it were
+ * what the user typed, and the failure would only show up much later as an
+ * unreachable cloud endpoint. `cap` includes the terminator, so a value of
+ * cap-1 bytes or more cannot fit and is reported through `overflow`. */
+static bool copy_field(char *dst, size_t cap, const ni_json_value_t *root,
+                       const char *key, bool *overflow)
 {
     const char *v = ni_json_get_str(root, key, NULL);
-    if (v != NULL) {
-        strncpy(dst, v, cap - 1);
-        dst[cap - 1] = '\0';
+    if (v == NULL) {
+        return true; /* absent: keep the current value */
     }
+    const size_t len = strlen(v);
+    if (len >= cap) {
+        *overflow = true;
+        return false;
+    }
+    memcpy(dst, v, len + 1);
+    return true;
 }
 
 static esp_err_t api_config_post(httpd_req_t *req)
@@ -347,13 +358,23 @@ static esp_err_t api_config_post(httpd_req_t *req)
     }
 
     ni_cfg_t next = *ni_cfg_get(); /* absent fields keep current values */
-    copy_field(next.device_name, sizeof(next.device_name), root, "device_name");
-    copy_field(next.wifi_ssid, sizeof(next.wifi_ssid), root, "wifi_ssid");
-    copy_field(next.wifi_pass, sizeof(next.wifi_pass), root, "wifi_pass");
-    copy_field(next.admin_pass, sizeof(next.admin_pass), root, "admin_pass");
-    copy_field(next.api_base_url, sizeof(next.api_base_url), root, "api_base_url");
-    copy_field(next.api_upload_url, sizeof(next.api_upload_url), root, "api_upload_url");
-    copy_field(next.api_token, sizeof(next.api_token), root, "api_token");
+    bool overflow = false;
+    copy_field(next.device_name, sizeof(next.device_name), root, "device_name",
+               &overflow);
+    copy_field(next.wifi_ssid, sizeof(next.wifi_ssid), root, "wifi_ssid", &overflow);
+    copy_field(next.wifi_pass, sizeof(next.wifi_pass), root, "wifi_pass", &overflow);
+    copy_field(next.admin_pass, sizeof(next.admin_pass), root, "admin_pass",
+               &overflow);
+    copy_field(next.api_base_url, sizeof(next.api_base_url), root, "api_base_url",
+               &overflow);
+    copy_field(next.api_upload_url, sizeof(next.api_upload_url), root,
+               "api_upload_url", &overflow);
+    copy_field(next.api_token, sizeof(next.api_token), root, "api_token", &overflow);
+    if (overflow) {
+        free(bufp);
+        /* Report the offending field instead of silently shortening it. */
+        return send_err(req, "400 Bad Request", "field too long");
+    }
 
     next.batch_size = (uint16_t)ni_json_get_int(root, "batch_size", next.batch_size);
     next.check_concurrency =

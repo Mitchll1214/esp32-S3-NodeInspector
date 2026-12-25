@@ -20,6 +20,15 @@ extern "C" {
 #define NI_CFG_NS "nicfg"
 #define NI_CFG_KEY "config"
 
+/* Bytes reserved for the serialised config blob (cfg_to_json) and for the copy
+ * read back from NVS (ni_cfg_load). Worst case with every string field at its
+ * maximum — device_name 31 + wifi_ssid 32 + wifi_pass 64 + admin_pass 64 +
+ * api_base_url 127 + api_upload_url 254 + api_token 128 = 700 — plus the JSON
+ * skeleton and the numeric fields, is 1084 bytes. The old 1024 buffer made a
+ * fully-populated config unsaveable ("config too large to serialize"), so this
+ * leaves headroom above the real ceiling instead of sitting just under it. */
+#define NI_CFG_JSON_MAX 1280
+
 /* Limits (PRD 2.2 / 4.5 / 6.4). The batch and concurrency numbers are the
  * documented defaults, not hardware ceilings. The batch bounds live in
  * nodeinsp/cache.h (shared with the on-flash source rows); everything here

@@ -267,7 +267,7 @@ void ni_cfg_load(void)
     if (nvs_open(NI_CFG_NS, NVS_READONLY, &h) != ESP_OK) {
         return;
     }
-    char buf[1024];
+    char buf[NI_CFG_JSON_MAX];
     size_t len = sizeof(buf);
     esp_err_t err = nvs_get_str(h, NI_CFG_KEY, buf, &len);
     nvs_close(h);
@@ -295,7 +295,7 @@ bool ni_cfg_save(const ni_cfg_t *c)
         ESP_LOGE(TAG, "refusing to save config with unsafe characters");
         return false;
     }
-    char buf[1024];
+    char buf[NI_CFG_JSON_MAX];
     if (!cfg_to_json(c, buf, sizeof(buf))) {
         ESP_LOGE(TAG, "config too large to serialize");
         return false;
