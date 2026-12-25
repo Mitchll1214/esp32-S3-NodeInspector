@@ -131,7 +131,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out="dist"
+          # 绝对路径：下面要 cd 进 firmware/build，相对路径会跟着基准漂移，
+          # cp 会去找 firmware/build/dist 而失败。
+          out="$PWD/dist"
           mkdir -p "$out"
           cd firmware/build
           cp bootloader/bootloader.bin "$out"/ 2>/dev/null || true
@@ -144,25 +146,25 @@ jobs:
           . "$IDF_PATH/export.sh" >/dev/null
           python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
             --chip esp32s3 merge_bin --fill-flash-size 16MB \
-            -o "dist/nodeinspector-factory-16MB.bin" \
+            -o "$out/nodeinspector-factory-16MB.bin" \
             @firmware/build/flash_args 2>/dev/null \
             || python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
                  --chip esp32s3 merge_bin --fill-flash-size 16MB \
-                 -o "dist/nodeinspector-factory-16MB.bin" \
+                 -o "$out/nodeinspector-factory-16MB.bin" \
                  0x0 firmware/build/bootloader/bootloader.bin \
                  0x8000 firmware/build/partition_table/partition-table.bin \
                  0xf000 firmware/build/ota_data_initial.bin \
                  0x20000 firmware/build/"$APP_NAME".bin
           # 只含应用分区，供将来的 OTA 通道；当前固件没有上传接口。
-          cp firmware/build/"$APP_NAME".bin "dist/nodeinspector-ota.bin"
+          cp firmware/build/"$APP_NAME".bin "$out/nodeinspector-ota.bin"
           {
             echo "version=${{ steps.ver.outputs.version }}"
             echo "tag=${{ inputs.version }}"
             echo "commit=$(git rev-parse --short HEAD)"
             echo "idf=${{ env.IDF_VER }}"
-          } > dist/build-info.txt
-          cp /tmp/build.log /tmp/size.txt /tmp/size-components.txt dist/ 2>/dev/null || true
-          ls -lh dist
+          } > "$out/build-info.txt"
+          cp /tmp/build.log /tmp/size.txt /tmp/size-components.txt "$out"/ 2>/dev/null || true
+          ls -lh "$out"
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
