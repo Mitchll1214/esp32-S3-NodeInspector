@@ -77,6 +77,19 @@ static ni_result_t result_from_tls_err(const char *err)
 /* WebSocket (only what VLESS needs: one upgrade, then one masked frame)      */
 /* ------------------------------------------------------------------------- */
 
+/* Server-frame unwrapping state. Declared before ws_upgrade, which needs it to
+ * hand out bytes the 101 handshake read swallowed past the header terminator;
+ * the reader below uses the same struct. `pending` holds those bytes: they are
+ * tunnel stream data and must be handed out before the transport is touched
+ * again, or the frame sync is lost. */
+#define NI_WS_PENDING_MAX 128u
+typedef struct {
+    uint32_t frame_left; /* payload bytes remaining in the current frame */
+    bool need_hdr;       /* next read must consume a frame header */
+    uint8_t pending[NI_WS_PENDING_MAX];
+    size_t pending_len;
+} ws_rx_t;
+
 static bool ws_upgrade(ni_tls_t *t, const ni_node_t *n, char *resp, size_t cap,
                        ws_rx_t *rx)
 {
@@ -178,22 +191,12 @@ static bool ws_send(ni_tls_t *t, const uint8_t *payload, size_t len)
 /* Server-frame unwrapping (receive side)                                    */
 /* ------------------------------------------------------------------------- */
 
-/* State for unwrapping the server's WS frames across reads. The tunnelled
- * bytes (VLESS reply, then the L3 HTTP response) arrive as the payload of
- * binary frames; frame boundaries have nothing to do with protocol
- * boundaries, so the reader keeps `frame_left` payload bytes pending and
- * fetches a new frame header whenever it hits zero. `pending` holds bytes the
- * 101-handshake read swallowed past the header terminator: that is tunnel
- * stream data and must be handed out before the transport is touched again,
- * or the frame sync is lost. */
-#define NI_WS_PENDING_MAX 128u
-typedef struct {
-    uint32_t frame_left; /* payload bytes remaining in the current frame */
-    bool need_hdr;       /* next read must consume a frame header */
-    uint8_t pending[NI_WS_PENDING_MAX];
-    size_t pending_len;
-} ws_rx_t;
-
+/* Unwrapping the server's WS frames across reads. The tunnelled bytes (VLESS
+ * reply, then the L3 HTTP response) arrive as the payload of binary frames;
+ * frame boundaries have nothing to do with protocol boundaries, so the reader
+ * keeps `frame_left` payload bytes pending and fetches a new frame header
+ * whenever it hits zero. (The struct itself is declared above, next to
+ * ws_upgrade, which also fills `pending`.) */
 static void ws_rx_init(ws_rx_t *rx)
 {
     rx->frame_left = 0;

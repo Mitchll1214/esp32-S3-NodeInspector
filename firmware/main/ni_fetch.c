@@ -161,7 +161,11 @@ static void result_to_source(const ni_source_t *src, ni_fetch_result_t r,
     /* Validators only move on a real body: a failed or empty attempt must keep
      * the old ones so the next GET can still be a 304. */
     if (r == NI_FETCH_RES_OK && resp != NULL) {
-        snprintf(out->etag, sizeof(out->etag), "%s", resp->etag);
+        /* resp->etag is char[64], out->etag is char[48] (nickname bound), so
+         * say "copy what fits" explicitly: gcc treats a plain %s into the
+         * smaller buffer as a possible truncation under -Werror. */
+        snprintf(out->etag, sizeof(out->etag), "%.*s",
+                 (int)(sizeof(out->etag) - 1), resp->etag);
         const uint32_t lm = http_date_pack(resp->last_modified);
         if (lm != 0) {
             out->last_modified = lm;

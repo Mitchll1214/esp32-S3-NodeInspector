@@ -250,7 +250,12 @@ static void fill_verify_state(ni_tls_t *t, tls_ctx_t *c)
     if (in > 0) {
         snprintf(t->cert_issuer, sizeof(t->cert_issuer), "%s", buf);
     }
-    t->cert_self_signed = mbedtls_x509_crt_is_self_signed(peer) != 0;
+    /* X.509 v3 "self-issued" is a subject/issuer match; mbedTLS 3.x does not
+     * ship mbedtls_x509_crt_is_self_signed (that is a 4.x API). The certificate
+     * summary only reports this to the UI, so compare the DN strings instead of
+     * doing a full signature self-check. */
+    t->cert_self_signed =
+        sn > 0 && in > 0 && strcmp(t->cert_subject, t->cert_issuer) == 0;
 
     if (!t->verify) {
         t->verify_state = NI_TLS_VERIFY_SKIPPED;

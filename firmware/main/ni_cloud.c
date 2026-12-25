@@ -52,6 +52,8 @@ typedef struct {
     uint32_t results_next;     /* next GET /checks (cloud-side results) */
     uint32_t hb_next;
     uint32_t cfg_version;
+    uint32_t last_sync;        /* unix seconds of the last successful upload */
+    uint32_t last_pull;        /* unix seconds of the last config pull */
     uint32_t sent_ok;
     uint32_t sent_records;
     uint32_t failed;
@@ -215,6 +217,7 @@ static bool send_batch(ni_cloud_rec_kind_t kind, uint32_t now)
         ni_cloud_queue_result(&s_cloud.q, kind, sent, true, true, now);
         s_cloud.sent_ok++;
         s_cloud.sent_records += sent;
+        s_cloud.last_sync = now;
         set_status("ok %s=%u", path, (unsigned)sent);
         ESP_LOGI(TAG, "uploaded %u %s", (unsigned)sent, path);
         return true;
@@ -264,17 +267,9 @@ static const char *state_name(void)
 {
     ni_state_snapshot_t snap;
     ni_state_snapshot(&snap);
-    switch (snap.state) {
-    case NI_STATE_IDLE:
-        return "IDLE";
-    case NI_STATE_RUNNING:
-        return "RUNNING";
-    case NI_STATE_STOPPED:
-        return "STOPPED";
-    case NI_STATE_ERROR:
-        return "ERROR";
-    }
-    return "IDLE";
+    /* One table for all states (ni_state_name), so a new ni_state_t can never
+     * be silently reported as IDLE. */
+    return ni_state_name(snap.state);
 }
 
 static void send_heartbeat(void)
@@ -291,9 +286,9 @@ static void send_heartbeat(void)
     hb.heap_kb = (uint32_t)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024u);
     hb.nodes_total = ni_store_node_count();
     hb.nodes_valid = ni_store_node_count_valid();
-    hb.queue = (uint16_t)(ni_cloud_queue_len(&s_cloud.q) > 0xFFFF
-                              ? 0xFFFF
-                              : ni_cloud_queue_len(&s_cloud.q));
+    /* queued is uint16_t already: a clamp would compare against a constant the
+     * type cannot reach (-Wtype-limits). */
+    hb.queue = ni_cloud_queue_len(&s_cloud.q);
     hb.sources = ni_store_source_count();
     hb.cfg_version = s_cloud.cfg_version;
 
@@ -430,6 +425,7 @@ bool ni_cloud_pull_now(const char **err)
     s_cloud.pull_next = now_s() + (ni_cfg_get()->sync_interval_s > 600
                                        ? ni_cfg_get()->sync_interval_s
                                        : 600);
+    s_cloud.last_pull = now_s();
     set_status("config v%u applied=%u changed=%d sources=%d",
                (unsigned)cc.version, (unsigned)applied, changed, sources);
     return true;
@@ -450,9 +446,9 @@ static bool merge_cloud_result(const ni_cloud_result_t *r)
     if (!ni_store_node_get(r->fingerprint, &known)) {
         return false;
     }
-    /* The cloud speaks ni_result_t names; re-derive the stored state from the
-     * same mapping the device uses, so both sides agree on the vocabulary. */
-    const ni_result_t res = ni_cloud_result_from_name(r->state);
+    /* The parser already mapped the server's `state` name onto ni_result_t
+     * (`r->result`); re-mapping it here was passing the uint8_t state. */
+    const ni_result_t res = r->result;
     known.last_check = r->checked_at;
     ni_check_apply(&known, res, r->checked_at, r->latency_ms);
     ni_store_node_put(&known);
@@ -523,9 +519,6 @@ static void cloud_task(void *arg)
     for (;;) {
         const uint32_t now = now_s();
         const bool online = ni_wifi_is_connected();
-        ni_state_snapshot_t snap;
-        ni_state_snapshot(&snap);
-        const bool running = snap.state == NI_STATE_RUNNING || snap.state == NI_STATE_RUN;
 
         if (!cloud_enabled()) {
             /* Disabled: keep the queue (it is bounded) but send nothing. Wake

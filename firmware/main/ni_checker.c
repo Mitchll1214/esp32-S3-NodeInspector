@@ -96,7 +96,6 @@ void ni_checker_reload(void)
     static ni_known_node_t rows[NI_CHECKER_QUEUE_MAX];
     const int n = ni_store_nodes(rows, NI_CHECKER_QUEUE_MAX);
 
-    const uint32_t t = now_s();
     lock();
     s_cfg = cfg;
     s_queue_len = 0;
