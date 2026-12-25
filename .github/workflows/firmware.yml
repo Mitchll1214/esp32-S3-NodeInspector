@@ -2,22 +2,19 @@
 #
 # 目标板：ESP32-S3-R8N16（8 MB 八线 PSRAM + 16 MB flash），ESP-IDF v5.5.x。
 #
-# 三条路径：
-#   build   每次 push / PR：主机单元测试 + idf.py build，产物作为 workflow
-#           artifact 上传（含 factory 合并镜像、OTA 镜像、bootloader/分区表）。
-#   release 打 tag（v*）或手动指定 tag：构建后创建 GitHub Release，附带
-#           合并后的 factory 镜像和 OTA 镜像，页面上的烧录命令可直接复制。
-#   pages   把 ESP Web Tools 的在线烧录页发布到 GitHub Pages（可选）。
+# 只手动触发（Actions 页面 → firmware → Run workflow）：
+#   build   跑主机单元测试 + idf.py build，产物作为 workflow artifact 上传
+#           （含 factory 合并镜像、OTA 镜像、bootloader/分区表）。
+#   release 手动触发时填了 release_tag，构建后创建 GitHub Release，附带合并
+#           后的 factory 镜像和 OTA 镜像，页面上的烧录命令可直接复制。
+#
+# 不再随 push / PR / tag 自动运行：每次构建都会消耗 CI 时间，且真机固件理应
+# 由人确认后发布。
 #
 # 本地等价命令见 docs/testing/gha-build.md。
 name: firmware
 
 on:
-  push:
-    branches: [main, master]
-    tags: ["v*"]
-  pull_request:
-    branches: [main, master]
   workflow_dispatch:
     inputs:
       idf_version:
@@ -25,7 +22,7 @@ on:
         required: false
         default: "v5.5.1"
       release_tag:
-        description: "手动发布时创建的 tag（留空则只构建）"
+        description: "填了才发 Release（如 v0.1.0）；留空则只构建并上传 artifact"
         required: false
         default: ""
 
@@ -34,7 +31,7 @@ permissions:
 
 env:
   # 与 sdkconfig.defaults 的注释保持一致：v5.5.x LTS。
-  IDF_VERSION: ${{ github.event.inputs.idf_version || 'v5.5.1' }}
+  IDF_VERSION: ${{ inputs.idf_version || 'v5.5.1' }}
   IDF_PATH: /opt/esp/idf
   IDF_TARGET: esp32s3
   APP_NAME: nodeinspector
@@ -141,12 +138,12 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------
-  # 发布：tag v* 或手动给 release_tag 时创建 Release
+  # 发布：手动触发时填了 release_tag 才创建 Release
   # ---------------------------------------------------------------------
   release:
     name: publish release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    if: inputs.release_tag != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -160,8 +157,8 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          name: Node Inspector ${{ inputs.release_tag || github.ref_name }}
+          tag_name: ${{ inputs.release_tag }}
+          name: Node Inspector ${{ inputs.release_tag }}
           generate_release_notes: true
           body: |
             ESP32-S3-R8N16 (16 MB flash / 8 MB octal PSRAM) 固件。

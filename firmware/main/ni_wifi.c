@@ -15,6 +15,18 @@
 
 static const char *TAG = "ni_wifi";
 
+/* strnlen() is POSIX-only and stays undeclared under strict `-std=c11` on
+ * glibc; keep a local bounded scan so the device layer builds the same way on
+ * the Linux CI image as it does on the host. */
+static size_t ni_strnlen_local(const char *s, size_t cap)
+{
+    size_t n = 0;
+    while (n < cap && s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
 #define NI_SETUP_AP_PREFIX "NodeInspector-"
 /* Reconnect pacing: a wrong password or an out-of-range AP must not retry in a
  * tight loop (each attempt costs radio time and logs). */
@@ -112,7 +124,7 @@ static void start_setup_ap(void)
 
     wifi_config_t ap;
     memset(&ap, 0, sizeof(ap));
-    size_t n = strnlen(s_ap_ssid, sizeof(ap.ap.ssid) - 1);
+    size_t n = ni_strnlen_local(s_ap_ssid, sizeof(ap.ap.ssid) - 1);
     memcpy(ap.ap.ssid, s_ap_ssid, n);
     ap.ap.ssid_len = (uint8_t)n;
     ap.ap.channel = 1;
@@ -134,8 +146,8 @@ static esp_err_t apply_sta_config(const ni_cfg_t *cfg)
 {
     wifi_config_t sta;
     memset(&sta, 0, sizeof(sta));
-    size_t slen = strnlen(cfg->wifi_ssid, sizeof(sta.sta.ssid) - 1);
-    size_t plen = strnlen(cfg->wifi_pass, sizeof(sta.sta.password) - 1);
+    size_t slen = ni_strnlen_local(cfg->wifi_ssid, sizeof(sta.sta.ssid) - 1);
+    size_t plen = ni_strnlen_local(cfg->wifi_pass, sizeof(sta.sta.password) - 1);
     memcpy(sta.sta.ssid, cfg->wifi_ssid, slen);
     memcpy(sta.sta.password, cfg->wifi_pass, plen);
     sta.sta.threshold.authmode = plen ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;

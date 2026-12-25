@@ -31,7 +31,12 @@ static void copy_str(char *dst, size_t cap, const char *src)
     if (src == NULL) {
         src = "";
     }
-    size_t n = strnlen(src, cap - 1);
+    /* Bounded scan without strnlen(): it is POSIX-only and stays undeclared
+     * under strict `-std=c11` on glibc. */
+    size_t n = 0;
+    while (n < cap - 1 && src[n] != '\0') {
+        n++;
+    }
     memcpy(dst, src, n);
     dst[n] = '\0';
 }

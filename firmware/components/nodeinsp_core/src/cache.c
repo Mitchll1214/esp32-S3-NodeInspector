@@ -7,6 +7,19 @@
 #include "nodeinsp/node.h"
 #include "nodeinsp/subparse.h"
 
+/* strnlen() is POSIX.1-2008, not ISO C11, so glibc keeps it undeclared under
+ * `-std=c11` (no _POSIX_C_SOURCE); MinGW/w64devkit exposes it by default, which
+ * is why the host build passed locally but failed on the Linux CI image. Provide
+ * the bounded scan ourselves so the core stays strict-C11 clean everywhere. */
+static size_t ni_strnlen(const char *s, size_t cap)
+{
+    size_t n = 0;
+    while (n < cap && s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
 /* ------------------------------------------------------------------------- */
 /* names                                                                      */
 /* ------------------------------------------------------------------------- */
@@ -100,7 +113,7 @@ bool ni_source_sanitize(ni_source_t *s)
     const size_t caps[] = {sizeof(s->name), sizeof(s->url), sizeof(s->etag),
                            sizeof(s->error)};
     for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
-        size_t n = strnlen(fixed[i], caps[i]);
+        size_t n = ni_strnlen(fixed[i], caps[i]);
         if (n == caps[i]) {
             fixed[i][caps[i] - 1] = '\0';
             changed = true;
