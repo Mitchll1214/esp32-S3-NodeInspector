@@ -33,6 +33,12 @@ idf_component_register(
         heap
         esp_driver_uart
         driver
+        # esp_flash.h -> ni_hwinfo.c (queries the real flash size at boot).
+        spi_flash
+        # esp_app_desc.h -> ni_config.c / ni_web.c (firmware version in the UI).
+        esp_app_format
+        # esp_crt_bundle.h -> ni_http_client.c (TLS trust for GitHub/cloud).
+        esp-tls
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Wno-unused-parameter)
