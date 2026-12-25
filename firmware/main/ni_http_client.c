@@ -1,5 +1,6 @@
 #include "ni_http_client.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,16 +76,17 @@ void ni_http_headers_free(char **h)
     free(h);
 }
 
-static ni_http_result_t read_header(esp_http_client_handle_t cli, const char *name,
-                                    char *dst, size_t cap)
+/* Copies response header `name` into dst; false when absent (dst stays ""). */
+static bool read_header(esp_http_client_handle_t cli, const char *name,
+                        char *dst, size_t cap)
 {
     dst[0] = '\0';
     char *val = NULL;
     if (esp_http_client_get_header(cli, name, &val) != ESP_OK || val == NULL) {
-        return NI_HTTP_NOT_FOUND;
+        return false;
     }
     snprintf(dst, cap, "%s", val);
-    return NI_HTTP_OK;
+    return true;
 }
 
 ni_http_result_t ni_http_fetch(const ni_http_req_t *req, ni_http_resp_t *resp)
@@ -176,10 +178,10 @@ ni_http_result_t ni_http_fetch(const ni_http_req_t *req, ni_http_resp_t *resp)
 
     char etag[64] = {0};
     char lm[40] = {0};
-    if (read_header(cli, "ETag", etag, sizeof(etag)) != NI_HTTP_OK) {
+    if (!read_header(cli, "ETag", etag, sizeof(etag))) {
         etag[0] = '\0';
     }
-    if (read_header(cli, "Last-Modified", lm, sizeof(lm)) != NI_HTTP_OK) {
+    if (!read_header(cli, "Last-Modified", lm, sizeof(lm))) {
         lm[0] = '\0';
     }
 
