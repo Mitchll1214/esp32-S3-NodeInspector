@@ -6,6 +6,8 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_sntp.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -39,6 +41,8 @@ static char s_ip[16] = "0.0.0.0";
 static char s_ap_ssid[33];
 static int8_t s_rssi;
 static bool s_ever_connected;
+/* SNTP is started once, on the first station IP event; see sntp_start_once(). */
+static bool s_sntp_started;
 static uint32_t s_reconnects;
 static uint32_t s_last_attempt_ms;
 static uint32_t s_backoff_ms = NI_RECONNECT_MIN_MS;
@@ -60,6 +64,12 @@ static void ip_to_str(const esp_ip4_addr_t *a, char *out, size_t cap)
 }
 
 /* Driver-driven reconnect, rate limited with exponential back-off. */
+static void schedule_reconnect(void);
+/* Wall-clock sync, started once on the first station IP event (defined after
+ * the event handler; a forward declaration keeps C11 happy about the call
+ * inside on_wifi_event). */
+static void sntp_start_once(void);
+
 static void schedule_reconnect(void)
 {
     if (s_state == NI_WIFI_AP_ONLY || !s_inited) {
@@ -112,6 +122,29 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         s_backoff_ms = NI_RECONNECT_MIN_MS;
         s_state = NI_WIFI_CONNECTED;
         ESP_LOGI(TAG, "station connected, IP %s", s_ip);
+        sntp_start_once();
+    }
+}
+
+/* Wall-clock time: cloud uploads stamp checked_at with it and the web UI shows
+ * it. Started once, on the first IP event; esp_netif_sntp stops itself after
+ * one successful sync (stop_on_signal handling below), and re-syncs happen
+ * through esp_sntp's periodic default until then — good enough for a device
+ * that is online most of the time. */
+static void sntp_start_once(void)
+{
+    if (s_sntp_started) {
+        return;
+    }
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+    cfg.sync_cb = NULL;
+    const esp_err_t err = esp_netif_sntp_init(&cfg);
+    if (err == ESP_OK) {
+        s_sntp_started = true;
+        ESP_LOGI(TAG, "SNTP started (pool.ntp.org)");
+    } else if (err != ESP_ERR_INVALID_STATE) {
+        /* INVALID_STATE just means it is already running — fine. */
+        ESP_LOGW(TAG, "SNTP init failed: %s", esp_err_to_name(err));
     }
 }
 

@@ -31,8 +31,6 @@ idf_component_register(
         joltwallet__littlefs
     PRIV_REQUIRES
         heap
-        esp_driver_uart
-        driver
         # esp_flash.h -> ni_hwinfo.c (queries the real flash size at boot).
         spi_flash
         # esp_psram.h -> ni_hwinfo.c (reports the 8 MB octal PSRAM size).
