@@ -74,6 +74,16 @@ static esp_err_t send_err(httpd_req_t *req, const char *status, const char *msg)
     return send_json(req, buf);
 }
 
+/* True between an accepted START and a STOP (including the wind-down states).
+ * The source table and the config form are read-only while this holds, so a
+ * running job is never rewritten underneath the downloader. */
+static bool run_armed(void)
+{
+    ni_state_snapshot_t snap;
+    ni_state_snapshot(&snap);
+    return snap.shell.armed;
+}
+
 /* Returns 0 on success, -1 on error; body length in *out_len. */
 static int read_body(httpd_req_t *req, size_t *out_len)
 {
@@ -229,7 +239,7 @@ static esp_err_t api_state(httpd_req_t *req)
     char hist[512];
     ni_state_history(hist, sizeof(hist));
 
-    char json[1660];
+    char json[1760];
     snprintf(json, sizeof(json),
              "{\"ok\":true,\"device\":{\"name\":\"%s\",\"state\":\"%s\","
              "\"armed\":%s,\"transitions\":%u,\"cycles\":%u,"
@@ -238,6 +248,7 @@ static esp_err_t api_state(httpd_req_t *req)
              "\"free_heap\":%u,\"largest_internal\":%u,\"free_psram\":%u,"
              "\"largest_psram\":%u,\"cores\":%u},"
              "\"wifi\":{\"state\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,"
+             "\"configured\":%s,\"ssid\":\"%s\",\"sta_ssid\":\"%s\","
              "\"ap_ssid\":\"%s\",\"ever_connected\":%s,\"reconnects\":%u},"
              "\"fw\":{\"version\":\"%s\",\"slot\":\"%s\",\"idf\":\"%s\"},"
              "\"uptime_ms\":%u,\"history\":\"%s\"}",
@@ -250,6 +261,8 @@ static esp_err_t api_state(httpd_req_t *req)
              (unsigned)hw.largest_internal, (unsigned)hw.free_psram,
              (unsigned)hw.largest_psram, (unsigned)hw.chip_cores,
              ni_wifi_state_name(), ni_wifi_ip(), (int)ni_wifi_rssi(),
+             ni_cfg_get()->wifi_ssid[0] ? "true" : "false",
+             ni_cfg_get()->wifi_ssid, ni_wifi_sta_ssid(),
              ni_wifi_ap_ssid(), ni_wifi_ever_connected() ? "true" : "false",
              (unsigned)ni_wifi_reconnects(), app->version,
              run ? run->label : "?", app->idf_ver, (unsigned)now_ms(),
@@ -439,11 +452,19 @@ static esp_err_t api_sources_get(httpd_req_t *req)
 
 /* POST /api/sources: replace the table from {"sources":[...]}. The body is
  * read into its own buffer because a full table is far larger than a config
- * body; ni_sources_from_body() validates every row before anything is stored. */
+ * body; ni_sources_from_body() validates every row before anything is stored.
+ *
+ * Editing is refused while the device is armed: the downloader reads this
+ * table every tick, and swapping it mid-run would change what is being
+ * fetched under the running job. The web UI disables the form to match. */
 static esp_err_t api_sources_post(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
         return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    if (run_armed()) {
+        return send_err(req, "409 Conflict",
+                        "stop the run before editing data sources");
     }
     if (req->content_len == 0 || req->content_len > NI_SOURCES_BODY_MAX) {
         return send_err(req, "413 Payload Too Large", "source table too large");
@@ -471,21 +492,9 @@ static esp_err_t api_sources_post(httpd_req_t *req)
     return send_json(req, ok);
 }
 
-/* POST /api/sources/fetch: manual trigger (PRD §11.3). Only effective while
- * RUNNING: the downloader ignores the request otherwise, which keeps the IDLE
- * contract of §9.1 intact. */
-static esp_err_t api_sources_fetch(httpd_req_t *req)
-{
-    if (!admin_ok(req)) {
-        return send_err(req, "401 Unauthorized", "admin password required");
-    }
-    const bool running = strcmp(ni_state_current_name(), "running") == 0;
-    if (!running) {
-        return send_err(req, "409 Conflict", "device is not running");
-    }
-    ni_fetch_request_now();
-    return send_json(req, "{\"ok\":true,\"queued\":true}");
-}
+/* POST /api/sources/fetch was removed: collection timing is owned entirely by
+ * the scheduler while the device runs (PRD §11.3 "立即拉取" dropped), so there
+ * is no manual trigger left to expose. */
 
 /* ------------------------------------------------------------------------- */
 /* Collection status (PRD §10.1 "节点检测面板")                                */
@@ -904,7 +913,10 @@ static const char NI_INDEX_HTML[] =
     "button.act:hover{border-color:var(--acc)}button.act:disabled{opacity:.45;"
     "cursor:not-allowed}button.pri{background:var(--acc);border-color:var(--acc);"
     "color:#0b0f1a;font-weight:600}button.danger{color:var(--bad);"
-    "border-color:#4b2233}input,select,textarea{background:#0f1725;color:var(--fg);"
+    "border-color:#4b2233}button.big{padding:11px 20px;font-size:15px;min-width:150px}"
+    "button.mini{padding:2px 8px;font-size:12px}"
+    "input[type=checkbox]{width:auto;accent-color:var(--acc)}"
+    "input,select,textarea{background:#0f1725;color:var(--fg);"
     "border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;"
     "width:100%}label{display:block;font-size:11px;color:var(--dim);margin:0 0 4px;"
     "letter-spacing:.4px;text-transform:uppercase}.grid2{display:grid;"
@@ -932,12 +944,19 @@ static const char NI_INDEX_HTML[] =
     "<header><h1>&#128225; Node Inspector</h1>"
     "<nav id=nav></nav><span class=grow></span>"
     "<span class=dim id=hdr></span>"
-    "<button class=act id=btnAuth>登录</button>"
-    "<button class=act id=btnStart>开始</button>"
-    "<button class=act danger id=btnStop>停止</button></header>"
+    "<button class=act id=btnAuth>登录</button></header>"
     "<main>"
     /* --- overview --- */
-    "<section id=p-ov><div class=card><div class=kv id=ovKv></div></div>"
+    /* Start/stop live here and nowhere else: the run is the one action worth
+     * being deliberate about, so it sits at the top of the landing tab in a
+     * full-width button pair instead of the always-visible header. */
+    "<section id=p-ov><div class=card><div class=row>"
+    "<button class='act pri big' id=btnStart>&#9654; 开始运行</button>"
+    "<button class='act danger big' id=btnStop>&#9632; 停止运行</button>"
+    "<span class=dim id=ovRunMsg>设备未运行</span></div></div>"
+    "<div class=card><h3 style='margin:0 0 8px'>无线网络</h3>"
+    "<div class=kv id=ovWifi></div></div>"
+    "<div class=card><div class=kv id=ovKv></div></div>"
     "<div class=card><h3 style='margin:0 0 8px'>检测</h3><div class=kv id=ckKv></div>"
     "<div class=row style='margin-top:12px'>"
     "<button class=act id=btnRunAll>全部重新检测</button>"
@@ -966,10 +985,15 @@ static const char NI_INDEX_HTML[] =
     "<th>延迟</th><th>原因</th><th>检测器</th></tr></thead>"
     "<tbody id=hiBody></tbody></table></div></section>"
     /* --- sources --- */
+    /* Each row is a checkbox (enabled) plus up/down buttons; the table order
+     * is the fetch order, saved as the row's priority. There is no "fetch
+     * now" button: while running, the downloader owns the schedule. */
     "<section id=p-sr class=hide><div class=card><div class=row>"
-    "<span class=dim>订阅数据源（GitHub raw / 任意 HTTPS 订阅）</span>"
-    "<span class=grow></span><button class=act id=btnFetch>立即拉取</button>"
-    "<button class=act pri id=btnSaveSrc>保存</button></div>"
+    "<span class=dim id=srHint>勾选要启用的数据源，用 ↑↓ 调整顺序；只有启用的数据源会在运行时被拉取。</span>"
+    "<span class=grow></span><button class=act id=btnAddSrc>&#43; 新增</button>"
+    "<button class='act pri' id=btnSaveSrc>保存</button></div>"
+    "<div id=srLock class='dim hide' style='margin-top:8px;color:var(--warn)'>"
+    "运行中，数据源不可编辑。请先在首页概览停止运行。</div>"
     "<div id=srList style='margin-top:12px'></div></div></section>"
     /* --- config --- */
     "<section id=p-cf class=hide><div class=card><div class=grid2>"
@@ -1017,6 +1041,10 @@ static const char NI_INDEX_HTML[] =
     /* No password is kept in JS: login exchanges it for an HttpOnly-free but
      * session-bound cookie, which the browser sends on its own. */
     "var tab='ov',ndOff=0,NDN=20,ndTotal=0;"
+    /* Data-source editor state: rows are held client-side so the checkbox and
+     * the up/down buttons can reorder them without a round trip. srcLocked
+     * mirrors the server-side 409 while a run is armed. */
+    "var srcRows=[],srcLocked=false;"
     "function api(path,opt){opt=opt||{};var h={'Content-Type':'application/json'};"
     "return fetch(path,{method:opt.method||'GET',"
     "headers:h,body:opt.body?JSON.stringify(opt.body):undefined,"
@@ -1037,24 +1065,33 @@ static const char NI_INDEX_HTML[] =
     "function loadOverview(){return api('/api/state').then(function(j){"
     "var d=j.device,h=j.hardware,w=j.wifi,f=j.fw;"
     "$('#hdr').textContent=f.version+' / '+d.state;"
-    "$('#ovKv').innerHTML=[[d.state,'状态'],[w.ip||'-','IP'],[w.rssi+' dBm','信号'],"
-    "[Math.floor(j.uptime_ms/1e3)+' s','运行时长'],[f.version+' @'+f.slot,'固件'],"
-    "[(h.free_heap/1024).toFixed(0)+' KB','可用堆'],[(h.free_psram/1024).toFixed(0)+' KB','可用 PSRAM'],"
-    "[w.reconnects,'重连次数']].map(function(x){return '<div><span>'+x[1]+'</span><b>'+"
-    "esc(x[0])+'</b></div>'}).join('');"
+    "/* d.armed is true from an accepted START until STOP; it drives both run"
+    " * buttons and the read-only lock on the data-source tab. */"
+    "var armed=!!d.armed;"
+    "$('#btnStart').disabled=armed;$('#btnStop').disabled=!armed;"
+    "$('#ovRunMsg').textContent=(armed?'运行中 · ':'未运行 · ')+d.state;"
+    "srcLocked=armed;"
+    "$('#ovWifi').innerHTML=["
+    "[w.configured?'已配置':'未配置','是否配置'],"
+    "[w.configured?(w.sta_ssid||'未连接'):'—','当前无线网络'],"
+    "[w.state,'连接状态'],[w.ip||'-','IP'],"
+    "[w.rssi+' dBm','信号'],[w.reconnects,'重连次数']]"
+    ".map(function(x){return '<div><span>'+x[1]+'</span><b>'+esc(x[0])+'</b></div>'}).join('');"
+    "$('#ovKv').innerHTML=[[d.state,'状态'],"
+    "[Math.floor(j.uptime_ms/1e3)+' s','运行时长'],"
+    "[f.version+' @'+f.slot,'固件'],"
+    "[(h.free_heap/1024).toFixed(0)+' KB','可用堆'],"
+    "[(h.free_psram/1024).toFixed(0)+' KB','可用 PSRAM']]"
+    ".map(function(x){return '<div><span>'+x[1]+'</span><b>'+esc(x[0])+'</b></div>'}).join('');"
     "$('#ovLog').textContent=j.history||'(无)';"
-    /* The device is armed between START and STOP: only one of the two buttons
-     * makes sense at a time. */
-    "var running=d.state==='running'||d.state==='starting';"
-    "$('#btnStart').disabled=running;$('#btnStop').disabled=!running;"
-    "return api('/api/checks')}).then(function(j){var r=j.runs,l=j.last;"
+    "return api('/api/checks').then(function(k){var r=k.runs,l=k.last;"
     "$('#ckKv').innerHTML=[['valid','有效'],['invalid','失效'],['retest','复检'],"
     "['unsupported','不支持'],['network_error','网络错误'],['timeout','超时']]"
-    ".map(function(k){return '<div><span>'+k[1]+'</span><b>'+r[k[0]]+'</b></div>'}).join('')"
-    "+'<div><span>队列</span><b>'+j.sched.queue+'</b></div>';"
-    "$('#ckStatus').textContent='调度: '+j.sched.status+' · 上次: '+l.result+"
-    "' '+l.reason+' ('+l.latency_ms+' ms)'}).catch(function(e){"
-    "toast('读取失败: '+e.message,'bad')})}"
+    ".map(function(x){return '<div><span>'+x[1]+'</span><b>'+r[x[0]]+'</b></div>'}).join('')"
+    "+'<div><span>队列</span><b>'+k.sched.queue+'</b></div>';"
+    "$('#ckStatus').textContent='调度: '+k.sched.status+' · 上次: '+l.result+' '+"
+    "l.reason+' ('+l.latency_ms+' ms)'})"
+    "}).catch(function(e){toast('读取失败: '+e.message,'bad')})}"
     "function loadNodes(){var q='/api/nodes?offset='+ndOff+'&limit='+NDN;"
     "return api(q).then(function(j){ndTotal=j.total;var f=($('#ndFilter')"
     ".value||'').toLowerCase(),st=$('#ndState').value;var rows=j.nodes.filter(function(n){"
@@ -1088,31 +1125,82 @@ static const char NI_INDEX_HTML[] =
     "'</td><td class=dim>'+esc(r.checker)+'</td>');tb.appendChild(tr)});"
     "if(!h.length)tb.innerHTML='<tr><td colspan=8 class=dim>还没有完成的检测</td></tr>'})}"
     "function loadSources(){return api('/api/sources').then(function(j){"
+    "var locked=srcLocked;var n=(j.sources||[]).length;"
+    "$('#srLock').classList.toggle('hide',!locked);"
+    "$('#btnAddSrc').disabled=locked||n>=16;$('#btnSaveSrc').disabled=locked;"
     "var box=$('#srList');box.innerHTML='';"
-    "(j.sources||[]).forEach(function(s,i){var d=el('div','card');"
-    "d.innerHTML='<div class=grid2><div><label>名称</label><input data-k=name value=\"'+"
-    "esc(s.name)+'\"></div><div><label>URL</label><input data-k=url value=\"'+"
-    "esc(s.url)+'\"></div><div><label>类型</label><select data-k=type>'+"
-    "['raw','repo','api','http'].map(function(t){return '<option'+(t===s.type?"
-    "' selected':'')+'>'+t+'</option>'}).join('')+'</select></div>'"
-    "+'<div><label>解析器</label><select data-k=parser>'+['auto','txt','base64',"
-    "'json','yaml'].map(function(t){return '<option'+(t===s.parser?' selected':'')+"
-    "'>'+t+'</option>'}).join('')+'</select></div>'"
-    "+'<div><label>间隔 秒</label><input data-k=fetch_interval_s type=number value=\"'+"
-    "esc(s.fetch_interval_s)+'\"></div><div><label>启用</label><select data-k=enabled>'"
-    "+'<option value=1'+(s.enabled?' selected':'')+'>是</option><option value=0'"
-    "+(s.enabled?'':' selected')+'>否</option></select></div></div>'"
-    "+'<div class=dim style=\"margin-top:8px\">状态 '+esc(s.status)+' · 上次 '+"
-    "ts(s.last_fetch)+' · 解析 '+esc(s.nodes_last||0)+' · '+(s.etag?"
-    "'有 ETag':'无缓存')+'</div>';"
-    "box.appendChild(d)});"
-    "if(!(j.sources||[]).length)box.innerHTML='<div class=dim>还没有数据源</div>'})}"
-    "function saveSources(){var rows=[];"
-    "document.querySelectorAll('#srList .card').forEach(function(d){var o={};"
-    "d.querySelectorAll('[data-k]').forEach(function(f){o[f.dataset.k]=f.value});"
-    "rows.push(o)});"
+    "(j.sources||[]).forEach(function(s,i){box.appendChild(srcRow(s,i,locked,n))});"
+    "if(!n)box.innerHTML='<div class=dim>还没有数据源，点“新增”添加一个。</div>'})}"
+    "function srcRow(s,i,locked,n){"
+    "var d=el('div','card');"
+    "var head=el('div','row');"
+    "var cb=document.createElement('input');cb.type='checkbox';cb.checked=!!s.enabled;"
+    "cb.title='启用后运行时才会拉取';cb.disabled=locked;"
+    "cb.onchange=function(){s.enabled=cb.checked;"
+    "d.querySelector('.srNo').textContent=(cb.checked?'#':'—');};"
+    "var lab=el('label','','启用');lab.style.margin='0';lab.appendChild(cb);"
+    "head.appendChild(lab);"
+    "var ttl=el('b','grow',esc(s.name||('数据源 '+(i+1))));head.appendChild(ttl);"
+    "var no=el('span','dim srNo',s.enabled?'#':'—');head.appendChild(no);"
+    "var up=el('button','act mini','↑');up.disabled=locked||i===0;"
+    "up.title='上移';up.onclick=function(){moveSource(i,-1)};"
+    "var dn=el('button','act mini','↓');dn.disabled=locked||i>=n-1;"
+    "dn.title='下移';dn.onclick=function(){moveSource(i,1)};"
+    "var del=el('button','act mini danger','删除');del.disabled=locked;"
+    "del.onclick=function(){if(!confirm('删除数据源 '+(s.name||i+1)+' ?'))return;"
+    "srcRows.splice(i,1);renderSources()};"
+    "head.appendChild(up);head.appendChild(dn);head.appendChild(del);"
+    "d.appendChild(head);"
+    "var grid=el('div','grid2');"
+    "grid.appendChild(srcField('名称','name',s.name,'text',locked));"
+    "grid.appendChild(srcField('URL（https）','url',s.url,'text',locked));"
+    "grid.appendChild(srcSelect('类型','type',s.type,['raw','repo','api','http'],locked));"
+    "grid.appendChild(srcSelect('解析器','parser',s.parser||'auto',['auto','txt','base64','json','yaml'],locked));"
+    "grid.appendChild(srcField('间隔 秒','fetch_interval_s',s.fetch_interval_s,'number',locked));"
+    "d.appendChild(grid);"
+    "d.appendChild(el('div','dim','状态 '+esc(s.status)+' · 上次 '+ts(s.last_fetch)+"
+    "' · 解析 '+esc(s.nodes_last||0)+' · '+(s.etag?'有 ETag':'无缓存')));"
+    "['name','url','type','parser','fetch_interval_s'].forEach(function(k){"
+    "var f=grid.querySelector('[data-k='+k+']');"
+    "f.style.marginTop='0';"
+    "});"
+    "d.oninput=function(e){if(e.target.dataset.k)srcRows[i][e.target.dataset.k]=e.target.value};"
+    "d.onchange=function(e){if(e.target.dataset.k)srcRows[i][e.target.dataset.k]=e.target.value};"
+    "return d}"
+    "function srcField(label,key,val,type,locked){"
+    "var w=el('div','','<label>'+label+'</label>');"
+    "var f=document.createElement('input');f.dataset.k=key;f.type=type||'text';"
+    "f.value=val==null?'':val;f.disabled=locked;w.appendChild(f);return w}"
+    "function srcSelect(label,key,val,opts,locked){"
+    "var w=el('div','','<label>'+label+'</label>');"
+    "var se=document.createElement('select');se.dataset.k=key;se.disabled=locked;"
+    "opts.forEach(function(o){var op=document.createElement('option');"
+    "op.value=o;op.textContent=o;if(o===val)op.selected=true;se.appendChild(op)});"
+    "w.appendChild(se);return w}"
+    "function renderSources(){var box=$('#srList');var keep=srcRows;box.innerHTML='';"
+    "keep.forEach(function(s,i){box.appendChild(srcRow(s,i,srcLocked,keep.length))})}"
+    "function moveSource(i,d){var t=i+d;if(t<0||t>=srcRows.length)return;"
+    "var x=srcRows[i];srcRows[i]=srcRows[t];srcRows[t]=x;renderSources()}"
+    "function addSource(){"
+    "if(srcRows.length>=16){toast('最多 16 个数据源','bad');return}"
+    "srcRows.push({source_id:0,enabled:true,name:'',url:'',type:'raw',parser:'auto',"
+    "fetch_interval_s:300,status:'new',last_fetch:0,nodes_last:0,etag:''});"
+    "renderSources()}"
+    "function saveSources(){"
+    "if(srcLocked){toast('运行中，数据源不可编辑','bad');return}"
+    "var rows=[];"
+    "var bad=0;"
+    "srcRows.forEach(function(s,i){"
+    "var r={source_id:s.source_id||0,enabled:!!s.enabled,"
+    "name:(s.name||'').trim(),url:(s.url||'').trim(),"
+    "type:s.type||'raw',parser:s.parser||'auto',"
+    "fetch_interval_s:+s.fetch_interval_s||300,priority:i};"
+    "if(!r.url){bad++}"
+    "rows.push(r)});"
+    "if(bad){toast(bad+' 个数据源缺少 URL','bad');return}"
     "return api('/api/sources',{method:'POST',body:{sources:rows}}).then(function(j){"
-    "toast('已保存 '+j.stored+' 个数据源','ok');loadSources()})}"
+    "toast('已保存 '+j.stored+' 个数据源','ok');loadSources()})"
+    ".catch(function(e){toast(e.message,'bad')})}"
     "function loadConfig(){return api('/api/config').then(function(j){var c=j.config;"
     "$('#cfName').value=c.device_name||'';$('#cfSsid').value=c.wifi_ssid||'';"
     "$('#cfBatch').value=c.batch_size;$('#cfConc').value=c.check_concurrency;"
@@ -1167,8 +1255,7 @@ static const char NI_INDEX_HTML[] =
     ".then(function(){toast('已排队全部检测','ok')})"
     ".catch(function(e){toast(e.message,'bad')})};"
     "$('#btnRefNodes').onclick=function(){loadNodes()};"
-    "$('#btnFetch').onclick=function(){api('/api/sources/fetch',{method:'POST'})"
-    ".then(function(){toast('已请求拉取','ok')}).catch(function(e){toast(e.message,'bad')})};"
+    "$('#btnAddSrc').onclick=addSource;"
     "$('#btnSaveSrc').onclick=saveSources;$('#btnSaveCf').onclick=saveConfig;"
     "$('#ndPrev').onclick=function(){ndOff=Math.max(0,ndOff-NDN);loadNodes()};"
     "$('#ndNext').onclick=function(){ndOff+=NDN;loadNodes()};"
@@ -1221,7 +1308,6 @@ void ni_web_start(void)
         {.uri = "/api/config", .method = HTTP_POST, .handler = api_config_post},
         {.uri = "/api/sources", .method = HTTP_GET, .handler = api_sources_get},
         {.uri = "/api/sources", .method = HTTP_POST, .handler = api_sources_post},
-        {.uri = "/api/sources/fetch", .method = HTTP_POST, .handler = api_sources_fetch},
         {.uri = "/api/collect", .method = HTTP_GET, .handler = api_collect},
         {.uri = "/api/nodes", .method = HTTP_GET, .handler = api_nodes_get},
         {.uri = "/api/nodes", .method = HTTP_POST, .handler = api_nodes_post},

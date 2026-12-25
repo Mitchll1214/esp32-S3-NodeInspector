@@ -134,15 +134,60 @@ int ni_sources_to_json(char *out, size_t cap)
  * is too small for a 16-row source table: every decoded string is copied into
  * that arena. Rows are therefore parsed one object at a time, each through its
  * own pool, which keeps memory predictable and bounded. */
-static int parse_row(const ni_json_value_t *obj, ni_source_t *s, uint16_t fallback_id)
+/* The reader here is strict about types: a checkbox arrives as the string
+ * "true"/"false" (or "1"/"0") rather than a JSON boolean, and a numeric field
+ * arrives as "" when the operator cleared the box. Coercing both keeps a typo
+ * from silently resetting the whole stored row. */
+static bool parse_bool(const char *s)
+{
+    if (s == NULL) {
+        return false;
+    }
+    return strcmp(s, "true") == 0 || strcmp(s, "1") == 0 ||
+           strcmp(s, "on") == 0 || strcmp(s, "yes") == 0;
+}
+
+static long parse_long(const ni_json_value_t *obj, const char *key, long dflt)
+{
+    const ni_json_value_t *v = ni_json_get(obj, key);
+    if (v == NULL) {
+        return dflt;
+    }
+    if (v->type == NI_JSON_NUMBER) {
+        return (long)v->number;
+    }
+    if (v->type == NI_JSON_STRING && v->str != NULL && v->str[0] != '\0') {
+        return strtol(v->str, NULL, 10);
+    }
+    return dflt;
+}
+
+/* `row_index` is the position in the POSTed array: the array order *is* the
+ * operator's order, so it becomes the stored priority unless the request also
+ * carries an explicit one. */
+static int parse_row(const ni_json_value_t *obj, ni_source_t *s,
+                     uint16_t fallback_id, int row_index)
 {
     ni_source_defaults(s, fallback_id);
     const ni_json_value_t *v = ni_json_get(obj, "source_id");
     if (v != NULL && v->type == NI_JSON_NUMBER) {
         s->source_id = (uint16_t)v->number;
     }
-    s->enabled = ni_json_get_bool(obj, "enabled", s->enabled);
-    s->priority = (uint8_t)ni_json_get_int(obj, "priority", s->priority);
+    if (v != NULL && v->type == NI_JSON_STRING && v->str != NULL &&
+        v->str[0] != '\0') {
+        s->source_id = (uint16_t)strtoul(v->str, NULL, 10);
+    }
+    const ni_json_value_t *en = ni_json_get(obj, "enabled");
+    if (en == NULL) {
+        /* absent: keep the default (a new row is on by default) */
+    } else if (en->type == NI_JSON_BOOL) {
+        s->enabled = en->number != 0;
+    } else if (en->type == NI_JSON_STRING) {
+        s->enabled = parse_bool(en->str);
+    } else if (en->type == NI_JSON_NUMBER) {
+        s->enabled = en->number != 0;
+    }
+    s->priority = (uint8_t)parse_long(obj, "priority", row_index);
     s->type = ni_src_type_parse(ni_json_get_str(obj, "type", "raw"));
     s->parser = ni_src_parser_parse(ni_json_get_str(obj, "parser", "auto"));
     const char *name = ni_json_get_str(obj, "name", "");
@@ -224,7 +269,7 @@ int ni_sources_from_body(const char *body, const char **err)
             break;
         }
         const uint16_t fallback = ni_store_source_next_id();
-        parse_row(row, &staged[n], fallback ? fallback : (uint16_t)(n + 1));
+        parse_row(row, &staged[n], fallback ? fallback : (uint16_t)(n + 1), n);
         ni_source_sanitize(&staged[n]);
         why = ni_source_validate(&staged[n]);
         if (why != NULL) {

@@ -390,6 +390,19 @@ const char *ni_wifi_ap_ssid(void)
     return s_state == NI_WIFI_AP_ONLY ? s_ap_ssid : "";
 }
 
+/* The driver reports the joined AP even while a reconnect is pending, so this
+ * answers "which network is it on" rather than "which was configured". */
+const char *ni_wifi_sta_ssid(void)
+{
+    static char sta_ssid[33];
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) {
+        return "";
+    }
+    snprintf(sta_ssid, sizeof(sta_ssid), "%s", (const char *)ap.ssid);
+    return sta_ssid;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Active scan (web "扫描" button)                                            */
 /* ------------------------------------------------------------------------- */

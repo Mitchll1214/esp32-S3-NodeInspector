@@ -39,10 +39,6 @@ typedef struct {
 /* Create the downloader task. Runs only when the state machine is RUNNING. */
 void ni_fetch_start(void);
 
-/* Ask for the highest-priority enabled source on the next tick, ignoring its
- * timer ("manual trigger" from the web UI, PRD §11.3). */
-void ni_fetch_request_now(void);
-
 void ni_fetch_stats(ni_fetch_stats_t *out);
 
 /* Collector hook: called once per successful download, before the body buffer

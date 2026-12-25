@@ -50,6 +50,8 @@ const char *ni_wifi_ip(void);
 int8_t ni_wifi_rssi(void);
 /* Setup AP name when in AP-only mode, else "". */
 const char *ni_wifi_ap_ssid(void);
+/* SSID the station is joined to right now, else "". */
+const char *ni_wifi_sta_ssid(void);
 
 /* Start an asynchronous scan (2.4 GHz, active, short dwell). The caller then
  * polls ni_wifi_scan_collect() to get the sorted-by-RSSI result. Returns false

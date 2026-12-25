@@ -57,7 +57,6 @@ static const char *TAG = "ni_fetch";
 static TaskHandle_t s_task;
 /* Row index used last, for round-robin fairness (only the task writes it). */
 static int s_last_pick = -1;
-static volatile bool s_force;
 static uint32_t s_runs;
 static uint32_t s_runs_failed;
 static volatile uint32_t s_last_ms;
@@ -356,19 +355,7 @@ static void fetch_task(void *arg)
             snprintf(s_last_state, sizeof(s_last_state), "no-sources");
             continue;
         }
-        int idx = -1;
-        if (s_force) {
-            /* "Fetch now": the highest-priority enabled row, ignoring timers. */
-            for (int i = 0; i < n; i++) {
-                if (rows[i].enabled) {
-                    idx = i;
-                    break;
-                }
-            }
-            s_force = false;
-        } else {
-            idx = ni_source_pick(rows, n, now_s(), s_last_pick);
-        }
+        int idx = ni_source_pick(rows, n, now_s(), s_last_pick);
         if (idx < 0) {
             continue;
         }
@@ -387,11 +374,6 @@ void ni_fetch_start(void)
         ESP_LOGE(TAG, "fetch task failed to start");
         s_task = NULL;
     }
-}
-
-void ni_fetch_request_now(void)
-{
-    s_force = true;
 }
 
 /* The collector is the only strong definition of ni_fetch_collect: the weak
