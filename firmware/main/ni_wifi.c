@@ -47,6 +47,9 @@ static uint32_t s_reconnects;
 static uint32_t s_last_attempt_ms;
 static uint32_t s_backoff_ms = NI_RECONNECT_MIN_MS;
 static bool s_inited;
+/* True once the setup AP is running. The AP stays up for the whole boot
+ * (APSTA) so 192.168.4.1 remains reachable after credentials are saved. */
+static bool s_ap_up;
 
 static esp_netif_t *s_sta;
 static esp_netif_t *s_ap;
@@ -151,7 +154,14 @@ static void sntp_start_once(void)
     }
 }
 
-static void start_setup_ap(void)
+/* Bring the setup AP up (or keep it up) alongside the station interface.
+ *
+ * The AP stays enabled for the whole boot, including after credentials are
+ * saved: that is what makes 192.168.4.1 reachable at any moment, and it is the
+ * only way back in when the stored SSID/password turn out to be wrong. A pure
+ * STA switch would drop the phone mid-save and leave the device unreachable
+ * until the next serial-flash. */
+static bool start_setup_ap(void)
 {
     /* A per-device suffix keeps two boards on a desk distinguishable. */
     uint32_t rnd = (uint32_t)esp_timer_get_time();
@@ -167,15 +177,45 @@ static void start_setup_ap(void)
     ap.ap.max_connection = 4;
     ap.ap.authmode = WIFI_AUTH_OPEN;
 
-    /* Keep the station interface alive next to the AP so credentials saved
-     * through the setup page can connect without a reboot. */
-    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK ||
-        esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK) {
-        ESP_LOGE(TAG, "cannot enable setup AP");
-        return;
+    /* APSTA, always: the station interface must stay alive next to the AP so
+     * credentials saved through the setup page connect without a reboot. */
+    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
+        ESP_LOGE(TAG, "cannot switch to APSTA mode");
+        return false;
     }
-    s_state = NI_WIFI_AP_ONLY;
-    ESP_LOGI(TAG, "no Wi-Fi credentials: setup AP '%s' at 192.168.4.1", s_ap_ssid);
+    if (esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK) {
+        ESP_LOGE(TAG, "cannot apply setup AP config");
+        return false;
+    }
+    const char *what = s_ap_up ? "setup AP kept" : "setup AP up";
+    s_ap_up = true;
+    (void)what;
+    ESP_LOGI(TAG, "%s '%s' at 192.168.4.1", what, s_ap_ssid);
+    return true;
+}
+
+/* Start (or restart) a station connection attempt.
+ *
+ * esp_wifi_connect() fails with ESP_ERR_WIFI_STATE when the driver is not in
+ * STARTED state yet — which is exactly what happens right after
+ * esp_wifi_set_mode() rebuilds the interface. Swallowing that error used to
+ * leave the device stuck in CONNECTING with no retry, because no
+ * STA_DISCONNECTED event ever arrives to trigger the back-off. Failing here is
+ * therefore reported to the caller, which falls back to the same back-off as
+ * an ordinary disconnect. */
+static bool sta_connect(void)
+{
+    const esp_err_t err = esp_wifi_connect();
+    if (err == ESP_OK) {
+        return true;
+    }
+    if (err == ESP_ERR_WIFI_STATE) {
+        /* Interface still coming up: the STA_START event will connect. */
+        ESP_LOGD(TAG, "connect deferred until the station starts");
+        return true;
+    }
+    ESP_LOGW(TAG, "connect failed: %s", esp_err_to_name(err));
+    return false;
 }
 
 static esp_err_t apply_sta_config(const ni_cfg_t *cfg)
@@ -222,22 +262,33 @@ void ni_wifi_start(void)
     s_inited = true;
 
     const ni_cfg_t *cfg = ni_cfg_get();
+    if (s_ap == NULL) {
+        s_ap = esp_netif_create_default_wifi_ap();
+    }
+    /* APSTA from the very first boot whether or not credentials exist: the
+     * setup AP must stay reachable at 192.168.4.1 for the whole session. */
+    const bool ap_ok = start_setup_ap();
+
     if (cfg->wifi_ssid[0] == '\0') {
-        if (s_ap == NULL) {
-            s_ap = esp_netif_create_default_wifi_ap();
-        }
-        start_setup_ap();
+        s_state = NI_WIFI_AP_ONLY;
         esp_wifi_start();
+        if (!ap_ok) {
+            ESP_LOGE(TAG, "no credentials and no setup AP: device unreachable");
+        }
         return;
     }
 
     s_state = NI_WIFI_CONNECTING;
-    esp_wifi_set_mode(WIFI_MODE_STA);
-    apply_sta_config(cfg);
+    if (apply_sta_config(cfg) != ESP_OK) {
+        ESP_LOGE(TAG, "station config rejected");
+    }
     esp_wifi_start();
     /* The SSID is printed so a user can see which network the device picked;
      * the password never is. */
     ESP_LOGI(TAG, "connecting to '%s'", cfg->wifi_ssid);
+    if (!ap_ok) {
+        ESP_LOGW(TAG, "station-only mode: 192.168.4.1 is not available");
+    }
 }
 
 bool ni_wifi_apply_credentials(void)
@@ -247,18 +298,27 @@ bool ni_wifi_apply_credentials(void)
     }
     const ni_cfg_t *cfg = ni_cfg_get();
     if (cfg->wifi_ssid[0] == '\0') {
-        /* Credentials cleared: back to the setup AP, no station attempts. */
+        /* Credentials cleared: no station attempts, setup AP stays up. */
         s_connected = false;
         strcpy(s_ip, "0.0.0.0");
         if (s_ap == NULL) {
             s_ap = esp_netif_create_default_wifi_ap();
         }
-        start_setup_ap();
+        if (!start_setup_ap()) {
+            return false;
+        }
+        s_state = NI_WIFI_AP_ONLY;
         return true;
     }
 
-    if (s_ap != NULL) {
-        esp_wifi_set_mode(WIFI_MODE_STA);
+    /* Never drop the AP here. Switching to WIFI_MODE_STA would tear the AP
+     * down, kick the phone off mid-save, and — when the stored credentials are
+     * wrong — leave 192.168.4.1 permanently unreachable. Keeping APSTA means
+     * the setup page stays one tap away no matter how the join goes.
+     * start_setup_ap() is idempotent: it re-applies the AP config and keeps
+     * the same mode, so a station-only boot is upgraded to APSTA too. */
+    if (!start_setup_ap()) {
+        ESP_LOGW(TAG, "setup AP unavailable; continuing station-only");
     }
     if (apply_sta_config(cfg) != ESP_OK) {
         ESP_LOGE(TAG, "station config rejected");
@@ -270,7 +330,12 @@ bool ni_wifi_apply_credentials(void)
     s_backoff_ms = NI_RECONNECT_MIN_MS;
     s_last_attempt_ms = 0;
     esp_wifi_disconnect();
-    esp_wifi_connect();
+    if (!sta_connect()) {
+        /* No STA_DISCONNECTED will arrive to drive the back-off, so arm it
+         * here: the next event or tick retries instead of hanging. */
+        s_last_attempt_ms = 0;
+        s_state = NI_WIFI_CONNECTING;
+    }
     ESP_LOGI(TAG, "station credentials updated, connecting to '%s'", cfg->wifi_ssid);
     return true;
 }
