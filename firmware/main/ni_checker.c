@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -36,8 +37,18 @@ static const char *TAG = "ni_checker";
 #define NI_CHECKER_URI_MAX NI_CACHE_LINE_MAX
 
 /* The queue is indexed by fingerprint lookup into the node table; the node
- * table is the source of truth, this is the scheduler's view of it. */
-static ni_sched_entry_t s_queue[NI_CHECKER_QUEUE_MAX];
+ * table is the source of truth, this is the scheduler's view of it.
+ *
+ * Table placement: the queue (4096 x sizeof(ni_sched_entry_t), ~96 KB) and the
+ * reload scratch rows (4096 x sizeof(ni_known_node_t), ~112 KB) are large and
+ * only touched row-by-row, so they live in PSRAM (.ext_ram_bss). Internal DRAM
+ * on the S3 is the scarce resource (TLS buffers, the network stacks); static
+ * tables that size there overflow dram0_0_seg at link time.
+ *
+ * EXT_RAM_BSS_ATTR comes from esp_attr.h and expands to nothing unless PSRAM is
+ * enabled AND CONFIG_SPIRAM_ALLOW_BSS_ATTR_EXTERNAL_MEMORY is set (both are in
+ * sdkconfig.defaults), so a PSRAM-less build still links — just in DRAM. */
+static EXT_RAM_BSS_ATTR(ni_sched_entry_t) s_queue[NI_CHECKER_QUEUE_MAX];
 static int s_queue_len;
 static ni_sched_cfg_t s_cfg;
 static SemaphoreHandle_t s_lock;
@@ -92,8 +103,10 @@ void ni_checker_reload(void)
                       (uint32_t)c->retest_interval_min * 60u);
 
     /* Snapshot the table outside the lock: ni_store_nodes() copies from the
-     * store's own RAM view and must not hold the checker lock while doing it. */
-    static ni_known_node_t rows[NI_CHECKER_QUEUE_MAX];
+     * store's own RAM view and must not hold the checker lock while doing it.
+     * Static scratch rather than a stack frame: 4096 x sizeof(ni_known_node_t)
+     * will not fit in the task stack, and PSRAM placement keeps it out of DRAM. */
+    static EXT_RAM_BSS_ATTR(ni_known_node_t) rows[NI_CHECKER_QUEUE_MAX];
     const int n = ni_store_nodes(rows, NI_CHECKER_QUEUE_MAX);
 
     lock();

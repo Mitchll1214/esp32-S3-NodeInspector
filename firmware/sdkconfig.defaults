@@ -20,12 +20,18 @@ CONFIG_SPIRAM_MODE_OCT=y
 # Octal PSRAM on the R8 supports 120 MHz officially; the subscription parser
 # scans multi-MB bodies across the PSRAM bus, so bandwidth matters.
 CONFIG_SPIRAM_SPEED_120M=y
+# Boot-init the PSRAM heap *and* the static .ext_ram.bss segment. Without this
+# the external-BSS switch below does not take effect and EXT_RAM_BSS_ATTR
+# silently falls back to internal DRAM.
+CONFIG_SPIRAM_BOOT_INIT=y
 CONFIG_SPIRAM_USE_MALLOC=y
 # Anything under 4 KB stays in internal SRAM: network stacks and TLS buffers
 # must not live across the PSRAM bus.
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=32768
 # Large static buffers may live in PSRAM (.ext_ram_bss / EXT_RAM_BSS_ATTR).
+# The checker queue and the /api/nodes row scratch (~300 KB together) only fit
+# here: in internal DRAM the link fails with "dram0_0_seg overflowed".
 CONFIG_SPIRAM_ALLOW_BSS_ATTR_EXTERNAL_MEMORY=y
 
 # --- CPU: fix the clock explicitly instead of trusting the Kconfig default --
