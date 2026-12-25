@@ -6,6 +6,7 @@
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_psram.h"   /* esp_psram_get_size() lives in the esp_psram component. */
 #include "esp_system.h"
 
 static const char *TAG = "ni_hwinfo";
