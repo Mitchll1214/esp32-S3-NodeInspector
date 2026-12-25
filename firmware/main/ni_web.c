@@ -45,8 +45,10 @@ static char s_sources_json[NI_SOURCES_JSON_BUF];
 
 static char s_cookie_header[96];
 /* Only one admin session at a time: a single-user device, and this keeps the
- * cookie check constant-size. */
+ * cookie check constant-size. s_session_mint_ms is when the token was issued;
+ * a session older than NI_SESSION_TTL_MS is refused (and dropped). */
 static char s_session_token[33];
+static uint32_t s_session_mint_ms;
 
 static uint32_t now_ms(void)
 {
@@ -108,11 +110,18 @@ static void session_clear(void)
 {
     memset(s_session_token, 0, sizeof(s_session_token));
     s_session_token[0] = '\0';
+    s_session_mint_ms = 0;
 }
 
 static bool session_valid(httpd_req_t *req)
 {
     if (s_session_token[0] == '\0') {
+        return false;
+    }
+    /* Unsigned 32-bit difference is wraparound-safe for a 30-minute TTL on a
+     * counter that wraps every ~49.7 days. */
+    if ((uint32_t)(now_ms() - s_session_mint_ms) > NI_SESSION_TTL_MS) {
+        session_clear();
         return false;
     }
     if (httpd_req_get_hdr_value_str(req, "Cookie", s_cookie_header,
@@ -180,6 +189,7 @@ static esp_err_t api_login(httpd_req_t *req)
     esp_fill_random(r, sizeof(r));
     snprintf(s_session_token, sizeof(s_session_token), "%08x%08x%08x%08x",
              (unsigned)r[0], (unsigned)r[1], (unsigned)r[2], (unsigned)r[3]);
+    s_session_mint_ms = now_ms();
     char cookie[96];
     snprintf(cookie, sizeof(cookie), NI_SESSION_COOKIE "=%s; Path=/; ",
              s_session_token);
@@ -353,12 +363,16 @@ static esp_err_t api_config_post(httpd_req_t *req)
     }
     const bool wifi_changed = strcmp(next.wifi_ssid, ni_cfg_get()->wifi_ssid) != 0 ||
                               strcmp(next.wifi_pass, ni_cfg_get()->wifi_pass) != 0;
+    /* Compare BEFORE the assignment: once *ni_cfg_mut() = next runs, the two
+     * admin_pass fields are the same string and the change is undetectable. */
+    const bool pass_changed =
+        strcmp(next.admin_pass, ni_cfg_get()->admin_pass) != 0;
     *ni_cfg_mut() = next;
     if (!ni_cfg_save(&next)) {
         return send_err(req, "500 Internal Server Error", "failed to persist config");
     }
     /* An existing password change invalidates the current session. */
-    if (strcmp(next.admin_pass, ni_cfg_get()->admin_pass) != 0) {
+    if (pass_changed) {
         session_clear();
     }
     if (wifi_changed) {
@@ -664,9 +678,11 @@ static esp_err_t api_checks(httpd_req_t *req)
     }
     ni_checker_stats_t cs;
     ni_checker_stats(&cs);
+    /* esp_http_server serves requests on a single worker, so one request runs
+     * at a time: static keeps these ~12 KB off the 10 KB httpd stack. */
     static char hist[4096];
+    static char json[8192];
     const int n = ni_checker_history_json(hist, sizeof(hist));
-    char json[8192];
     const int used = snprintf(
         json, sizeof(json),
         "{\"ok\":true,\"sched\":{\"status\":\"%s\",\"queue\":%lu,\"due\":%lu},"
