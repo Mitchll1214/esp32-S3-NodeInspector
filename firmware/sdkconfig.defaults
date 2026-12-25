@@ -41,7 +41,11 @@ CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
 
 # --- storage --------------------------------------------------------------
-CONFIG_NVS_ENCRYPTION=y
+# NVS is deliberately *not* encrypted: the device uses plain nvs_flash_init(),
+# and CONFIG_NVS_ENCRYPTION without a provisioned eFuse key (and an nvs_keys
+# partition, which this layout does not have) makes IDF's nvs_sec_provider.c
+# fail to compile with "#error ... HMAC_EFUSE_KEY_ID out of range".
+# CONFIG_NVS_ENCRYPTION is therefore left off.
 
 # --- TLS ------------------------------------------------------------------
 # Outbound API/transport TLS is always verified; the IDF certificate bundle is

@@ -2,102 +2,132 @@
 #
 # 目标板：ESP32-S3-R8N16（8 MB 八线 PSRAM + 16 MB flash），ESP-IDF v5.5.x。
 #
-# 只手动触发（Actions 页面 → firmware → Run workflow）：
-#   build   跑主机单元测试 + idf.py build，产物作为 workflow artifact 上传
-#           （含 factory 合并镜像、OTA 镜像、bootloader/分区表）。
-#   release 手动触发时填了 release_tag，构建后创建 GitHub Release，附带合并
-#           后的 factory 镜像和 OTA 镜像，页面上的烧录命令可直接复制。
+# 只手动触发：Actions 页面 → 「固件构建与发布」 → Run workflow → 填版本号。
+# 不随 push / PR / tag 自动运行：真机固件应由人确认后发布，也省 CI 时间。
 #
-# 不再随 push / PR / tag 自动运行：每次构建都会消耗 CI 时间，且真机固件理应
-# 由人确认后发布。
+# 填写说明：
+#   version  必填的版本号，同时用于三处
+#              · 构建产物的版本标识
+#              · GitHub Release 的 tag 与标题（如填 v0.1.0 → tag v0.1.0）
+#              · 固件里的 APP_PROJECT_VER，真机 Web 后台可直接看到这串号
+#   idf_version  可选，ESP-IDF 容器 tag，留空用 v5.5.1
+#
+# 构建完成后产物在该次运行页面的 Artifacts 里，同时也会发到 Releases。
 #
 # 本地等价命令见 docs/testing/gha-build.md。
-name: firmware
+name: 固件构建与发布
 
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: "版本号（如 0.1.0 或 v0.1.0），用作 Release tag 与固件版本"
+        required: true
+        type: string
       idf_version:
-        description: "ESP-IDF 版本（docker tag，如 v5.5.1）"
+        description: "ESP-IDF 版本（可留空，默认 v5.5.1）"
         required: false
+        type: string
         default: "v5.5.1"
-      release_tag:
-        description: "填了才发 Release（如 v0.1.0）；留空则只构建并上传 artifact"
-        required: false
-        default: ""
 
 permissions:
   contents: write
 
 env:
-  # 与 sdkconfig.defaults 的注释保持一致：v5.5.x LTS。
-  IDF_VERSION: ${{ inputs.idf_version || 'v5.5.1' }}
   IDF_PATH: /opt/esp/idf
   IDF_TARGET: esp32s3
   APP_NAME: nodeinspector
+  # 统一存一份，避免各 job 各自拼装导致版本不一致。
+  IDF_VER: ${{ inputs.idf_version || 'v5.5.1' }}
+  # 版本号去掉可能的 v 前缀后再用于固件版本，便于真机对照。
+  FW_VER: ${{ inputs.version }}
 
 jobs:
   # ---------------------------------------------------------------------
-  # 主机侧纯 C 核心测试：编译快、失败原因精确，先跑，不让固件构建掩盖逻辑
-  # 回归。tools/host_test.sh 在仓库里已可独立运行。
+  # 一、主机单元测试：纯 C 核心，编译快、失败原因精确。
+  #     先跑，不让固件构建掩盖逻辑回归。
   # ---------------------------------------------------------------------
   host-tests:
-    name: host tests (nodeinsp_core)
+    name: 主机单元测试
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Build and run host test suites
+      - name: 拉取代码
+        uses: actions/checkout@v4
+
+      - name: 编译并运行测试套件
         run: |
           set -eu
           CC=gcc sh tools/host_test.sh
-      - name: Upload test log
+
+      - name: 上传测试日志
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: host-test-log
+          name: 主机测试日志
           path: |
             /tmp/nodeinsp_host_test/*.log
           if-no-files-found: ignore
 
   # ---------------------------------------------------------------------
-  # 固件构建
+  # 二、固件构建：ESP-IDF 容器内 idf.py build，合并出可直接烧录的镜像。
   # ---------------------------------------------------------------------
   build:
-    name: build firmware
+    name: 编译固件
     needs: host-tests
     runs-on: ubuntu-latest
     container:
       image: espressif/idf:${{ inputs.idf_version || 'v5.5.1' }}
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - name: 拉取代码
+        uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Cache managed components / ccache
+      - name: 整理版本号
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 用户可能填 0.1.0 也可能填 v0.1.0：tag 保留原样，固件版本去掉 v。
+          raw="${{ inputs.version }}"
+          raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
+          if [ -z "$raw" ]; then
+            echo "::error::version 不能为空"
+            exit 1
+          fi
+          fw="${raw#v}"
+          echo "version=$fw" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $raw"
+          echo "Firmware version: $fw"
+
+      - name: 缓存托管组件与 ccache
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/ccache
             firmware/managed_components
-          key: idf-${{ env.IDF_VERSION }}-${{ hashFiles('firmware/main/idf_component.yml', 'firmware/sdkconfig.defaults', 'firmware/partitions.csv') }}
+          key: idf-${{ env.IDF_VER }}-${{ hashFiles('firmware/main/idf_component.yml', 'firmware/sdkconfig.defaults', 'firmware/partitions.csv') }}
           restore-keys: |
-            idf-${{ env.IDF_VERSION }}-
+            idf-${{ env.IDF_VER }}-
 
-      - name: Build
+      - name: 编译
         shell: bash
         run: |
           set -euo pipefail
           . "$IDF_PATH/export.sh" >/dev/null
           cd firmware
-          # 每次从 sdkconfig.defaults 重新生成，避免缓存里残留旧配置。
+          # 每次都从 sdkconfig.defaults 重新生成，避免缓存里残留旧配置。
           rm -f sdkconfig sdkconfig.old
           idf.py set-target esp32s3
-          idf.py build 2>&1 | tee /tmp/build.log
-          # 记录版本信息，便于真机上核对烧录的是哪一次构建。
+          # 版本号写进固件：真机 Web 后台的 fw.version 就是这一串。
+          idf.py -DAPP_PROJECT_VER="${{ steps.ver.outputs.version }}" build \
+            2>&1 | tee /tmp/build.log
           idf.py size > /tmp/size.txt || true
           idf.py size-components > /tmp/size-components.txt || true
 
-      - name: Collect artifacts
+      - name: 收集产物
         shell: bash
         run: |
           set -euo pipefail
@@ -110,8 +140,7 @@ jobs:
           cp "$APP_NAME.bin" "$out"/ || cp *.bin "$out"/
           cp flasher_args.json "$out"/ 2>/dev/null || true
           cd ../..
-          # 合并成单文件 factory 镜像（0x0 起，含 bootloader/分区表/boot_app0/app），
-          # 适合 ESP Web Tools 与 esptool 单文件烧录。
+          # 合并成单文件 factory 镜像（0x0 起），16 MB 分区表必须整片填满。
           . "$IDF_PATH/export.sh" >/dev/null
           python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
             --chip esp32s3 merge_bin --fill-flash-size 16MB \
@@ -124,65 +153,74 @@ jobs:
                  0x8000 firmware/build/partition_table/partition-table.bin \
                  0xf000 firmware/build/ota_data_initial.bin \
                  0x20000 firmware/build/"$APP_NAME".bin
-          # OTA 镜像：只含应用分区，供 /ota 与 app_update 使用。
+          # 只含应用分区，供将来的 OTA 通道；当前固件没有上传接口。
           cp firmware/build/"$APP_NAME".bin "dist/nodeinspector-ota.bin"
-          git -C . rev-parse --short HEAD > dist/build-rev.txt
+          {
+            echo "version=${{ steps.ver.outputs.version }}"
+            echo "tag=${{ inputs.version }}"
+            echo "commit=$(git rev-parse --short HEAD)"
+            echo "idf=${{ env.IDF_VER }}"
+          } > dist/build-info.txt
           cp /tmp/build.log /tmp/size.txt /tmp/size-components.txt dist/ 2>/dev/null || true
           ls -lh dist
 
-      - name: Upload firmware artifacts
+      - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
-          name: firmware-esp32s3-${{ github.sha }}
+          name: 固件-esp32s3-${{ steps.ver.outputs.version }}
           path: dist/
-          retention-days: 30
+          retention-days: 90
 
   # ---------------------------------------------------------------------
-  # 发布：手动触发时填了 release_tag 才创建 Release
+  # 三、发布：把构建产物发到 Releases，tag 就是你填的版本号。
   # ---------------------------------------------------------------------
   release:
-    name: publish release
+    name: 发布到 Releases
     needs: build
-    if: inputs.release_tag != ''
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: 拉取代码
+        uses: actions/checkout@v4
 
-      - name: Download artifacts
+      - name: 下载构建产物
         uses: actions/download-artifact@v4
         with:
-          name: firmware-esp32s3-${{ github.sha }}
+          name: 固件-esp32s3-${{ needs.build.outputs.version }}
           path: dist
 
-      - name: Create release
+      - name: 创建 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag }}
-          name: Node Inspector ${{ inputs.release_tag }}
+          tag_name: ${{ inputs.version }}
+          name: Node Inspector ${{ inputs.version }}
           generate_release_notes: true
           body: |
-            ESP32-S3-R8N16 (16 MB flash / 8 MB octal PSRAM) 固件。
+            版本 **${{ inputs.version }}**，ESP32-S3-R8N16（16 MB flash / 8 MB octal PSRAM）。
 
-            **首次烧录（USB）**
+            **首次烧录 / 整片重烧（USB）**
             ```sh
             esptool.py --chip esp32s3 -p <PORT> -b 460800 \
               write_flash 0x0 nodeinspector-factory-16MB.bin
             ```
-            或按 flash_args 分片烧录（bootloader 0x0 / 分区表 0x8000 /
-            ota_data 0xf000 / 应用 0x20000），详见 `flasher_args.json`。
+            或按 `flasher_args.json` 分片烧录
+            （bootloader 0x0 / 分区表 0x8000 / ota_data 0xf000 / 应用 0x20000）。
 
-            **升级（重烧）**
-            当前版本固件**没有** Web 后台 OTA 上传接口，升级仍需 USB 重烧
-            `nodeinspector-factory-16MB.bin`（会保留一遍 NVS 之外的设置，
-            节点表与历史在 `storage` 分区，重烧 factory 镜像会清空）。
-            `nodeinspector-ota.bin` 只含应用分区，留给以后接入的 OTA 通道，
-            现在不能直接上传到设备。
+            > 重烧 factory 镜像会覆盖 `nvs`（Wi-Fi、后台密码、数据源、云端设置）
+            > 和 `storage`（节点表、检测历史、同步队列）。只想换固件、保留数据：
+            > ```sh
+            > esptool.py --chip esp32s3 -p <PORT> -b 460800 \
+            >   write_flash 0x20000 nodeinspector.bin
+            > ```
 
-            详细步骤见仓库 `docs/testing/gha-build.md`。
+            **关于 OTA**
+            当前固件没有 Web 后台 OTA 上传接口，`nodeinspector-ota.bin`
+            仅含应用分区，为将来接入的 OTA 通道预留，不能直接上传到设备。
+
+            构建信息见 `build-info.txt`，详细步骤见仓库 `docs/testing/gha-build.md`。
           files: |
             dist/nodeinspector-factory-16MB.bin
             dist/nodeinspector-ota.bin
             dist/*.bin
             dist/flasher_args.json
-            dist/build-rev.txt
+            dist/build-info.txt
           fail_on_unmatched_files: false
