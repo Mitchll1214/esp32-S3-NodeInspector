@@ -44,7 +44,7 @@ static const char *TAG = "ni_fetch";
 
 /* One fetch at a time, low priority: detection (stage 3) outranks collection. */
 #define NI_FETCH_TASK_PRIO 3
-#define NI_FETCH_TASK_STACK 8192
+#define NI_FETCH_TASK_STACK 10240
 /* Scheduler wake-up. Sources are minutes apart, so a 2 s tick is cheap and
  * keeps "fetch now" responsive. */
 #define NI_FETCH_TICK_MS 2000
@@ -62,6 +62,26 @@ static uint32_t s_runs;
 static uint32_t s_runs_failed;
 static volatile uint32_t s_last_ms;
 static char s_last_state[24] = "idle";
+
+/* Source-table scratch, one row array for the whole task (both call sites run
+ * in the fetch task only). ~8.7 KB on the 10 KB task stack would overflow it,
+ * so the rows live in PSRAM instead, allocated once on first use. */
+static ni_source_t *s_rows;
+
+static ni_source_t *fetch_rows(void)
+{
+    if (s_rows == NULL) {
+        s_rows = heap_caps_malloc((size_t)NI_MAX_SOURCES * sizeof(ni_source_t),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_rows == NULL) {
+            s_rows = malloc((size_t)NI_MAX_SOURCES * sizeof(ni_source_t));
+        }
+        if (s_rows == NULL) {
+            ESP_LOGE(TAG, "no memory for the source table scratch");
+        }
+    }
+    return s_rows;
+}
 
 static uint32_t now_s(void)
 {
@@ -237,8 +257,8 @@ static ni_fetch_result_t fetch_once(const ni_source_t *src, ni_http_resp_t *resp
 /* Fetches the row at `idx` of the stored table and persists the outcome. */
 static void fetch_source(int idx)
 {
-    ni_source_t rows[NI_MAX_SOURCES];
-    const int n = ni_store_sources(rows, NI_MAX_SOURCES);
+    ni_source_t *rows = fetch_rows();
+    const int n = rows != NULL ? ni_store_sources(rows, NI_MAX_SOURCES) : 0;
     if (idx < 0 || idx >= n) {
         return;
     }
@@ -313,7 +333,6 @@ static void fetch_source(int idx)
 static void fetch_task(void *arg)
 {
     (void)arg;
-    ni_source_t rows[NI_MAX_SOURCES];
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(NI_FETCH_TICK_MS));
 
@@ -327,7 +346,8 @@ static void fetch_task(void *arg)
             continue;
         }
 
-        const int n = ni_store_sources(rows, NI_MAX_SOURCES);
+        ni_source_t *rows = fetch_rows();
+        const int n = rows != NULL ? ni_store_sources(rows, NI_MAX_SOURCES) : 0;
         if (n <= 0) {
             snprintf(s_last_state, sizeof(s_last_state), "no-sources");
             continue;

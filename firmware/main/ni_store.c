@@ -8,6 +8,7 @@
 #include "esp_littlefs.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 
 #include "nodeinsp/node.h"
 
@@ -25,6 +26,11 @@ static const char *TAG = "ni_store";
 #define SEEN_BUCKETS 4096
 #define SEEN_ARENA_MAX (512u * 1024u)
 
+/* Degraded capacities when PSRAM is unavailable: the tables still work in
+ * internal RAM at a reduced size instead of failing the boot. */
+#define NI_NODES_FALLBACK 256
+#define NI_SEEN_FALLBACK 512
+
 typedef struct {
     uint32_t fp;
     uint32_t uri_off; /* into s_seen_arena */
@@ -34,17 +40,22 @@ typedef struct {
 static bool s_mounted;
 static uint32_t s_save_errors;
 
-static ni_source_t s_sources[NI_MAX_SOURCES];
+/* Table storage. The big tables (nodes 4096 x ~40 B, seen ring 8192 rows,
+ * bucket index) live in PSRAM, allocated at init. On allocation failure the
+ * layer degrades to a small internal-RAM table instead of dying. */
+static ni_source_t *s_sources;   /* NI_MAX_SOURCES rows */
 static int s_source_n;
 
-static ni_known_node_t s_nodes[NI_STORE_MAX_NODES];
+static ni_known_node_t *s_nodes; /* s_node_cap rows (PSRAM preferred) */
+static int s_node_cap;           /* allocated capacity, <= NI_STORE_MAX_NODES */
 static int s_node_n;
 
 /* Ring of seen fingerprints. `head` is the oldest row once the ring is full. */
-static seen_row_t s_seen[NI_STORE_SEEN_CAP];
+static seen_row_t *s_seen;       /* s_seen_cap rows */
+static int s_seen_cap;           /* <= NI_STORE_SEEN_CAP */
 static int s_seen_n;
 static int s_seen_head;
-static int16_t s_seen_bucket[SEEN_BUCKETS];
+static int16_t *s_seen_bucket;   /* SEEN_BUCKETS entries */
 
 /* URIs live back to back in PSRAM; the arena only grows until the cap, after
  * which a full ring is compacted (dead URIs dropped) before growing again. */
@@ -52,29 +63,65 @@ static char *s_seen_arena;
 static size_t s_seen_arena_used;
 static size_t s_seen_arena_cap;
 
-static ni_progress_t s_progress[NI_MAX_SOURCES];
+static ni_progress_t *s_progress; /* NI_MAX_SOURCES rows */
 static int s_progress_n;
+
+/* Staging copy for ni_store_sources_replace(): validated as a whole before
+ * the live table is touched, so a rejected post never half-updates it. */
+static ni_source_t *s_src_staging; /* NI_MAX_SOURCES rows */
 
 static bool s_dirty_sources;
 static bool s_dirty_nodes;
 static bool s_dirty_seen;
 static bool s_dirty_progress;
 
-static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+/* Mutation generations: a flush snapshots the table, encodes it, then writes
+ * the file. The dirty flag may only be cleared if nobody mutated the table in
+ * between — the generation counter tells that without holding the lock across
+ * the (slow) flash write. */
+static uint32_t s_gen_sources;
+static uint32_t s_gen_nodes;
+static uint32_t s_gen_seen;
+static uint32_t s_gen_progress;
 
-/* Table lock. The web server task edits `sources` while the collector task
- * (from p2_fetch on) reads it and bumps `progress`; `seen` is written by the
- * collector and read by the web UI. The critical sections guard only RAM
- * index/flag updates — no malloc, file I/O or logging inside — so they stay
- * short. Functions that write files take the lock only to copy the rows out. */
-static inline void store_lock(void)
+/* Table mutex. Every RAM access to the tables (sources / nodes / seen /
+ * progress, including the URI arena) runs under this lock. It is a FreeRTOS
+ * mutex, not a critical section, because the guarded code may realloc the
+ * arena and copies up to a few hundred KB (PSRAM bandwidth, ~4 ms worst
+ * case) — preemption must stay possible while that runs. */
+static SemaphoreHandle_t s_tbl_mux;
+
+/* Flush mutex. ni_store_flush() can be called from the web task (STOP) and
+ * the fetch task (periodic) at the same time; both would write the same
+ * write.tmp and corrupt it. This mutex serialises whole flushes. */
+static SemaphoreHandle_t s_flush_mux;
+
+static void tbl_lock(void)
 {
-    taskENTER_CRITICAL(&s_mux);
+    if (s_tbl_mux != NULL) {
+        xSemaphoreTake(s_tbl_mux, portMAX_DELAY);
+    }
 }
 
-static inline void store_unlock(void)
+static void tbl_unlock(void)
 {
-    taskEXIT_CRITICAL(&s_mux);
+    if (s_tbl_mux != NULL) {
+        xSemaphoreGive(s_tbl_mux);
+    }
+}
+
+static void flush_lock(void)
+{
+    if (s_flush_mux != NULL) {
+        xSemaphoreTake(s_flush_mux, portMAX_DELAY);
+    }
+}
+
+static void flush_unlock(void)
+{
+    if (s_flush_mux != NULL) {
+        xSemaphoreGive(s_flush_mux);
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -230,12 +277,15 @@ static unsigned seen_bucket_of(uint32_t fp)
 
 static int seen_find(uint32_t fp)
 {
-    const int16_t hint = s_seen_bucket[seen_bucket_of(fp)];
-    if (hint >= 0 && hint < s_seen_n && s_seen[hint].fp == fp) {
-        return hint;
+    if (s_seen_bucket != NULL) {
+        const int16_t hint = s_seen_bucket[seen_bucket_of(fp)];
+        if (hint >= 0 && hint < s_seen_n && s_seen[hint].fp == fp) {
+            return hint;
+        }
     }
-    /* Bucket collision or stale hint: the ring holds at most NI_STORE_SEEN_CAP
-     * rows, so one bounded scan finds the row (or proves absence). */
+    /* Bucket collision, stale hint or no bucket index (degraded mode): the
+     * ring holds at most s_seen_cap rows, so one bounded scan finds the row
+     * (or proves absence). */
     for (int i = 0; i < s_seen_n; i++) {
         if (s_seen[i].fp == fp) {
             return i;
@@ -246,6 +296,9 @@ static int seen_find(uint32_t fp)
 
 static void seen_rebuild(void)
 {
+    if (s_seen_bucket == NULL) {
+        return; /* degraded: no bucket index, linear lookups only */
+    }
     for (int i = 0; i < SEEN_BUCKETS; i++) {
         s_seen_bucket[i] = -1;
     }
@@ -315,33 +368,32 @@ bool ni_store_seen_has(uint32_t fingerprint)
     if (fingerprint == 0) {
         return false;
     }
-    store_lock();
+    tbl_lock();
     const bool found = seen_find(fingerprint) >= 0;
-    store_unlock();
+    tbl_unlock();
     return found;
 }
 
 void ni_store_seen_add(uint32_t fingerprint, const char *uri, size_t uri_len)
 {
-    if (fingerprint == 0) {
+    if (fingerprint == 0 || s_seen_cap == 0) {
         return;
     }
-    store_lock();
+    tbl_lock();
     if (seen_find(fingerprint) >= 0) {
-        store_unlock();
+        tbl_unlock();
         return;
     }
     int slot;
-    if (s_seen_n < (int)NI_STORE_SEEN_CAP) {
+    if (s_seen_n < s_seen_cap) {
         slot = s_seen_n++;
     } else {
         slot = s_seen_head;
-        s_seen_head = (s_seen_head + 1) % (int)NI_STORE_SEEN_CAP;
+        s_seen_head = (s_seen_head + 1) % s_seen_cap;
     }
-    store_unlock();
-    /* The arena may reallocate, so it is handled outside the critical section;
-     * a concurrent insert of the same fingerprint would have to wait for
-     * s_mux anyway, and each writer owns its own slot. */
+    /* The whole insert, arena growth included, runs under the mutex: the
+     * arena may realloc, so no other task may hold an offset into it while
+     * this runs. The mutex (not a critical section) makes that legal. */
     s_seen[slot].fp = fingerprint;
     s_seen[slot].uri_off = 0;
     s_seen[slot].uri_len = 0;
@@ -351,31 +403,33 @@ void ni_store_seen_add(uint32_t fingerprint, const char *uri, size_t uri_len)
         s_seen[slot].uri_len = (uint16_t)uri_len;
         s_seen_arena_used += uri_len;
     }
-    store_lock();
-    const unsigned b = seen_bucket_of(fingerprint);
-    if (s_seen_bucket[b] < 0) {
-        s_seen_bucket[b] = (int16_t)slot;
+    if (s_seen_bucket != NULL) {
+        const unsigned b = seen_bucket_of(fingerprint);
+        if (s_seen_bucket[b] < 0) {
+            s_seen_bucket[b] = (int16_t)slot;
+        }
     }
     s_dirty_seen = true;
-    store_unlock();
+    s_gen_seen++;
+    tbl_unlock();
 }
 
 bool ni_store_seen_uri(uint32_t fingerprint, char *out, size_t cap, size_t *out_len)
 {
-    store_lock();
+    tbl_lock();
     const int idx = seen_find(fingerprint);
     if (idx < 0 || s_seen[idx].uri_len == 0 || out == NULL) {
-        store_unlock();
+        tbl_unlock();
         return false;
     }
     const size_t n = s_seen[idx].uri_len;
     const uint32_t off = s_seen[idx].uri_off;
     if (n + 1 > cap) {
-        store_unlock();
+        tbl_unlock();
         return false;
     }
     memcpy(out, s_seen_arena + off, n);
-    store_unlock();
+    tbl_unlock();
     out[n] = '\0';
     if (out_len) {
         *out_len = n;
@@ -387,69 +441,112 @@ bool ni_store_seen_uri(uint32_t fingerprint, char *out, size_t cap, size_t *out_
 /* flush                                                                      */
 /* ------------------------------------------------------------------------- */
 
-static bool flush_sources(void)
+/* Encode a table into a malloc'd buffer under the table lock, then write it
+ * to flash with the lock released — a flush never holds the mutex across
+ * file I/O. Returns the buffer (caller frees) and its length via *out_len,
+ * or NULL when nothing was dirty at snapshot time / allocation failed.
+ * *gen_out receives the table's generation at snapshot time; the caller only
+ * clears the dirty flag when the generation still matches after the write. */
+static bool flush_sources(uint32_t *gen_out)
 {
     const size_t cap = (size_t)NI_MAX_SOURCES * (NI_CACHE_LINE_MAX + 8u) + 64u;
     char *buf = malloc(cap);
     if (buf == NULL) {
         return false;
     }
-    const int h = ni_cache_header(buf, cap, NI_CACHE_TAG_SOURCES, NULL);
     size_t off = 0;
-    bool ok = h > 0;
-    if (ok) {
-        off = (size_t)h;
-        buf[off++] = '\n';
-        for (int i = 0; i < s_source_n && ok; i++) {
-            const int wrote = ni_source_encode(&s_sources[i], buf + off, cap - off);
-            if (wrote < 0 || off + (size_t)wrote + 2 > cap) {
-                ok = false;
-                break;
-            }
-            off += (size_t)wrote;
+    bool dirty = false;
+    bool ok = false;
+    tbl_lock();
+    dirty = s_dirty_sources;
+    if (dirty) {
+        const int h = ni_cache_header(buf, cap, NI_CACHE_TAG_SOURCES, NULL);
+        ok = h > 0;
+        if (ok) {
+            off = (size_t)h;
             buf[off++] = '\n';
+            for (int i = 0; i < s_source_n && ok; i++) {
+                const int wrote = ni_source_encode(&s_sources[i], buf + off, cap - off);
+                if (wrote < 0 || off + (size_t)wrote + 2 > cap) {
+                    ok = false;
+                    break;
+                }
+                off += (size_t)wrote;
+                buf[off++] = '\n';
+            }
+        }
+        if (gen_out != NULL) {
+            *gen_out = s_gen_sources;
         }
     }
-    if (ok && write_atomic(NI_PATH_SOURCES, buf, off)) {
-        s_dirty_sources = false;
+    tbl_unlock();
+    bool wrote_ok = false;
+    if (!dirty) {
+        wrote_ok = true; /* nothing to do is not a failure */
+    } else if (ok && write_atomic(NI_PATH_SOURCES, buf, off)) {
+        wrote_ok = true;
     }
     free(buf);
-    return ok;
+    return wrote_ok;
 }
 
-static bool flush_nodes(void)
+static bool flush_nodes(uint32_t *gen_out)
 {
-    const size_t cap = (size_t)s_node_n * (NI_CACHE_LINE_MAX + 8u) + 64u;
+    tbl_lock();
+    const int n = s_node_n;
+    const uint32_t gen = s_gen_nodes;
+    const bool dirty = s_dirty_nodes;
+    tbl_unlock();
+    if (!dirty) {
+        return true; /* nothing to do is not a failure */
+    }
+    const size_t cap = (size_t)n * (NI_CACHE_LINE_MAX + 8u) + 64u;
     char *buf = malloc(cap);
     if (buf == NULL) {
         return false;
     }
-    const int h = ni_cache_header(buf, cap, NI_CACHE_TAG_NODES, NULL);
     size_t off = 0;
-    bool ok = h > 0;
-    if (ok) {
-        off = (size_t)h;
-        buf[off++] = '\n';
-        for (int i = 0; i < s_node_n && ok; i++) {
-            const int wrote = ni_known_node_encode(&s_nodes[i], buf + off, cap - off);
-            if (wrote < 0 || off + (size_t)wrote + 2 > cap) {
-                ok = false;
-                break;
-            }
-            off += (size_t)wrote;
+    bool ok = false;
+    tbl_lock();
+    if (s_dirty_nodes && s_node_n == n) {
+        const int h = ni_cache_header(buf, cap, NI_CACHE_TAG_NODES, NULL);
+        ok = h > 0;
+        if (ok) {
+            off = (size_t)h;
             buf[off++] = '\n';
+            for (int i = 0; i < n && ok; i++) {
+                const int wrote = ni_known_node_encode(&s_nodes[i], buf + off, cap - off);
+                if (wrote < 0 || off + (size_t)wrote + 2 > cap) {
+                    ok = false;
+                    break;
+                }
+                off += (size_t)wrote;
+                buf[off++] = '\n';
+            }
         }
     }
-    if (ok && write_atomic(NI_PATH_NODES, buf, off)) {
-        s_dirty_nodes = false;
+    tbl_unlock();
+    if (ok && write_atomic(NI_PATH_NODES, buf, off) && gen_out != NULL) {
+        *gen_out = gen;
     }
     free(buf);
-    return ok;
+    return true; /* failure to snapshot is retried on the next flush */
 }
 
-static bool flush_seen(void)
+static bool flush_seen(uint32_t *gen_out)
 {
-    /* Streamed line by line: one line of RAM regardless of table size. */
+    tbl_lock();
+    const bool dirty = s_dirty_seen;
+    const uint32_t gen = s_gen_seen;
+    const int n = s_seen_n;
+    tbl_unlock();
+    if (!dirty) {
+        return true;
+    }
+    /* Streamed line by line: one line of RAM regardless of table size. The
+     * lock is taken per line: a flush must not block the collector for the
+     * whole flash write. Rows appended during the flush are picked up by the
+     * next one (the generation check keeps the dirty flag set). */
     FILE *f = fopen(NI_PATH_TMP, "wb");
     if (f == NULL) {
         return false;
@@ -460,13 +557,26 @@ static bool flush_seen(void)
     if (h < 0 || fprintf(f, "%s\n", line) < 0) {
         ok = false;
     }
-    for (int i = 0; i < s_seen_n && ok; i++) {
+    for (int i = 0; i < n && ok; i++) {
+        tbl_lock();
+        if (i >= s_seen_n) { /* rows never removed mid-run, but stay safe */
+            tbl_unlock();
+            break;
+        }
         const seen_row_t *r = &s_seen[i];
-        if (r->fp == 0) {
+        uint32_t fp = r->fp;
+        uint16_t uri_len = r->uri_len;
+        char uri_local[NI_CACHE_LINE_MAX];
+        const char *uri = NULL;
+        if (r->fp != 0 && r->uri_len > 0 && r->uri_len < sizeof(uri_local)) {
+            memcpy(uri_local, s_seen_arena + r->uri_off, r->uri_len);
+            uri = uri_local;
+        }
+        tbl_unlock();
+        if (fp == 0) {
             continue;
         }
-        const char *uri = r->uri_len ? s_seen_arena + r->uri_off : NULL;
-        if (ni_seen_encode(r->fp, uri, r->uri_len, line, sizeof(line)) < 0) {
+        if (ni_seen_encode(fp, uri, uri_len, line, sizeof(line)) < 0) {
             continue; /* cannot happen for a stored row (checked on insert) */
         }
         if (fprintf(f, "%s\n", line) < 0) {
@@ -479,60 +589,111 @@ static bool flush_seen(void)
     if (fclose(f) != 0) {
         ok = false;
     }
-    if (ok && rename(NI_PATH_TMP, NI_PATH_SEEN) == 0) {
-        s_dirty_seen = false;
+    if (ok && rename(NI_PATH_TMP, NI_PATH_SEEN) == 0 && gen_out != NULL) {
+        *gen_out = gen;
         return true;
     }
     remove(NI_PATH_TMP);
     return false;
 }
 
-static bool flush_progress(void)
+static bool flush_progress(uint32_t *gen_out)
 {
     const size_t cap = (size_t)NI_MAX_SOURCES * 96u + 64u;
     char *buf = malloc(cap);
     if (buf == NULL) {
         return false;
     }
-    const int h = ni_cache_header(buf, cap, NI_CACHE_TAG_PROGRESS, NULL);
     size_t off = 0;
-    bool ok = h > 0;
-    if (ok) {
-        off = (size_t)h;
-        buf[off++] = '\n';
-        for (int i = 0; i < s_progress_n && ok; i++) {
-            const int wrote = ni_progress_encode(&s_progress[i], buf + off, cap - off);
-            if (wrote < 0) {
-                ok = false;
-                break;
-            }
-            off += (size_t)wrote;
+    bool dirty = false;
+    bool ok = false;
+    tbl_lock();
+    dirty = s_dirty_progress;
+    if (dirty) {
+        const int h = ni_cache_header(buf, cap, NI_CACHE_TAG_PROGRESS, NULL);
+        ok = h > 0;
+        if (ok) {
+            off = (size_t)h;
             buf[off++] = '\n';
+            for (int i = 0; i < s_progress_n && ok; i++) {
+                const int wrote = ni_progress_encode(&s_progress[i], buf + off, cap - off);
+                if (wrote < 0) {
+                    ok = false;
+                    break;
+                }
+                off += (size_t)wrote;
+                buf[off++] = '\n';
+            }
+        }
+        if (gen_out != NULL) {
+            *gen_out = s_gen_progress;
         }
     }
-    if (ok && write_atomic(NI_PATH_PROGRESS, buf, off)) {
-        s_dirty_progress = false;
+    tbl_unlock();
+    bool wrote_ok = false;
+    if (!dirty) {
+        wrote_ok = true; /* nothing to do is not a failure */
+    } else if (ok && write_atomic(NI_PATH_PROGRESS, buf, off)) {
+        wrote_ok = true;
     }
     free(buf);
-    return ok;
+    return wrote_ok;
 }
 
 bool ni_store_flush(void)
 {
-    if (!s_mounted) {
+    if (!s_mounted || s_flush_mux == NULL) {
         /* Nothing to write to. Dirty flags stay set so a flush after a future
          * mount still persists the rows. */
         return true;
     }
+    flush_lock();
     bool ok = true;
-    if (s_dirty_sources) ok &= flush_sources();
-    if (s_dirty_nodes) ok &= flush_nodes();
-    if (s_dirty_seen) ok &= flush_seen();
-    if (s_dirty_progress) ok &= flush_progress();
+    if (s_dirty_sources) {
+        uint32_t gen = 0;
+        const bool wrote = flush_sources(&gen);
+        tbl_lock();
+        if (wrote && s_gen_sources == gen) {
+            s_dirty_sources = false;
+        }
+        tbl_unlock();
+        ok &= wrote;
+    }
+    if (s_dirty_nodes) {
+        uint32_t gen = 0;
+        const bool wrote = flush_nodes(&gen);
+        tbl_lock();
+        if (wrote && s_gen_nodes == gen) {
+            s_dirty_nodes = false;
+        }
+        tbl_unlock();
+        ok &= wrote;
+    }
+    if (s_dirty_seen) {
+        uint32_t gen = 0;
+        const bool wrote = flush_seen(&gen);
+        tbl_lock();
+        if (wrote && s_gen_seen == gen) {
+            s_dirty_seen = false;
+        }
+        tbl_unlock();
+        ok &= wrote;
+    }
+    if (s_dirty_progress) {
+        uint32_t gen = 0;
+        const bool wrote = flush_progress(&gen);
+        tbl_lock();
+        if (wrote && s_gen_progress == gen) {
+            s_dirty_progress = false;
+        }
+        tbl_unlock();
+        ok &= wrote;
+    }
     if (!ok) {
         s_save_errors++;
         ESP_LOGW(TAG, "flush failed (errors %lu)", (unsigned long)s_save_errors);
     }
+    flush_unlock();
     return ok;
 }
 
@@ -544,7 +705,8 @@ static bool load_source_row(void *ud, const char *line, size_t len)
 {
     int *n = (int *)ud;
     ni_source_t s;
-    if (*n >= NI_MAX_SOURCES || !ni_source_decode(line, len, &s)) {
+    if (s_sources == NULL || *n >= NI_MAX_SOURCES ||
+        !ni_source_decode(line, len, &s)) {
         return true; /* skip a corrupt row, keep the rest of the file */
     }
     s_sources[(*n)++] = s;
@@ -555,7 +717,8 @@ static bool load_node_row(void *ud, const char *line, size_t len)
 {
     int *n = (int *)ud;
     ni_known_node_t k;
-    if (*n >= (int)NI_STORE_MAX_NODES || !ni_known_node_decode(line, len, &k)) {
+    if (s_nodes == NULL || *n >= s_node_cap ||
+        !ni_known_node_decode(line, len, &k)) {
         return true;
     }
     s_nodes[(*n)++] = k;
@@ -565,7 +728,9 @@ static bool load_node_row(void *ud, const char *line, size_t len)
 static bool load_seen_row(void *ud, const char *line, size_t len)
 {
     (void)ud;
-    if (s_seen_n >= (int)NI_STORE_SEEN_CAP) {
+    /* s_seen_bucket may be NULL (degraded mode): rows still load, lookups
+     * just fall back to the linear scan inside seen_find(). */
+    if (s_seen == NULL || s_seen_n >= s_seen_cap) {
         return true;
     }
     char buf[NI_CACHE_LINE_MAX];
@@ -632,8 +797,75 @@ void ni_store_init(void)
     s_seen_arena_cap = 0;
     s_save_errors = 0;
     s_dirty_sources = s_dirty_nodes = s_dirty_seen = s_dirty_progress = false;
-    for (int i = 0; i < SEEN_BUCKETS; i++) {
-        s_seen_bucket[i] = -1;
+    s_gen_sources = s_gen_nodes = s_gen_seen = s_gen_progress = 0;
+    s_node_cap = 0;
+    s_seen_cap = 0;
+
+    s_tbl_mux = xSemaphoreCreateMutex();
+    s_flush_mux = xSemaphoreCreateMutex();
+    if (s_tbl_mux == NULL || s_flush_mux == NULL) {
+        ESP_LOGE(TAG, "cannot create store mutexes; tables disabled");
+        return;
+    }
+
+    /* Allocate the tables. The small fixed ones (sources / progress /
+     * staging, 16 rows each) fall back to internal RAM on PSRAM failure;
+     * the two big ones (nodes, seen ring) degrade to a smaller capacity
+     * instead of failing the boot: the device boots, fetches and checks,
+     * and the web UI reports the reduced capacity. */
+    s_sources = heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_source_t),
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_sources == NULL) {
+        s_sources = calloc(NI_MAX_SOURCES, sizeof(ni_source_t));
+    }
+    s_progress = heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_progress_t),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_progress == NULL) {
+        s_progress = calloc(NI_MAX_SOURCES, sizeof(ni_progress_t));
+    }
+    s_src_staging = heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_source_t),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_src_staging == NULL) {
+        s_src_staging = calloc(NI_MAX_SOURCES, sizeof(ni_source_t));
+    }
+
+    s_nodes = heap_caps_calloc(NI_STORE_MAX_NODES, sizeof(ni_known_node_t),
+                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_nodes != NULL) {
+        s_node_cap = NI_STORE_MAX_NODES;
+    } else {
+        s_nodes = calloc(NI_NODES_FALLBACK, sizeof(ni_known_node_t));
+        if (s_nodes != NULL) {
+            s_node_cap = NI_NODES_FALLBACK;
+        }
+        ESP_LOGW(TAG, "nodes table degraded: %d rows (%s)",
+                 s_node_cap, s_node_cap ? "internal RAM" : "disabled");
+    }
+
+    s_seen = heap_caps_calloc(NI_STORE_SEEN_CAP, sizeof(seen_row_t),
+                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    int seen_cap = NI_STORE_SEEN_CAP;
+    if (s_seen == NULL) {
+        s_seen = calloc(NI_SEEN_FALLBACK, sizeof(seen_row_t));
+        seen_cap = s_seen != NULL ? NI_SEEN_FALLBACK : 0;
+        ESP_LOGW(TAG, "seen ring degraded: %d rows (%s)",
+                 seen_cap, seen_cap ? "internal RAM" : "disabled");
+    }
+    s_seen_cap = seen_cap;
+
+    s_seen_bucket = heap_caps_calloc(SEEN_BUCKETS, sizeof(int16_t),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_seen_bucket == NULL) {
+        s_seen_bucket = calloc(SEEN_BUCKETS, sizeof(int16_t));
+    }
+    if (s_seen_bucket == NULL) {
+        /* No bucket index: seen_find() degrades to the linear scan. */
+        ESP_LOGW(TAG, "seen buckets unavailable: linear lookup only");
+    }
+    if (s_seen_bucket != NULL) {
+        for (int i = 0; i < SEEN_BUCKETS; i++) {
+            s_seen_bucket[i] = -1;
+        }
     }
 
     esp_vfs_littlefs_conf_t conf = {
@@ -657,10 +889,10 @@ void ni_store_init(void)
     load_table(NI_PATH_SOURCES, NI_CACHE_TAG_SOURCES, NI_MAX_SOURCES,
                load_source_row, &s_source_n, &rows);
     rows = 0;
-    load_table(NI_PATH_NODES, NI_CACHE_TAG_NODES, (int)NI_STORE_MAX_NODES,
+    load_table(NI_PATH_NODES, NI_CACHE_TAG_NODES, s_node_cap,
                load_node_row, &s_node_n, &rows);
     rows = 0;
-    load_table(NI_PATH_SEEN, NI_CACHE_TAG_SEEN, (int)NI_STORE_SEEN_CAP,
+    load_table(NI_PATH_SEEN, NI_CACHE_TAG_SEEN, s_seen_cap,
                load_seen_row, NULL, &rows);
     seen_rebuild();
     rows = 0;
@@ -669,9 +901,9 @@ void ni_store_init(void)
 
     ni_store_info_t info;
     ni_store_info(&info);
-    ESP_LOGI(TAG, "mounted %u/%u bytes: %d sources, %d nodes, %d seen, %d progress",
+    ESP_LOGI(TAG, "mounted %u/%u bytes: %d sources, %d/%d nodes, %d/%d seen, %d progress",
              (unsigned)info.used_bytes, (unsigned)info.total_bytes, s_source_n,
-             s_node_n, s_seen_n, s_progress_n);
+             s_node_n, s_node_cap, s_seen_n, s_seen_cap, s_progress_n);
 }
 
 bool ni_store_ready(void)
@@ -721,24 +953,26 @@ static int src_cmp(const void *a, const void *b)
 
 int ni_store_sources(ni_source_t *out, int max)
 {
-    if (out == NULL || max <= 0) {
+    if (out == NULL || max <= 0 || s_sources == NULL || s_src_staging == NULL) {
         return 0;
     }
-    ni_source_t tmp[NI_MAX_SOURCES];
+    tbl_lock();
     const int n = s_source_n < NI_MAX_SOURCES ? s_source_n : NI_MAX_SOURCES;
-    memcpy(tmp, s_sources, (size_t)n * sizeof(tmp[0]));
-    /* Insertion sort: at most 16 rows, no heap needed on this path. */
+    memcpy(s_src_staging, s_sources, (size_t)n * sizeof(s_src_staging[0]));
+    /* Insertion sort: at most 16 rows, cheap enough to run under the lock,
+     * which keeps the shared staging buffer single-owner at all times. */
     for (int i = 1; i < n; i++) {
-        ni_source_t key = tmp[i];
+        ni_source_t key = s_src_staging[i];
         int j = i - 1;
-        while (j >= 0 && src_cmp(&tmp[j], &key) > 0) {
-            tmp[j + 1] = tmp[j];
+        while (j >= 0 && src_cmp(&s_src_staging[j], &key) > 0) {
+            s_src_staging[j + 1] = s_src_staging[j];
             j--;
         }
-        tmp[j + 1] = key;
+        s_src_staging[j + 1] = key;
     }
     const int count = n < max ? n : max;
-    memcpy(out, tmp, (size_t)count * sizeof(out[0]));
+    memcpy(out, s_src_staging, (size_t)count * sizeof(out[0]));
+    tbl_unlock();
     return count;
 }
 
@@ -750,55 +984,81 @@ int ni_store_sources_replace(const ni_source_t *srcs, int n)
     if (n < 0 || n > NI_MAX_SOURCES) {
         return -1;
     }
-    ni_source_t staged[NI_MAX_SOURCES];
-    for (int i = 0; i < n; i++) {
-        staged[i] = srcs[i];
-        if (staged[i].source_id == 0) {
-            return -1;
+    if (s_sources == NULL || s_src_staging == NULL) {
+        return -1;
+    }
+    tbl_lock();
+    /* Validate into the staging buffer first: a rejected post must never
+     * half-update the live table. The whole validate+swap runs under the
+     * lock so the staging buffer has one owner at a time. */
+    bool valid = true;
+    for (int i = 0; i < n && valid; i++) {
+        s_src_staging[i] = srcs[i];
+        if (s_src_staging[i].source_id == 0) {
+            valid = false;
+            break;
         }
-        ni_source_sanitize(&staged[i]);
+        ni_source_sanitize(&s_src_staging[i]);
         /* Ids are the primary key of sources.dat and progress.dat. */
         for (int j = 0; j < i; j++) {
-            if (staged[j].source_id == staged[i].source_id) {
-                return -1;
+            if (s_src_staging[j].source_id == s_src_staging[i].source_id) {
+                valid = false;
+                break;
             }
         }
     }
-    memcpy(s_sources, staged, (size_t)n * sizeof(s_sources[0]));
-    s_source_n = n;
-    s_dirty_sources = true;
-    return n;
+    if (valid) {
+        memcpy(s_sources, s_src_staging, (size_t)n * sizeof(s_sources[0]));
+        s_source_n = n;
+        s_dirty_sources = true;
+        s_gen_sources++;
+    }
+    tbl_unlock();
+    return valid ? n : -1;
 }
 
-const ni_source_t *ni_store_source_get(uint16_t id)
+bool ni_store_source_get(uint16_t id, ni_source_t *out)
 {
+    if (out == NULL || s_sources == NULL) {
+        return false;
+    }
+    tbl_lock();
     for (int i = 0; i < s_source_n; i++) {
         if (s_sources[i].source_id == id) {
-            return &s_sources[i];
+            *out = s_sources[i];
+            tbl_unlock();
+            return true;
         }
     }
-    return NULL;
+    tbl_unlock();
+    return false;
 }
 
 bool ni_store_source_update(uint16_t id, const ni_source_t *s)
 {
-    if (s == NULL) {
+    if (s == NULL || s_sources == NULL) {
         return false;
     }
+    tbl_lock();
     for (int i = 0; i < s_source_n; i++) {
         if (s_sources[i].source_id == id) {
             s_sources[i] = *s;
             s_sources[i].source_id = id; /* identity never changes on update */
             ni_source_sanitize(&s_sources[i]);
             s_dirty_sources = true;
+            s_gen_sources++;
+            tbl_unlock();
             return true;
         }
     }
+    tbl_unlock();
     return false;
 }
 
 uint16_t ni_store_source_next_id(void)
 {
+    tbl_lock();
+    uint16_t id = 0;
     for (uint32_t cand = 1; cand <= 0xFFFFu; cand++) {
         bool used = false;
         for (int i = 0; i < s_source_n; i++) {
@@ -808,10 +1068,12 @@ uint16_t ni_store_source_next_id(void)
             }
         }
         if (!used) {
-            return (uint16_t)cand;
+            id = (uint16_t)cand;
+            break;
         }
     }
-    return 0;
+    tbl_unlock();
+    return id;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -820,96 +1082,120 @@ uint16_t ni_store_source_next_id(void)
 
 bool ni_store_node_put(const ni_known_node_t *k)
 {
-    if (k == NULL || k->fingerprint == 0) {
+    if (k == NULL || k->fingerprint == 0 || s_nodes == NULL) {
         return false;
     }
+    tbl_lock();
     for (int i = 0; i < s_node_n; i++) {
         if (s_nodes[i].fingerprint == k->fingerprint) {
             s_nodes[i] = *k;
             s_dirty_nodes = true;
+            s_gen_nodes++;
+            tbl_unlock();
             return true;
         }
     }
-    if (s_node_n >= (int)NI_STORE_MAX_NODES) {
+    if (s_node_n >= s_node_cap) {
+        tbl_unlock();
         return false;
     }
     s_nodes[s_node_n++] = *k;
     s_dirty_nodes = true;
+    s_gen_nodes++;
+    tbl_unlock();
     return true;
 }
 
 bool ni_store_node_get(uint32_t fingerprint, ni_known_node_t *out)
 {
-    if (out == NULL || fingerprint == 0) {
+    if (out == NULL || fingerprint == 0 || s_nodes == NULL) {
         return false;
     }
+    tbl_lock();
     for (int i = 0; i < s_node_n; i++) {
         if (s_nodes[i].fingerprint == fingerprint) {
             *out = s_nodes[i];
+            tbl_unlock();
             return true;
         }
     }
+    tbl_unlock();
     return false;
 }
 
 int ni_store_nodes(ni_known_node_t *out, int max)
 {
-    if (out == NULL || max <= 0) {
+    if (out == NULL || max <= 0 || s_nodes == NULL) {
         return 0;
     }
+    tbl_lock();
     const int count = s_node_n < max ? s_node_n : max;
     memcpy(out, s_nodes, (size_t)count * sizeof(out[0]));
+    tbl_unlock();
     return count;
 }
 
 bool ni_store_node_del(uint32_t fingerprint)
 {
-    if (fingerprint == 0) {
+    if (fingerprint == 0 || s_nodes == NULL) {
         return false;
     }
+    tbl_lock();
     for (int i = 0; i < s_node_n; i++) {
         if (s_nodes[i].fingerprint == fingerprint) {
             memmove(&s_nodes[i], &s_nodes[i + 1],
                     (size_t)(s_node_n - i - 1) * sizeof(s_nodes[0]));
             s_node_n--;
             s_dirty_nodes = true;
+            s_gen_nodes++;
+            tbl_unlock();
             return true;
         }
     }
+    tbl_unlock();
     return false;
 }
 
 bool ni_store_progress_get(uint16_t source_id, ni_progress_t *out)
 {
-    if (out == NULL || source_id == 0) {
+    if (out == NULL || source_id == 0 || s_progress == NULL) {
         return false;
     }
+    tbl_lock();
     for (int i = 0; i < s_progress_n; i++) {
         if (s_progress[i].source_id == source_id) {
             *out = s_progress[i];
+            tbl_unlock();
             return true;
         }
     }
+    tbl_unlock();
     return false;
 }
 
 bool ni_store_progress_put(const ni_progress_t *p)
 {
-    if (p == NULL || p->source_id == 0) {
+    if (p == NULL || p->source_id == 0 || s_progress == NULL) {
         return false;
     }
+    tbl_lock();
     for (int i = 0; i < s_progress_n; i++) {
         if (s_progress[i].source_id == p->source_id) {
             s_progress[i] = *p;
             s_dirty_progress = true;
+            s_gen_progress++;
+            tbl_unlock();
             return true;
         }
     }
     if (s_progress_n >= NI_MAX_SOURCES) {
+        tbl_unlock();
         return false;
     }
     s_progress[s_progress_n++] = *p;
     s_dirty_progress = true;
+    s_gen_progress++;
+    tbl_unlock();
     return true;
 }
 
@@ -926,12 +1212,17 @@ uint32_t ni_store_node_count(void)
  * Counted with the same predicate the web UI uses, so the two never disagree. */
 uint32_t ni_store_node_count_valid(void)
 {
+    if (s_nodes == NULL) {
+        return 0;
+    }
+    tbl_lock();
     uint32_t n = 0;
     for (int i = 0; i < s_node_n; i++) {
         if (s_nodes[i].state == NI_CHECK_VALID) {
             n++;
         }
     }
+    tbl_unlock();
     return n;
 }
 

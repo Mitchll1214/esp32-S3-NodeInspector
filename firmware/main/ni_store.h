@@ -67,8 +67,9 @@ int ni_store_sources(ni_source_t *out, int max);
  * Returns the number stored, or -1 on invalid input / full table. */
 int ni_store_sources_replace(const ni_source_t *srcs, int n);
 
-/* Find by id; returns a pointer into the stored table or NULL. */
-const ni_source_t *ni_store_source_get(uint16_t id);
+/* Find by id and copy the row out. (The table lives in PSRAM behind a mutex,
+ * so handing out pointers into it is not safe; callers take a copy.) */
+bool ni_store_source_get(uint16_t id, ni_source_t *out);
 
 /* Find + update one source (status, etag, last_fetch, ...). Persists lazily
  * (flushed by ni_store_flush or after a batch of updates). */

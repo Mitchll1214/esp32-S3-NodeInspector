@@ -27,9 +27,9 @@
 
 static const char *TAG = "ni_cloud";
 
-/* Stack: one HTTP call plus a 24 KB body buffer, which lives in PSRAM/heap
- * not on the stack. 6 KB is enough for the http client's own frames. */
-#define NI_CLOUD_TASK_STACK 6144
+/* Stack: the task runs esp_http_client with mbedTLS on top of its own frames.
+ * 10 KB leaves headroom for TLS without pinning internal RAM unnecessarily. */
+#define NI_CLOUD_TASK_STACK 10240
 #define NI_CLOUD_TASK_PRIO 4
 /* Loop tick: how often the task wakes to look at the clock. Not a send rate:
  * sends are gated by the sync interval and by the backoff in the core. */

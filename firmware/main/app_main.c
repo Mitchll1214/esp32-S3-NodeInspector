@@ -78,7 +78,7 @@ void app_main(void)
      * performs no collection or checking until /api/control/start. */
     ni_state_post(NI_EV_BOOT_DONE);
 
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
+    /* app_main's 8 KB stack is pure overhead once every subsystem task is
+     * running: returning into a self-delete frees it back to the heap. */
+    vTaskDelete(NULL);
 }
