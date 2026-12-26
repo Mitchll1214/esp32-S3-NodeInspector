@@ -395,10 +395,13 @@ static bool cur_end(cur_t *c)
     return c->left == 0;
 }
 
-/* Appends "encoded-field" and the tab before it. Returns the new offset or -1. */
+/* Appends "\t<escaped value>". Returns the new offset, or -1 when it does not
+ * fit. Only the separator itself is written before the value, and the escape
+ * helper accounts for its own NUL, so the tab needs one byte and nothing more:
+ * requiring two here would reject the final, empty column of a row. */
 static int put_str(char *out, size_t cap, size_t o, const char *val)
 {
-    if (o + 1 >= cap) {
+    if (o >= cap) {
         return -1;
     }
     out[o++] = '\t';
@@ -409,16 +412,16 @@ static int put_str(char *out, size_t cap, size_t o, const char *val)
     return (int)(o + (size_t)n);
 }
 
+/* Formats "\t<v>" at `out + o`. Returns the new offset, or -1 when it does not
+ * fit. `snprintf` reports the length it *would* have written, so the check on
+ * `cap - o` is what guarantees the whole field landed. */
 static int put_u32(char *out, size_t cap, size_t o, uint32_t v)
 {
     const int n = snprintf(out + o, cap - o, "\t%lu", (unsigned long)v);
-    /* snprintf returns the length it *would* have written, not the bytes it
-     * did: advance by the written count, or every numeric column after the
-     * first one starts past the NUL terminator. */
     if (n < 0 || (size_t)n >= cap - o) {
         return -1;
     }
-    return (int)(o + strlen(out + o));
+    return (int)(o + (size_t)n);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -428,7 +431,7 @@ static int put_u32(char *out, size_t cap, size_t o, uint32_t v)
  *        batch_size status last_fetch last_modified content_hash http_status
  *        nodes_last etag error
  *        probe_verdict probe_http_status probe_latency_ms probe_at probe_reason
- *                                                                  (24 cols)
+ *                                                                  (23 cols)
  * The probe block is the last five columns: an older firmware wrote 19, so a
  * reader detects it by "columns still left" (see ni_source_decode). */
 
@@ -437,40 +440,41 @@ int ni_source_encode(const ni_source_t *s, char *out, size_t cap)
     if (s == NULL || out == NULL || cap == 0) {
         return -1;
     }
-    int o = snprintf(out, cap, "%u\t%u\t%u\t%u\t%u", (unsigned)s->source_id,
-                     s->enabled ? 1u : 0u, (unsigned)s->priority,
-                     (unsigned)s->type, (unsigned)s->parser);
-    if (o < 0 || (size_t)o >= cap) {
+    int pos = snprintf(out, cap, "%u\t%u\t%u\t%u\t%u", (unsigned)s->source_id,
+                       s->enabled ? 1u : 0u, (unsigned)s->priority,
+                       (unsigned)s->type, (unsigned)s->parser);
+    if (pos < 0 || (size_t)pos >= cap) {
         return -1;
     }
-    size_t pos = (size_t)o;
-    const char *strings[] = {s->name, s->url, s->etag, s->error};
+    int w;
     /* name, url come before the numeric block; etag/error after it. */
-    pos = (size_t)put_str(out, cap, pos, strings[0]);
-    if (pos == (size_t)-1) return -1;
-    pos = (size_t)put_str(out, cap, pos, strings[1]);
-    if (pos == (size_t)-1) return -1;
+    if ((w = put_str(out, cap, pos, s->name)) < 0) return -1;
+    pos = (size_t)w;
+    if ((w = put_str(out, cap, pos, s->url)) < 0) return -1;
+    pos = (size_t)w;
     const uint32_t nums[] = {s->fetch_interval_s, s->max_download, s->batch_size,
                              s->status, s->last_fetch, s->last_modified,
                              s->content_hash, s->http_status, s->nodes_last};
     for (size_t i = 0; i < sizeof(nums) / sizeof(nums[0]); i++) {
-        pos = (size_t)put_u32(out, cap, pos, nums[i]);
-        if (pos == (size_t)-1) return -1;
+        if ((w = put_u32(out, cap, pos, nums[i])) < 0) return -1;
+        pos = (size_t)w;
     }
-    pos = (size_t)put_str(out, cap, pos, s->etag);
-    if (pos == (size_t)-1) return -1;
-    pos = (size_t)put_str(out, cap, pos, s->error);
-    if (pos == (size_t)-1) return -1;
-    /* Probe block (ds_03). Optional on read so a row written by an older
-     * firmware still decodes: a missing block simply means "never probed". */
-    const uint32_t probe_nums[] = {s->probe_verdict, s->probe_http_status,
-                                   s->probe_latency_ms, s->probe_at};
+    if ((w = put_str(out, cap, pos, s->etag)) < 0) return -1;
+    pos = (size_t)w;
+    if ((w = put_str(out, cap, pos, s->error)) < 0) return -1;
+    pos = (size_t)w;
+    /* Probe block (ds_03): all five columns are written even when the source
+     * was never probed — omitting the block would shift every later column.
+     * Only the reader treats it as optional. */
+    const uint32_t probe_nums[] = {(uint32_t)s->probe_verdict,
+                                   (uint32_t)s->probe_http_status,
+                                   (uint32_t)s->probe_latency_ms, s->probe_at};
     for (size_t i = 0; i < sizeof(probe_nums) / sizeof(probe_nums[0]); i++) {
-        pos = (size_t)put_u32(out, cap, pos, probe_nums[i]);
-        if (pos == (size_t)-1) return -1;
+        if ((w = put_u32(out, cap, pos, probe_nums[i])) < 0) return -1;
+        pos = (size_t)w;
     }
-    pos = (size_t)put_str(out, cap, pos, s->probe_reason);
-    if (pos == (size_t)-1) return -1;
+    if ((w = put_str(out, cap, pos, s->probe_reason)) < 0) return -1;
+    pos = (size_t)w;
     return (int)pos;
 }
 
@@ -505,12 +509,11 @@ bool ni_source_decode(const char *line, size_t len, ni_source_t *out)
     if (!cur_str(&c, s.error, sizeof(s.error))) return false;
     /* Probe block (ds_03). This firmware writes five more columns after
      * `error`; a row written by an older one stops there (19 columns). The
-     * probe block is optional on read, which is why `tabs_left >= 4` below
-     * guards it instead of a hard column count. The
-     * block is detected by counting the separators still ahead: an old row has
-     * none, this one has five, and a truncated one is refused by `cur_end`
-     * below. Counting tabs (not bytes) matters because the last field of a row
-     * may be empty, which leaves zero bytes but still one column. */
+     * block is optional on read, so it is guarded by a separator count instead
+     * of a hard column count: an old row has no separator left, this one has
+     * five (the last one introduces a possibly-empty `probe_reason`, which then
+     * has zero bytes but is still a column). Anything in between is a truncated
+     * row, refused by `cur_end` below. */
     size_t tabs_left = 0;
     for (size_t i = 0; i < c.left; i++) {
         if (c.p[i] == '\t') {
@@ -518,12 +521,24 @@ bool ni_source_decode(const char *line, size_t len, ni_source_t *out)
         }
     }
     if (tabs_left >= 4u) {
+        /* Each column before the last one is introduced by its own separator,
+         * so four are enough to reach a non-empty `probe_reason`. The fifth is
+         * only there when the reason is empty (the row ends on its separator);
+         * that is handled below. */
         uint32_t probe_verdict = 0, probe_http = 0, probe_lat = 0, probe_at = 0;
         if (!cur_u32(&c, &probe_verdict)) return false;
         if (!cur_u32(&c, &probe_http)) return false;
         if (!cur_u32(&c, &probe_lat)) return false;
         if (!cur_u32(&c, &probe_at)) return false;
-        if (!cur_str(&c, s.probe_reason, sizeof(s.probe_reason))) return false;
+        /* `probe_reason` is the last column. With `tabs_left == 4` the row ends
+         * on the separator that introduces it, so it is empty: consume it to
+         * leave the cursor at the end (cur_str cannot read a zero-byte field).
+         * Anything after a fifth separator is the reason itself. */
+        if (tabs_left > 4u) {
+            if (!cur_str(&c, s.probe_reason, sizeof(s.probe_reason))) {
+                return false;
+            }
+        }
         if (probe_verdict > 0xFFu || probe_http > 0xFFFFu || probe_lat > 0xFFFFu) {
             return false;
         }

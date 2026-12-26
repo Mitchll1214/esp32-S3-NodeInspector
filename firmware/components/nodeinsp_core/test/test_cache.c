@@ -77,13 +77,13 @@ static void test_source_roundtrip(void)
     const int n = ni_source_encode(&s, line, sizeof(line));
     NI_CHECK(n > 0);
     /* The tab inside the name is escaped, so the line still has exactly the
-     * 23 separators of a 24-column record (the five probe columns of ds_03
+     * 22 separators of a 23-column record (the five probe columns of ds_03
      * are the tail of it). */
     unsigned tabs = 0;
     for (int i = 0; i < n; i++) {
         if (line[i] == '\t') tabs++;
     }
-    NI_CHECK(tabs == 23);
+    NI_CHECK(tabs == 22);
 
     ni_source_t back;
     NI_CHECK(ni_source_decode(line, (size_t)n, &back));
