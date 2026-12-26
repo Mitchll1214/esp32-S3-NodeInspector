@@ -20,6 +20,7 @@ idf_component_register(
         "src/collect.c"
         "src/fetch.c"
         "src/l3.c"
+        "src/probe.c"
     INCLUDE_DIRS
         "include"
 )
