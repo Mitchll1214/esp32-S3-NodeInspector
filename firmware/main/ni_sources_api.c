@@ -6,6 +6,7 @@
 
 #include "ni_store.h"
 #include "nodeinsp/json.h"
+#include "nodeinsp/probe.h"
 
 /* ------------------------------------------------------------------------- */
 /* serialisation                                                              */
@@ -93,7 +94,23 @@ static int put_source(char *out, size_t cap, size_t o, const ni_source_t *s, boo
     w = put_json_str(out, cap, o, s->error);
     if (w < 0) return -1;
     o = (size_t)w;
-    w = snprintf(out + o, cap - o, "}");
+    /* Probe verdict (ds_03). The UI uses `probe_verdict` for the badge and
+     * `probe_eligible` to decide whether the 检测 button is live: a local
+     * source is marked local, not online, and never dialed. */
+    w = snprintf(out + o, cap - o,
+                 ",\"probe_verdict\":\"%s\",\"probe_http_status\":%u,"
+                 "\"probe_latency_ms\":%u,\"probe_at\":%lu,\"probe_reason\":",
+                 ni_probe_verdict_name(s->probe_verdict),
+                 (unsigned)s->probe_http_status, (unsigned)s->probe_latency_ms,
+                 (unsigned long)s->probe_at);
+    if (w < 0 || (size_t)w >= cap - o) return -1;
+    o += (size_t)w;
+    w = put_json_str(out, cap, o, s->probe_reason);
+    if (w < 0) return -1;
+    o = (size_t)w;
+    w = snprintf(out + o, cap - o, ",\"local\":%s,\"probe_eligible\":%s}",
+                 ni_source_is_local(s) ? "true" : "false",
+                 ni_probe_eligible(s) ? "true" : "false");
     if (w < 0 || (size_t)w >= cap - o) return -1;
     return (int)(o + (size_t)w);
 }
@@ -288,6 +305,9 @@ int ni_sources_from_body(const char *body, const char **err)
         if (err) *err = "duplicate source id";
         return -1;
     }
+    /* A row that was just dropped may have left a local_<id>.txt behind; ids
+     * are never reused, so that file could never be read again. */
+    ni_store_local_gc();
     if (!ni_store_flush()) {
         if (err) *err = "failed to write storage";
         return -1;

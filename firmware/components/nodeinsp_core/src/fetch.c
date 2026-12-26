@@ -52,6 +52,11 @@ uint32_t ni_source_wait_s(const ni_source_t *s, uint32_t now)
     if (s == NULL || !s->enabled) {
         return 0;
     }
+    /* A pasted list has nothing to download: the scheduler must never pick it
+     * (its outcome is produced by the operator's paste, not by a fetch). */
+    if (ni_source_is_local(s)) {
+        return 0;
+    }
     if (s->last_fetch == NI_FETCH_NEVER) {
         return 0;
     }

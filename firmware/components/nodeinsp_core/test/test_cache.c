@@ -77,12 +77,13 @@ static void test_source_roundtrip(void)
     const int n = ni_source_encode(&s, line, sizeof(line));
     NI_CHECK(n > 0);
     /* The tab inside the name is escaped, so the line still has exactly the
-     * 17 separators of an 18-column record. */
+     * 23 separators of a 24-column record (the five probe columns of ds_03
+     * are the tail of it). */
     unsigned tabs = 0;
     for (int i = 0; i < n; i++) {
         if (line[i] == '\t') tabs++;
     }
-    NI_CHECK(tabs == 17);
+    NI_CHECK(tabs == 23);
 
     ni_source_t back;
     NI_CHECK(ni_source_decode(line, (size_t)n, &back));
@@ -134,6 +135,51 @@ static void test_source_validate(void)
     NI_CHECK(ni_source_validate(&s) != NULL);
 }
 
+/* A local (pasted) source has no address by design: validation must accept an
+ * empty URL for it and still reject a bad max_download. */
+static void test_source_local_validate(void)
+{
+    ni_source_t s;
+    ni_source_defaults(&s, 1);
+    s.type = NI_SRC_TYPE_LOCAL;
+    NI_CHECK(ni_source_is_local(&s));
+    NI_CHECK(ni_source_validate(&s) == NULL); /* url empty is fine */
+    s.url[0] = '\0';
+    NI_CHECK(ni_source_validate(&s) == NULL); /* no URL required */
+    s.max_download = 0;
+    NI_CHECK(ni_source_validate(&s) != NULL); /* still bounded */
+    s.max_download = 4096;
+    NI_CHECK(ni_source_validate(&s) == NULL);
+    /* A remote source with the same empty url is still refused. */
+    s.type = NI_SRC_TYPE_RAW;
+    NI_CHECK(ni_source_validate(&s) != NULL);
+}
+
+static void test_source_local_codec(void)
+{
+    ni_source_t s;
+    char line[NI_CACHE_LINE_MAX];
+    ni_source_defaults(&s, 7);
+    s.type = NI_SRC_TYPE_LOCAL;
+    s.enabled = true;
+    s.priority = 3;
+    const int n = ni_source_encode(&s, line, sizeof(line));
+    NI_CHECK(n > 0);
+    ni_source_t back;
+    memset(&back, 0, sizeof(back));
+    NI_CHECK(ni_source_decode(line, (size_t)n, &back));
+    NI_CHECK(back.type == NI_SRC_TYPE_LOCAL);
+    NI_CHECK(ni_source_is_local(&back));
+    NI_CHECK(back.source_id == 7);
+    /* The local type must survive sanitize unchanged (no clamp to RAW). */
+    NI_CHECK(ni_source_sanitize(&back) == false);
+    NI_CHECK(back.type == NI_SRC_TYPE_LOCAL);
+    /* One past the last type is still clamped to RAW. */
+    s.type = NI_SRC_TYPE_LOCAL + 1;
+    NI_CHECK(ni_source_sanitize(&s) == true);
+    NI_CHECK(s.type == NI_SRC_TYPE_RAW);
+}
+
 static void test_source_sanitize(void)
 {
     ni_source_t s;
@@ -163,6 +209,9 @@ static void test_names(void)
     NI_CHECK(ni_src_type_parse("repo") == NI_SRC_TYPE_REPO);
     NI_CHECK(ni_src_type_parse("bogus") == NI_SRC_TYPE_RAW);
     NI_CHECK(ni_src_type_parse(NULL) == NI_SRC_TYPE_RAW);
+    NI_CHECK_STR_EQ(ni_src_type_name(NI_SRC_TYPE_LOCAL), "local");
+    NI_CHECK(ni_src_type_parse("local") == NI_SRC_TYPE_LOCAL);
+    NI_CHECK(ni_src_type_parse("paste") == NI_SRC_TYPE_LOCAL);
     NI_CHECK(ni_src_parser_parse("base64") == NI_SUB_FMT_BASE64 + 1);
     NI_CHECK(ni_src_parser_parse("yml") == NI_SUB_FMT_YAML + 1);
     NI_CHECK(ni_src_parser_parse("nope") == 0);
@@ -260,6 +309,8 @@ int main(void)
     test_source_roundtrip();
     test_source_reject_bad();
     test_source_validate();
+    test_source_local_validate();
+    test_source_local_codec();
     test_source_sanitize();
     test_names();
     test_known_node_roundtrip();

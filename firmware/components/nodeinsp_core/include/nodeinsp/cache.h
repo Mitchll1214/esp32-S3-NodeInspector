@@ -59,7 +59,16 @@ typedef enum {
     NI_SRC_TYPE_REPO,       /* github.com blob URL */
     NI_SRC_TYPE_API,        /* api.github.com contents endpoint */
     NI_SRC_TYPE_HTTP,       /* generic subscription URL */
+    /* Node list pasted into the web UI by the operator. There is no address
+     * to fetch, so `url` carries a synthetic marker (ni_source_is_local()):
+     * the collector ingests the pasted body, the scheduler skips it, and the
+     * connectivity probe reports LOCAL rather than dialing anything. */
+    NI_SRC_TYPE_LOCAL,
 } ni_src_type_t;
+
+/* Synthetic `url` prefix for a local source. Never a valid http(s) URL, so a
+ * row that lost its type cannot be mistaken for an online one. */
+#define NI_SOURCE_LOCAL_URL_PREFIX "local://"
 
 typedef enum {
     NI_SRC_STATUS_NEW = 0,  /* never fetched */
@@ -95,7 +104,22 @@ typedef struct {
     uint32_t nodes_last;         /* nodes parsed on the last successful fetch */
     char etag[48];
     char error[64];              /* short, log-safe; never contains a secret */
+
+    /* Connectivity probe (ds_03). Persisted with the row so the verdict of a
+     * "检测" click is still there after a reboot; 0 = never probed. */
+    uint8_t probe_verdict;       /* ni_probe_verdict_t */
+    uint16_t probe_http_status;  /* 0 when no response */
+    uint16_t probe_latency_ms;   /* clamped to 65535 */
+    uint32_t probe_at;           /* unix seconds */
+    char probe_reason[40];       /* short, log-safe */
 } ni_source_t;
+
+/* A local (pasted) source: no address, nothing to fetch. Declared after the
+ * struct: a static inline above it cannot use an incomplete type. */
+static inline bool ni_source_is_local(const ni_source_t *s)
+{
+    return s != NULL && s->type == NI_SRC_TYPE_LOCAL;
+}
 
 const char *ni_src_type_name(uint8_t t);
 const char *ni_src_status_name(uint8_t s);

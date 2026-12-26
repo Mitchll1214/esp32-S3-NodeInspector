@@ -22,8 +22,10 @@
 
 #include "ni_checker.h"
 #include "ni_cloud.h"
+#include "ni_collector.h"
 #include "ni_config.h"
 #include "ni_fetch.h"
+#include "ni_probe.h"
 #include "ni_hwinfo.h"
 #include "ni_state.h"
 #include "ni_store.h"
@@ -49,6 +51,11 @@ void app_main(void)
      * failure is reported, not fatal: the device keeps working on RAM tables
      * and the web UI shows storage offline. */
     ni_store_init();
+    /* A local (pasted) source has no fetch path, so the paste stored in a
+     * previous session is fed back through the collector here; otherwise the
+     * nodes it carried would vanish from the table after a reboot. The store
+     * is mounted and the collector owns no task yet, so this runs inline. */
+    ni_collector_ingest_local(0);
 
     ni_hwinfo_t hw;
     ni_hwinfo_collect(&hw);
@@ -63,6 +70,11 @@ void app_main(void)
     /* Downloader scheduler: it only fetches while the state machine reports
      * RUNNING, so creating it here does not violate the IDLE contract. */
     ni_fetch_start();
+    /* Source connectivity probe: a dedicated task so a dead address can never
+     * block the web handler. It only runs when the operator clicks 检测. */
+    if (!ni_probe_start()) {
+        ESP_LOGE(TAG, "probe task failed to start");
+    }
     /* Check loop: it too only claims work while the state machine is RUNNING,
      * and never while the device has no network (§6.3). */
     if (!ni_checker_start()) {

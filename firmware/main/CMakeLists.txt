@@ -13,6 +13,7 @@ idf_component_register(
         "ni_sources_api.c"
         "ni_collector.c"
         "ni_fetch.c"
+        "ni_probe.c"
         "ni_tls.c"
         "ni_checker_exec.c"
         "ni_checker.c"

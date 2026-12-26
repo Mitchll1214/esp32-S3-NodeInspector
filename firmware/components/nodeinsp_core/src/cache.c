@@ -30,6 +30,7 @@ const char *ni_src_type_name(uint8_t t)
     case NI_SRC_TYPE_REPO: return "repo";
     case NI_SRC_TYPE_API: return "api";
     case NI_SRC_TYPE_HTTP: return "http";
+    case NI_SRC_TYPE_LOCAL: return "local";
     case NI_SRC_TYPE_RAW:
     default: return "raw";
     }
@@ -65,6 +66,7 @@ uint8_t ni_src_type_parse(const char *s)
     if (strcmp(s, "repo") == 0) return NI_SRC_TYPE_REPO;
     if (strcmp(s, "api") == 0) return NI_SRC_TYPE_API;
     if (strcmp(s, "http") == 0) return NI_SRC_TYPE_HTTP;
+    if (strcmp(s, "local") == 0 || strcmp(s, "paste") == 0) return NI_SRC_TYPE_LOCAL;
     return NI_SRC_TYPE_RAW;
 }
 
@@ -119,7 +121,7 @@ bool ni_source_sanitize(ni_source_t *s)
             changed = true;
         }
     }
-    if (s->type > NI_SRC_TYPE_HTTP) {
+    if (s->type > NI_SRC_TYPE_LOCAL) {
         s->type = NI_SRC_TYPE_RAW;
         changed = true;
     }
@@ -162,6 +164,14 @@ const char *ni_source_validate(const ni_source_t *s)
     }
     if (s->source_id == 0) {
         return "id";
+    }
+    /* A local source has no address on purpose: its body is pasted into the
+     * web UI. Anything else must carry a fetchable http(s) URL. */
+    if (ni_source_is_local(s)) {
+        if (s->max_download < 4096) {
+            return "max_download too small";
+        }
+        return NULL;
     }
     if (s->url[0] == '\0') {
         return "url empty";
@@ -402,10 +412,13 @@ static int put_str(char *out, size_t cap, size_t o, const char *val)
 static int put_u32(char *out, size_t cap, size_t o, uint32_t v)
 {
     const int n = snprintf(out + o, cap - o, "\t%lu", (unsigned long)v);
+    /* snprintf returns the length it *would* have written, not the bytes it
+     * did: advance by the written count, or every numeric column after the
+     * first one starts past the NUL terminator. */
     if (n < 0 || (size_t)n >= cap - o) {
         return -1;
     }
-    return (int)(o + (size_t)n);
+    return (int)(o + strlen(out + o));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -413,7 +426,11 @@ static int put_u32(char *out, size_t cap, size_t o, uint32_t v)
 /* ------------------------------------------------------------------------- */
 /* Order: id enabled priority type parser name url fetch_interval max_download
  *        batch_size status last_fetch last_modified content_hash http_status
- *        nodes_last etag error                                       (19 cols) */
+ *        nodes_last etag error
+ *        probe_verdict probe_http_status probe_latency_ms probe_at probe_reason
+ *                                                                  (24 cols)
+ * The probe block is the last five columns: an older firmware wrote 19, so a
+ * reader detects it by "columns still left" (see ni_source_decode). */
 
 int ni_source_encode(const ni_source_t *s, char *out, size_t cap)
 {
@@ -444,6 +461,16 @@ int ni_source_encode(const ni_source_t *s, char *out, size_t cap)
     if (pos == (size_t)-1) return -1;
     pos = (size_t)put_str(out, cap, pos, s->error);
     if (pos == (size_t)-1) return -1;
+    /* Probe block (ds_03). Optional on read so a row written by an older
+     * firmware still decodes: a missing block simply means "never probed". */
+    const uint32_t probe_nums[] = {s->probe_verdict, s->probe_http_status,
+                                   s->probe_latency_ms, s->probe_at};
+    for (size_t i = 0; i < sizeof(probe_nums) / sizeof(probe_nums[0]); i++) {
+        pos = (size_t)put_u32(out, cap, pos, probe_nums[i]);
+        if (pos == (size_t)-1) return -1;
+    }
+    pos = (size_t)put_str(out, cap, pos, s->probe_reason);
+    if (pos == (size_t)-1) return -1;
     return (int)pos;
 }
 
@@ -461,7 +488,7 @@ bool ni_source_decode(const char *line, size_t len, ni_source_t *out)
     if (!cur_u16(&c, &id) || id == 0) return false;
     if (!cur_bool(&c, &s.enabled)) return false;
     if (!cur_u8(&c, &s.priority)) return false;
-    if (!cur_u8(&c, &s.type) || s.type > NI_SRC_TYPE_HTTP) return false;
+    if (!cur_u8(&c, &s.type) || s.type > NI_SRC_TYPE_LOCAL) return false;
     if (!cur_u8(&c, &s.parser) || s.parser > NI_SUB_FMT_YAML + 1) return false;
     if (!cur_str(&c, s.name, sizeof(s.name))) return false;
     if (!cur_str(&c, s.url, sizeof(s.url))) return false;
@@ -476,6 +503,35 @@ bool ni_source_decode(const char *line, size_t len, ni_source_t *out)
     if (!cur_u32(&c, &nodes)) return false;
     if (!cur_str(&c, s.etag, sizeof(s.etag))) return false;
     if (!cur_str(&c, s.error, sizeof(s.error))) return false;
+    /* Probe block (ds_03). This firmware writes five more columns after
+     * `error`; a row written by an older one stops there (19 columns). The
+     * probe block is optional on read, which is why `tabs_left >= 4` below
+     * guards it instead of a hard column count. The
+     * block is detected by counting the separators still ahead: an old row has
+     * none, this one has five, and a truncated one is refused by `cur_end`
+     * below. Counting tabs (not bytes) matters because the last field of a row
+     * may be empty, which leaves zero bytes but still one column. */
+    size_t tabs_left = 0;
+    for (size_t i = 0; i < c.left; i++) {
+        if (c.p[i] == '\t') {
+            tabs_left++;
+        }
+    }
+    if (tabs_left >= 4u) {
+        uint32_t probe_verdict = 0, probe_http = 0, probe_lat = 0, probe_at = 0;
+        if (!cur_u32(&c, &probe_verdict)) return false;
+        if (!cur_u32(&c, &probe_http)) return false;
+        if (!cur_u32(&c, &probe_lat)) return false;
+        if (!cur_u32(&c, &probe_at)) return false;
+        if (!cur_str(&c, s.probe_reason, sizeof(s.probe_reason))) return false;
+        if (probe_verdict > 0xFFu || probe_http > 0xFFFFu || probe_lat > 0xFFFFu) {
+            return false;
+        }
+        s.probe_verdict = (uint8_t)probe_verdict;
+        s.probe_http_status = (uint16_t)probe_http;
+        s.probe_latency_ms = (uint16_t)probe_lat;
+        s.probe_at = probe_at;
+    }
     if (!cur_end(&c)) return false;
     if (batch > 0xFFFFu) return false;
     s.source_id = id;

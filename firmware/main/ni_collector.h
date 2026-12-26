@@ -51,11 +51,24 @@ void ni_collector_stats(ni_collector_stats_t *out);
 
 /*
  * Feed one source body through parse + dedup + store. Called by ni_fetch on
- * its task; the body buffer is valid only for the call. Never fails the
- * caller: a parse problem is a counter, a full table is `rejected`.
+ * its task, or by the web handler for a pasted list; the body buffer is valid
+ * only for the call. Never fails the caller: a parse problem is a counter, a
+ * full table is `rejected`.
  */
 void ni_collector_ingest(uint16_t source_id, uint8_t format_hint,
                          const char *body, size_t len, uint32_t hash);
+
+/*
+ * Ingest every stored local (pasted) source, optionally skipping `skip_id`.
+ * A local row has no fetch path at all — the scheduler never picks it — so
+ * this is what turns a paste into node rows. Called by the web handler right
+ * after a paste is stored, and once at boot so a paste survives a reboot.
+ *
+ * The bulletin is read from flash into a PSRAM buffer and released before
+ * returning, so the peak cost is one list (64 KB cap), never one per source.
+ * Returns how many bodies were fed to the pipeline.
+ */
+int ni_collector_ingest_local(uint16_t skip_id);
 
 #ifdef __cplusplus
 }

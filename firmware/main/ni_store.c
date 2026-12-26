@@ -1,5 +1,6 @@
 #include "ni_store.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1229,4 +1230,157 @@ uint32_t ni_store_node_count_valid(void)
 uint32_t ni_store_source_count(void)
 {
     return (uint32_t)s_source_n;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Local (pasted) node lists                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* One file per local source, /lfs/local_<id>.txt. The body is stored verbatim
+ * (no header: it is a subscription, not a table) and loaded back through the
+ * same collector path as a downloaded one. Writes go through the shared
+ * .tmp + rename so a power cut never leaves a half list behind. */
+static bool local_path(uint16_t id, char *out, size_t cap)
+{
+    if (out == NULL || id == 0) {
+        return false;
+    }
+    const int n = snprintf(out, cap, NI_STORE_MOUNT_POINT "/local_%u.txt",
+                           (unsigned)id);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Serialises local-list I/O against the fetcher and the web task: the .tmp
+ * name is shared with the tables, so the flush lock is reused here. */
+bool ni_store_local_set(uint16_t source_id, const char *body, size_t len)
+{
+    if (body == NULL) {
+        len = 0;
+    }
+    if (len > NI_SOURCE_PASTE_MAX) {
+        return false;
+    }
+    char path[64];
+    if (!local_path(source_id, path, sizeof(path))) {
+        return false;
+    }
+    if (!s_mounted || s_flush_mux == NULL) {
+        /* RAM-only device: the list lives in the browser's editor only. */
+        return true;
+    }
+    flush_lock();
+    bool ok;
+    if (len == 0) {
+        remove(path);
+        ok = true;
+    } else {
+        ok = write_atomic(path, body, len);
+    }
+    flush_unlock();
+    return ok;
+}
+
+/* `local_<id>.txt` is keyed by source id, and an id is never reused (the table
+ * keeps counting up), so a file whose id is no longer in the table is garbage.
+ * Without this sweep, deleting and re-adding local sources over months would
+ * leave up to 64 KB of unreachable list per deleted row, and only a full
+ * format would reclaim it. Runs right after a table replace, which is the only
+ * path that can drop a row. */
+void ni_store_local_gc(void)
+{
+    if (!s_mounted || s_flush_mux == NULL || s_sources == NULL) {
+        return;
+    }
+    static const char prefix[] = NI_STORE_MOUNT_POINT "/local_";
+    const size_t plen = sizeof(prefix) - 1;
+    ni_source_t rows[NI_MAX_SOURCES];
+    const int n = ni_store_sources(rows, NI_MAX_SOURCES);
+
+    flush_lock();
+    DIR *dir = opendir(NI_STORE_MOUNT_POINT);
+    if (dir == NULL) {
+        flush_unlock();
+        return;
+    }
+    for (;;) {
+        struct dirent *de = readdir(dir);
+        if (de == NULL) {
+            break;
+        }
+        if (strncmp(de->d_name, "local_", plen) != 0 || de->d_name[plen] == '\0') {
+            continue;
+        }
+        /* digits followed by ".txt" and nothing else */
+        const char *p = de->d_name + plen;
+        unsigned id = 0;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 6) {
+            id = id * 10u + (unsigned)(*p - '0');
+            p++;
+            digits++;
+        }
+        if (digits == 0 || strcmp(p, ".txt") != 0 || id == 0) {
+            continue;
+        }
+        bool live = false;
+        for (int i = 0; i < n; i++) {
+            if (rows[i].source_id == (uint16_t)id) {
+                live = true;
+                break;
+            }
+        }
+        if (!live) {
+            char path[64];
+            if (local_path((uint16_t)id, path, sizeof(path))) {
+                remove(path);
+            }
+        }
+    }
+    closedir(dir);
+    flush_unlock();
+}
+
+bool ni_store_local_get(uint16_t source_id, char **out, size_t *out_len)
+{
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = 0;
+    }
+    char path[64];
+    if (out == NULL || !local_path(source_id, path, sizeof(path))) {
+        return false;
+    }
+    if (!s_mounted) {
+        return false;
+    }
+    flush_lock();
+    char *buf = NULL;
+    size_t len = read_whole(path, &buf);
+    flush_unlock();
+    if (len == 0 || len > NI_SOURCE_PASTE_MAX) {
+        free(buf);
+        return false;
+    }
+    /* Callers treat the body as text: give it a terminator. read_whole() has
+     * no spare byte, so the copy is one byte longer. */
+    char *text = malloc(len + 1);
+    if (text == NULL) {
+        free(buf);
+        return false;
+    }
+    memcpy(text, buf, len);
+    text[len] = '\0';
+    free(buf);
+    *out = text;
+    if (out_len != NULL) {
+        *out_len = len;
+    }
+    return true;
+}
+
+bool ni_store_local_del(uint16_t source_id)
+{
+    return ni_store_local_set(source_id, NULL, 0);
 }

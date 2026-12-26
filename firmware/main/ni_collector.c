@@ -1,5 +1,6 @@
 #include "ni_collector.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -165,4 +166,38 @@ void ni_collector_stats(ni_collector_stats_t *out)
     if (out != NULL) {
         *out = s_stats;
     }
+}
+
+/* `skip_id` is 0 for "nothing to skip". A paste is stored before this runs, so
+ * the row it belongs to is already in the table; skipping by id is not needed
+ * by the current callers, but the parameter keeps a re-ingest of one id from
+ * being repeated by accident. */
+int ni_collector_ingest_local(uint16_t skip_id)
+{
+    ni_source_t rows[NI_MAX_SOURCES];
+    const int n = ni_store_sources(rows, NI_MAX_SOURCES);
+    int fed = 0;
+    for (int i = 0; i < n; i++) {
+        if (!ni_source_is_local(&rows[i]) || !rows[i].enabled) {
+            continue;
+        }
+        if (skip_id != 0 && rows[i].source_id == skip_id) {
+            continue;
+        }
+        char *body = NULL;
+        size_t len = 0;
+        if (!ni_store_local_get(rows[i].source_id, &body, &len)) {
+            continue; /* nothing pasted yet: not an error */
+        }
+        /* The body stays owned here; the pipeline walks it in place and does
+         * not keep a pointer past the call. */
+        ni_collector_ingest(rows[i].source_id, rows[i].parser, body, len,
+                            ni_crc32(body, len));
+        free(body);
+        fed++;
+    }
+    if (fed > 0) {
+        ni_store_flush();
+    }
+    return fed;
 }

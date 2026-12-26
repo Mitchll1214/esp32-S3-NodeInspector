@@ -116,6 +116,29 @@ bool ni_store_seen_uri(uint32_t fingerprint, char *out, size_t cap, size_t *out_
 bool ni_store_progress_get(uint16_t source_id, ni_progress_t *out);
 bool ni_store_progress_put(const ni_progress_t *p);
 
+/* ------------------------------------------------------------------------- */
+/* Local (pasted) node lists                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* A local source (NI_SRC_TYPE_LOCAL) has no URL: its body is pasted into the
+ * web UI and kept in /lfs/local_<id>.txt so a reboot still re-ingests it.
+ * Writing an empty / NULL body removes the file. The same RAM cap and the
+ * same flash budget bound every list, so sixteen local sources cannot fill
+ * the partition. Marks the progress table dirty so ni_store_flush persists
+ * the change (the caller decides when to flush). Returns false when the
+ * input exceeds the cap or the write failed. */
+#define NI_SOURCE_PASTE_MAX (64u * 1024u)
+bool ni_store_local_set(uint16_t source_id, const char *body, size_t len);
+/* Removes orphaned local lists: a `local_<id>.txt` whose source row no longer
+ * exists can never be read again, so it would hold flash forever. Called after
+ * a table replace (the only path that can drop a row). */
+void ni_store_local_gc(void);
+/* Reads the stored list into a malloc'd, NUL-terminated buffer (caller frees)
+ * via *out / *out_len. Returns false when there is no list for that id. */
+bool ni_store_local_get(uint16_t source_id, char **out, size_t *out_len);
+/* Drops the stored list (an empty paste is the same thing). */
+bool ni_store_local_del(uint16_t source_id);
+
 #ifdef __cplusplus
 }
 #endif
