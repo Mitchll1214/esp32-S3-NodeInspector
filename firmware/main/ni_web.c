@@ -1529,14 +1529,19 @@ void ni_web_start(void)
         {.uri = "/api/sources/probe", .method = HTTP_GET, .handler = api_sources_probe},
         {.uri = "/api/sources/probe", .method = HTTP_POST, .handler = api_sources_probe_run},
         {.uri = "/api/sources/probe", .method = HTTP_DELETE, .handler = api_sources_probe_clear},
-        /* Prefix match: /api/sources/<id>/local (pasted body of a local source). */
-        {.uri = "/api/sources/", .method = HTTP_GET, .handler = api_sources_local_get},
-        {.uri = "/api/sources/", .method = HTTP_POST, .handler = api_sources_local_post},
-        {.uri = "/api/sources/", .method = HTTP_DELETE, .handler = api_sources_local_del},
-        /* Exact match, so it must be registered on its own before the prefix
-         * rule would ever see it (the prefix handler 404s on it anyway). */
+        /* Exact paths under the wildcard below must be registered BEFORE it:
+         * the IDF handler list is a linear scan where the first match wins,
+         * and a wildcard registered first would swallow every method it
+         * declares. /api/sources/probe is listed above for that reason. */
         {.uri = "/api/sources/local/ingest", .method = HTTP_POST,
          .handler = api_sources_local_ingest},
+        /* Wildcard match: /api/sources/<id>/local (pasted body of a local
+         * source). The IDF matcher compares whole strings unless the URI ends
+         * in '*', so the old "/api/sources/" entry never matched a path with an
+         * id and the three local endpoints answered 404 to every request. */
+        {.uri = "/api/sources/*", .method = HTTP_GET, .handler = api_sources_local_get},
+        {.uri = "/api/sources/*", .method = HTTP_POST, .handler = api_sources_local_post},
+        {.uri = "/api/sources/*", .method = HTTP_DELETE, .handler = api_sources_local_del},
         {.uri = "/api/collect", .method = HTTP_GET, .handler = api_collect},
         {.uri = "/api/nodes", .method = HTTP_GET, .handler = api_nodes_get},
         {.uri = "/api/nodes", .method = HTTP_POST, .handler = api_nodes_post},

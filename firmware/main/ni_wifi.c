@@ -163,10 +163,14 @@ static void sntp_start_once(void)
  * until the next serial-flash. */
 static bool start_setup_ap(void)
 {
-    /* A per-device suffix keeps two boards on a desk distinguishable. */
-    uint32_t rnd = (uint32_t)esp_timer_get_time();
-    snprintf(s_ap_ssid, sizeof(s_ap_ssid), NI_SETUP_AP_PREFIX "%04X",
-             (unsigned)(rnd & 0xffffu));
+    /* A per-device suffix keeps two boards on a desk distinguishable. Kept
+     * stable once chosen: re-applying the AP config with a fresh SSID on every
+     * call would rename the network under a phone that is mid-save. */
+    if (s_ap_ssid[0] == '\0') {
+        uint32_t rnd = (uint32_t)esp_timer_get_time();
+        snprintf(s_ap_ssid, sizeof(s_ap_ssid), NI_SETUP_AP_PREFIX "%04X",
+                 (unsigned)(rnd & 0xffffu));
+    }
 
     wifi_config_t ap;
     memset(&ap, 0, sizeof(ap));
@@ -178,10 +182,19 @@ static bool start_setup_ap(void)
     ap.ap.authmode = WIFI_AUTH_OPEN;
 
     /* APSTA, always: the station interface must stay alive next to the AP so
-     * credentials saved through the setup page connect without a reboot. */
-    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
-        ESP_LOGE(TAG, "cannot switch to APSTA mode");
-        return false;
+     * credentials saved through the setup page connect without a reboot.
+     *
+     * set_mode() is only issued while the driver is not running yet (first
+     * boot). Once the radio is up, a redundant call rebuilds the station
+     * interface and tears down the very connection
+     * ni_wifi_apply_credentials() is about to re-establish: that is what made
+     * "save credentials" drop the AP and the station together, leaving
+     * 192.168.4.1 unreachable. */
+    if (!s_inited) {
+        if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
+            ESP_LOGE(TAG, "cannot switch to APSTA mode");
+            return false;
+        }
     }
     if (esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK) {
         ESP_LOGE(TAG, "cannot apply setup AP config");

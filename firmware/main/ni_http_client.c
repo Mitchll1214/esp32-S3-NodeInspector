@@ -41,7 +41,11 @@ static esp_err_t on_event(esp_http_client_event_t *ev)
         {
             size_t room = c->max_bytes - c->received;
             size_t take = (size_t)ev->data_len < room ? (size_t)ev->data_len : room;
-            if (c->out != NULL && c->received + take < c->out_cap) {
+            /* The caller reserves out_cap = max_bytes + 1 for the NUL, so the
+             * body always fits below out_cap. A strict "<" here would skip the
+             * memcpy for the final chunk while still counting its bytes, and
+             * the truncated tail would leave uninitialised bytes in the body. */
+            if (c->out != NULL && c->received + take <= c->out_cap) {
                 memcpy(c->out + c->received, ev->data, take);
             }
             c->received += take;
@@ -123,6 +127,13 @@ ni_http_result_t ni_http_fetch(const ni_http_req_t *req, ni_http_resp_t *resp)
     };
     if (req->out != NULL && req->out_cap > 0) {
         req->out[0] = '\0';
+    }
+    /* Bind the receive context to the request. Without this the event handler
+     * sees ev->user_data == NULL and returns before copying a single byte, so
+     * every body arrived as 0 bytes and was reported as "empty". */
+    if (esp_http_client_set_user_data(cli, &ctx) != ESP_OK) {
+        esp_http_client_cleanup(cli);
+        return NI_HTTP_INTERNAL;
     }
 
     /* Every header is echoed back by the server; capture the two we use for
