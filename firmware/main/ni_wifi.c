@@ -94,6 +94,27 @@ static void schedule_reconnect(void)
     esp_wifi_connect();
 }
 
+/* Scan state (web "扫描" button).
+ *
+ * esp_wifi_scan_start() with blocking=false is asynchronous: the driver posts
+ * WIFI_EVENT_SCAN_DONE when it is finished. s_scan_done records that event so
+ * the poller in ni_wifi_scan_collect() can tell "still scanning" from
+ * "finished". They are declared up here because on_wifi_event() below has to
+ * consult s_scan_running before the scan section defines its helpers.
+ *
+ * s_scan_sta_bootstrapped is true when the station interface was started for
+ * the duration of a scan because no station credentials exist yet; it is torn
+ * down again once the results are collected.
+ *
+ * s_scan_running is only cleared once the result has been collected, so a
+ * previous scan that was never collected would block every later one.
+ * NI_SCAN_STALE_MS retires such a scan instead of refusing the next click. */
+static volatile bool s_scan_done;
+static volatile bool s_scan_running;
+static bool s_scan_sta_bootstrapped;
+static uint32_t s_scan_started_ms;
+#define NI_SCAN_STALE_MS 20000u
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -103,6 +124,12 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             ni_wifi_scan_done_from_event();
             break;
         case WIFI_EVENT_STA_START:
+            /* The station interface can be started purely to run a scan (see
+             * scan_prepare_station). Connecting to the placeholder SSID then
+             * would tear the setup AP down with a bogus credential retry. */
+            if (s_scan_running) {
+                break;
+            }
             s_state = NI_WIFI_CONNECTING;
             s_last_attempt_ms = now_ms();
             esp_wifi_connect();
@@ -110,6 +137,11 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         case WIFI_EVENT_STA_DISCONNECTED: {
             s_connected = false;
             strcpy(s_ip, "0.0.0.0");
+            if (s_scan_running) {
+                /* Bootstrap station for a scan: disconnects are expected
+                 * and must not drive the reconnect back-off. */
+                break;
+            }
             if (s_state != NI_WIFI_AP_ONLY) {
                 s_state = NI_WIFI_CONNECTING;
             }
@@ -438,18 +470,44 @@ const char *ni_wifi_sta_ssid(void)
 /* Active scan (web "扫描" button)                                            */
 /* ------------------------------------------------------------------------- */
 
-/* esp_wifi_scan_start() with blocking=false is asynchronous: the driver posts
- * WIFI_EVENT_SCAN_DONE when it is finished. The flag below records that event
- * so the poller in ni_wifi_scan_collect() can tell "still scanning" from
- * "finished". A scan is refused while the radio is not started, because the
- * driver would return ESP_ERR_WIFI_STATE and the UI could not explain why. */
-static volatile bool s_scan_done;
-static volatile bool s_scan_running;
-/* s_scan_running is only cleared once the result has been collected, so a
- * previous scan that was never collected would block every later one. The
- * deadline below retires such a scan instead of refusing the next click. */
-static uint32_t s_scan_started_ms;
-#define NI_SCAN_STALE_MS 20000u
+/* The IDF driver refuses to scan when the station interface was never
+ * started, and with no credentials stored that is exactly the state the
+ * device boots into. A scan is a read-only operation, so start the station
+ * just long enough to run it; on_wifi_event() must not try to connect while
+ * we are doing this (see the s_scan_running check there). */
+static esp_err_t scan_prepare_station(void)
+{
+    if (s_state != NI_WIFI_AP_ONLY) {
+        return ESP_OK; /* station already configured and running */
+    }
+    wifi_config_t sta;
+    memset(&sta, 0, sizeof(sta));
+    /* A placeholder SSID is required by the driver; nothing is ever joined
+     * because the auto-connect on STA_START is suppressed. */
+    snprintf((char *)sta.sta.ssid, sizeof(sta.sta.ssid), "ni-scan");
+    if (esp_wifi_set_config(WIFI_IF_STA, &sta) != ESP_OK) {
+        return ESP_FAIL;
+    }
+    const esp_err_t rc = esp_wifi_start();
+    if (rc != ESP_OK && rc != ESP_ERR_WIFI_CONN) {
+        return rc;
+    }
+    s_scan_sta_bootstrapped = true;
+    return ESP_OK;
+}
+
+static void scan_release_station(void)
+{
+    if (!s_scan_sta_bootstrapped) {
+        return;
+    }
+    s_scan_sta_bootstrapped = false;
+    /* Back to a zero station config: the driver stops joining and the
+     * setup AP is untouched throughout. */
+    wifi_config_t empty;
+    memset(&empty, 0, sizeof(empty));
+    esp_wifi_set_config(WIFI_IF_STA, &empty);
+}
 
 bool ni_wifi_scan_start(const char **err)
 {
@@ -475,6 +533,7 @@ bool ni_wifi_scan_start(const char **err)
         esp_wifi_scan_stop();
         s_scan_running = false;
         s_scan_done = false;
+        scan_release_station();
     }
     /* The scan blocks the radio for its duration, so it is capped to the 2.4 GHz
      * band this chip can join and to a short dwell time; the picker does not
@@ -489,7 +548,14 @@ bool ni_wifi_scan_start(const char **err)
     };
     s_scan_done = false;
     s_scan_started_ms = now_ms();
-    const esp_err_t rc = esp_wifi_scan_start(&cfg, false);
+    /* Mark running before starting so on_wifi_event() (STA_START fires
+     * synchronously from esp_wifi_start inside scan_prepare_station) does not
+     * kick off a real connection to the placeholder SSID. */
+    s_scan_running = true;
+    esp_err_t rc = scan_prepare_station();
+    if (rc == ESP_OK) {
+        rc = esp_wifi_scan_start(&cfg, false);
+    }
     if (rc != ESP_OK) {
         /* Name the driver error: "ESP_FAIL" alone sent us looking at the
          * route table when the radio was the problem. */
@@ -497,9 +563,10 @@ bool ni_wifi_scan_start(const char **err)
         if (err != NULL) {
             *err = esp_err_to_name(rc);
         }
+        s_scan_running = false;
+        scan_release_station();
         return false;
     }
-    s_scan_running = true;
     return true;
 }
 
@@ -514,6 +581,7 @@ bool ni_wifi_scan_collect(wifi_ap_record_t *out, uint16_t *count, uint32_t timeo
             /* Abandon the scan so the next click starts clean. */
             esp_wifi_scan_stop();
             s_scan_running = false;
+            scan_release_station();
             *count = 0;
             return false;
         }
@@ -523,9 +591,20 @@ bool ni_wifi_scan_collect(wifi_ap_record_t *out, uint16_t *count, uint32_t timeo
     const esp_err_t rc = esp_wifi_scan_get_ap_records(&found, out);
     s_scan_running = false;
     s_scan_done = false;
+    /* The bootstrap station only existed for this scan; drop it before the
+     * results are handed back so the radio is back in AP-only shape whether
+     * or not the driver accepted every record. */
+    scan_release_station();
     if (rc != ESP_OK) {
-        *count = 0;
-        return false;
+        if (found > 0) {
+            /* Some records were still retrievable: report them rather than
+             * throwing away a usable list on a partial-driver error. */
+            ESP_LOGW(TAG, "scan records: %s (%d), keeping %u",
+                     esp_err_to_name(rc), (int)rc, (unsigned)found);
+        } else {
+            *count = 0;
+            return false;
+        }
     }
     *count = found;
     /* Strongest first: the picker shows the most likely network on top. */
