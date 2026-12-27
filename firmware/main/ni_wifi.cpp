@@ -31,6 +31,14 @@ static size_t ni_strnlen_local(const char *s, size_t cap)
 }
 
 #define NI_SETUP_AP_PREFIX "NodeInspector-"
+/* Fallback WPA2 password for the setup AP, used only when the admin has not
+ * chosen one yet. The AP exists just to configure the device, so it must not be
+ * an open network: on a first-boot board no admin password is stored yet, and
+ * admin_ok() has to let unauthenticated requests through in that state, which
+ * meant anyone in radio range could drive the admin UI. This default is shared
+ * by every board of a batch; the admin can replace it at any time from the
+ * config page (the value is stored as the AP password). */
+#define NI_SETUP_AP_PASS_DEFAULT "12345678"
 /* Reconnect pacing: a wrong password or an out-of-range AP must not retry in a
  * tight loop (each attempt costs radio time and logs). */
 #define NI_RECONNECT_MIN_MS 2000u
@@ -236,8 +244,22 @@ static bool start_setup_ap(void)
     memcpy(ap.ap.ssid, s_ap_ssid, n);
     ap.ap.ssid_len = (uint8_t)n;
     ap.ap.channel = 1;
-    ap.ap.max_connection = 4;
-    ap.ap.authmode = WIFI_AUTH_OPEN;
+    /* One client is all an administrator needs, and a closed door is worth
+     * more than the convenience of a second phone: with the AP reachable for
+     * the whole boot (see above) an open mesh of four sessions would be four
+     * ways to drive the admin UI. */
+    ap.ap.max_connection = 1;
+    /* WPA2, not open. An open setup AP let anyone in radio range reach the
+     * admin UI on a first-boot device, where admin_ok() has to let
+     * unauthenticated requests through because no password is stored yet.
+     * The password is the admin's own when one is set (so changing it from the
+     * config page also re-keys the AP), and the shared batch default otherwise.
+     * See NI_SETUP_AP_PASS_DEFAULT. */
+    ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    const ni_cfg_t *cfg = ni_cfg_get();
+    const char *ap_pass =
+        cfg->admin_pass[0] != '\0' ? cfg->admin_pass : NI_SETUP_AP_PASS_DEFAULT;
+    snprintf((char *)ap.ap.password, sizeof(ap.ap.password), "%s", ap_pass);
 
     /* APSTA, always: the station interface must stay alive next to the AP so
      * credentials saved through the setup page connect without a reboot.

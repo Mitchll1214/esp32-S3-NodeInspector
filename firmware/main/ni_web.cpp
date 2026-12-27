@@ -241,6 +241,13 @@ static esp_err_t api_logout(httpd_req_t *req)
 
 static esp_err_t api_state(httpd_req_t *req)
 {
+    /* Every other handler guards itself; this one used to be reachable without
+     * a session, so an unauthenticated client on the setup AP could read the
+     * hardware fingerprint (flash/PSRAM size, free heap), the joined Wi-Fi SSID
+     * and IP, the RSSI and the boot history. */
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
     /* The poller hits this every second: the last mark written before a crash
      * names the handler that was running when the heap blew up. */
     ni_diag_mark("http:/api/state");
