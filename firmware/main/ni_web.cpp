@@ -1537,40 +1537,42 @@ void ni_web_start(void)
         ESP_LOGE(TAG, "httpd start failed");
         return;
     }
+    /* C++ (before C++20) has no designated initialisers: plain positional
+     * initialisation matches httpd_uri_t's member order
+     * {uri, method, handler, user_ctx}. */
     static const httpd_uri_t routes[] = {
-        {.uri = "/", .method = HTTP_GET, .handler = index_page},
-        {.uri = "/api/login", .method = HTTP_POST, .handler = api_login},
-        {.uri = "/api/logout", .method = HTTP_POST, .handler = api_logout},
-        {.uri = "/api/state", .method = HTTP_GET, .handler = api_state},
-        {.uri = "/api/control/start", .method = HTTP_POST, .handler = api_control_start},
-        {.uri = "/api/control/stop", .method = HTTP_POST, .handler = api_control_stop},
-        {.uri = "/api/config", .method = HTTP_GET, .handler = api_config_get},
-        {.uri = "/api/config", .method = HTTP_POST, .handler = api_config_post},
+        {"/", HTTP_GET, index_page},
+        {"/api/login", HTTP_POST, api_login},
+        {"/api/logout", HTTP_POST, api_logout},
+        {"/api/state", HTTP_GET, api_state},
+        {"/api/control/start", HTTP_POST, api_control_start},
+        {"/api/control/stop", HTTP_POST, api_control_stop},
+        {"/api/config", HTTP_GET, api_config_get},
+        {"/api/config", HTTP_POST, api_config_post},
         /* Unauthenticated on purpose: one curl names the burned image. */
-        {.uri = "/api/version", .method = HTTP_GET, .handler = api_version},
-        {.uri = "/api/sources", .method = HTTP_GET, .handler = api_sources_get},
-        {.uri = "/api/sources", .method = HTTP_POST, .handler = api_sources_post},
-        {.uri = "/api/sources/probe", .method = HTTP_GET, .handler = api_sources_probe},
-        {.uri = "/api/sources/probe", .method = HTTP_POST, .handler = api_sources_probe_run},
-        {.uri = "/api/sources/probe", .method = HTTP_DELETE, .handler = api_sources_probe_clear},
-        {.uri = "/api/sources/local/ingest", .method = HTTP_POST,
-         .handler = api_sources_local_ingest},
+        {"/api/version", HTTP_GET, api_version},
+        {"/api/sources", HTTP_GET, api_sources_get},
+        {"/api/sources", HTTP_POST, api_sources_post},
+        {"/api/sources/probe", HTTP_GET, api_sources_probe},
+        {"/api/sources/probe", HTTP_POST, api_sources_probe_run},
+        {"/api/sources/probe", HTTP_DELETE, api_sources_probe_clear},
+        {"/api/sources/local/ingest", HTTP_POST, api_sources_local_ingest},
         /* Exact match, id in the query string: /api/sources/local?id=<n>.
          * The previous form put the id in the path and needed a wildcard
          * route; on real hardware the IDF matcher answered the built-in 404
          * for every one of these three endpoints, so the paste feature never
          * worked. An exact URI cannot be mis-matched by any IDF version. */
-        {.uri = "/api/sources/local", .method = HTTP_GET, .handler = api_sources_local_get},
-        {.uri = "/api/sources/local", .method = HTTP_POST, .handler = api_sources_local_post},
-        {.uri = "/api/sources/local", .method = HTTP_DELETE, .handler = api_sources_local_del},
-        {.uri = "/api/collect", .method = HTTP_GET, .handler = api_collect},
-        {.uri = "/api/nodes", .method = HTTP_GET, .handler = api_nodes_get},
-        {.uri = "/api/nodes", .method = HTTP_POST, .handler = api_nodes_post},
-        {.uri = "/api/checks", .method = HTTP_GET, .handler = api_checks},
-        {.uri = "/api/checks/run", .method = HTTP_POST, .handler = api_checks_run},
-        {.uri = "/api/cloud", .method = HTTP_GET, .handler = api_cloud_get},
-        {.uri = "/api/cloud/sync", .method = HTTP_POST, .handler = api_cloud_sync},
-        {.uri = "/api/wifi/scan", .method = HTTP_GET, .handler = api_wifi_scan},
+        {"/api/sources/local", HTTP_GET, api_sources_local_get},
+        {"/api/sources/local", HTTP_POST, api_sources_local_post},
+        {"/api/sources/local", HTTP_DELETE, api_sources_local_del},
+        {"/api/collect", HTTP_GET, api_collect},
+        {"/api/nodes", HTTP_GET, api_nodes_get},
+        {"/api/nodes", HTTP_POST, api_nodes_post},
+        {"/api/checks", HTTP_GET, api_checks},
+        {"/api/checks/run", HTTP_POST, api_checks_run},
+        {"/api/cloud", HTTP_GET, api_cloud_get},
+        {"/api/cloud/sync", HTTP_POST, api_cloud_sync},
+        {"/api/wifi/scan", HTTP_GET, api_wifi_scan},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
         if (httpd_register_uri_handler(s_server, &routes[i]) != ESP_OK) {

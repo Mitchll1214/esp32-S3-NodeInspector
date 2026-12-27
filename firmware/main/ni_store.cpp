@@ -255,7 +255,14 @@ static bool load_table(const char *path, const char *tag, int max,
     if (len == 0) {
         return false;
     }
-    load_ctx_t ctx = {.tag = tag, .max = max, .row_cb = row_cb, .ud = ud};
+    /* C++ (unlike C) has no designated initialisers before C++20: zero-init,
+     * then assign. The omitted members (rows, header_ok, header_bad_lines)
+     * must start at 0, which `= {}` guarantees. */
+    load_ctx_t ctx = {};
+    ctx.tag = tag;
+    ctx.max = max;
+    ctx.row_cb = row_cb;
+    ctx.ud = ud;
     for_each_line(buf, len, load_line, &ctx);
     free(buf);
     if (out_rows) {
@@ -875,12 +882,11 @@ void ni_store_init(void)
         }
     }
 
-    esp_vfs_littlefs_conf_t conf = {
-        .base_path = NI_STORE_MOUNT_POINT,
-        .partition_label = "storage",
-        .format_if_mount_failed = true,
-        .dont_mount = false,
-    };
+    esp_vfs_littlefs_conf_t conf = {};
+    conf.base_path = NI_STORE_MOUNT_POINT;
+    conf.partition_label = "storage";
+    conf.format_if_mount_failed = true;
+    conf.dont_mount = false;
     const esp_err_t err = esp_vfs_littlefs_register(&conf);
     s_mounted = (err == ESP_OK);
     if (!s_mounted) {

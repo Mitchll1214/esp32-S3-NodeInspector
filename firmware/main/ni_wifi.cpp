@@ -538,14 +538,16 @@ bool ni_wifi_scan_start(const char **err)
     /* The scan blocks the radio for its duration, so it is capped to the 2.4 GHz
      * band this chip can join and to a short dwell time; the picker does not
      * need a thorough survey. */
-    wifi_scan_config_t cfg = {
-        .ssid = NULL,
-        .bssid = NULL,
-        .channel = 0,
-        .show_hidden = false,
-        .scan_type = WIFI_SCAN_TYPE_ACTIVE,
-        .scan_time = {.active = {.min = 60, .max = 150}},
-    };
+    /* C++ (before C++20) has no designated initialisers: zero-init, then
+     * assign. s_scan_time.active stays {0,0} unless set below. */
+    wifi_scan_config_t cfg = {};
+    cfg.ssid = NULL;
+    cfg.bssid = NULL;
+    cfg.channel = 0;
+    cfg.show_hidden = false;
+    cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    cfg.scan_time.active.min = 60;
+    cfg.scan_time.active.max = 150;
     s_scan_done = false;
     s_scan_started_ms = now_ms();
     /* Mark running before starting so on_wifi_event() (STA_START fires
