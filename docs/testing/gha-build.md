@@ -64,7 +64,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ## 4. 之后的升级（重烧）
 
-当前版本固件**没有** Web 后台的 OTA 上传接口（`ni_web.c` 里没有 `/api/ota`
+当前版本固件**没有** Web 后台的 OTA 上传接口（`ni_web.cpp` 里没有 `/api/ota`
 路由，也没有 `esp_ota_write` 调用），所以升级仍然走 USB：
 
 ```sh

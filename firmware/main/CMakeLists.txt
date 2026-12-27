@@ -37,7 +37,7 @@ idf_component_register(
         spi_flash
         # esp_psram.h -> ni_hwinfo.c (reports the 8 MB octal PSRAM size).
         esp_psram
-        # esp_app_desc.h -> ni_config.c / ni_web.c (firmware version in the UI).
+        # esp_app_desc.h -> ni_config.c / ni_web.cpp (firmware version in the UI).
         esp_app_format
         # esp_crt_bundle.h -> ni_http_client.cpp (TLS trust for GitHub/cloud).
         esp-tls

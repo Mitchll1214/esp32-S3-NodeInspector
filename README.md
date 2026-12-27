@@ -324,10 +324,10 @@ firmware/
 │   └── test/                   #   15 个主机测试套件
 └── main/                       # 设备层：Wi-Fi、TLS、HTTP、存储、Web、云端、检测器
     ├── app_main.c
-    ├── ni_wifi.c  ni_tls.c  ni_http_client.c  ni_fetch.c
-    ├── ni_store.c  ni_config.c  ni_state.c
+    ├── ni_wifi.cpp  ni_tls.c  ni_http_client.cpp  ni_fetch.c
+    ├── ni_store.cpp  ni_config.c  ni_state.c
     ├── ni_collector.c  ni_checker.c  ni_checker_exec.c  ni_cloud.c
-    └── ni_web.c                # 内置 SPA + JSON API
+    └── ni_web.cpp              # 内置 SPA + JSON API
 cloud/
 ├── worker/src/index.js         # 参考后端（Cloudflare Workers + D1）
 ├── worker/wrangler.toml
