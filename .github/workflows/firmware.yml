@@ -90,8 +90,10 @@ jobs:
         run: |
           set -euo pipefail
           # 版本号完全由提交派生，不再手填：同一个提交永远是同一个版本号。
-          # 7 位短 SHA 与启动日志里的 NI_GIT_COMMIT 一致，一眼能对上源码。
-          sha="$(git rev-parse --short=7 HEAD)"
+          # 用 GitHub 注入的 github.sha，不调用 git：容器里 checkout 目录的
+          # 所有者与运行用户不一致时，git 会以 "dubious ownership" 直接拒绝
+          # (exit 128)。截前 7 位与 `git rev-parse --short=7 HEAD` 一致。
+          sha="$(printf '%s' '${{ github.sha }}' | cut -c1-7)"
           version="v1.0-$sha"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
