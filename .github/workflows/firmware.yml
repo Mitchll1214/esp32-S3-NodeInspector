@@ -141,6 +141,9 @@ jobs:
           cp ota_data_initial.bin "$out"/ 2>/dev/null || true
           cp "$APP_NAME.bin" "$out"/ || cp *.bin "$out"/
           cp flasher_args.json "$out"/ 2>/dev/null || true
+          # 崩溃排查需要:串口 backtrace 的地址要用同一次构建的 elf/map 反解。
+          cp "$APP_NAME.elf" "$out"/ 2>/dev/null || true
+          cp "$APP_NAME.map" "$out"/ 2>/dev/null || true
           cd ../..
           # 合并成单文件 factory 镜像（0x0 起），16 MB 分区表必须整片填满。
           . "$IDF_PATH/export.sh" >/dev/null
@@ -223,6 +226,8 @@ jobs:
             dist/nodeinspector-factory-16MB.bin
             dist/nodeinspector-ota.bin
             dist/*.bin
+            dist/nodeinspector.elf
+            dist/nodeinspector.map
             dist/flasher_args.json
             dist/build-info.txt
           fail_on_unmatched_files: false
