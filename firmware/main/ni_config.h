@@ -92,6 +92,11 @@ const ni_cfg_t *ni_cfg_get(void);
 /* Firmware version string (esp_app_desc), for the cloud heartbeat. */
 const char *ni_fw_version(void);
 
+/* Build identity for /api/version and the boot log: the git commit the
+ * image was built from ("unknown" outside CI) and the app compile time. */
+const char *ni_build_git(void);
+const char *ni_build_time(void);
+
 /* Resolve the write endpoint. Prefers `api_upload_url`; falls back to the
  * legacy `api_base_url` + "/upload". Returns false when neither is set. */
 bool ni_cfg_upload_url(char *out, size_t cap);

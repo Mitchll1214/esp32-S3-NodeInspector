@@ -118,6 +118,10 @@ jobs:
           set -euo pipefail
           . "$IDF_PATH/export.sh" >/dev/null
           cd firmware
+          # 每次构建都把这个提交号编进固件：启动日志首行与 /api/version 会
+          # 报出它，用来确认板上跑的到底是哪一次构建（旧 bin 一眼可辨）。
+          export NI_GIT_COMMIT="$(git rev-parse --short HEAD)"
+          echo "NI_GIT_COMMIT=$NI_GIT_COMMIT"
           # 每次都从 sdkconfig.defaults 重新生成，避免缓存里残留旧配置。
           rm -f sdkconfig sdkconfig.old
           idf.py set-target esp32s3

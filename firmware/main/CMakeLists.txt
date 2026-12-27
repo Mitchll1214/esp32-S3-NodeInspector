@@ -44,3 +44,10 @@ idf_component_register(
 )
 
 target_compile_options(${COMPONENT_LIB} PRIVATE -Wall -Wextra -Wno-unused-parameter)
+
+# Build identity. The workflow sets NI_GIT_COMMIT for real builds; without it
+# the firmware reports "unknown" instead of guessing a commit it cannot know.
+if(DEFINED ENV{NI_GIT_COMMIT} AND NOT "$ENV{NI_GIT_COMMIT}" STREQUAL "")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE
+        NI_GIT_COMMIT=\"$ENV{NI_GIT_COMMIT}\")
+endif()

@@ -327,6 +327,29 @@ const char *ni_fw_version(void)
     return app != NULL ? app->version : "unknown";
 }
 
+/* Build identity. `version` alone cannot tell two builds apart: the CI
+ * workflow defaults it to "1" when no version is passed, so a stale bin and a
+ * fresh one both answered "0.0.020". The git commit (injected by the workflow
+ * as NI_GIT_COMMIT, "unknown" for local builds) plus the app description's
+ * compile time and run slot make every image identifiable from the serial
+ * log and from /api/version. */
+const char *ni_build_git(void)
+{
+#ifdef NI_GIT_COMMIT
+    return NI_GIT_COMMIT;
+#else
+    return "unknown";
+#endif
+}
+
+const char *ni_build_time(void)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+    /* esp_app_desc carries the app compile time; the NUL-terminated 16-char
+     * fields are "MMM DD YYYY" / "HH:MM:SS". */
+    return app != NULL ? app->time : "unknown";
+}
+
 /* "<base>/<suffix>" with the legacy base, tolerating a trailing slash. */
 static bool legacy_url(const char *base, const char *suffix, char *out,
                        size_t cap)

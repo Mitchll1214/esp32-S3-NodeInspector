@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -43,6 +44,14 @@ void app_main(void)
      * this one. RTC_NOINIT survives the panic handler's reset. */
     ni_diag_dump_marks();
     ni_diag_mark("boot");
+
+    /* Build identity, first line of logcat on purpose: it is the only way to
+     * tell which commit (and therefore which fix) an image actually contains.
+     * A stale bin burned by mistake reads as the same old time right here. */
+    ESP_LOGI(TAG, "build %s @%s commit %s (slot %s)", ni_fw_version(),
+             ni_build_time(), ni_build_git(),
+             esp_ota_get_running_partition() ? esp_ota_get_running_partition()->label
+                                             : "?");
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {

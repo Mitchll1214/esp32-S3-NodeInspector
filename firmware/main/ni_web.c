@@ -1117,6 +1117,25 @@ static esp_err_t api_cloud_sync(httpd_req_t *req)
  * sorted by RSSI; at most NI_SCAN_MAX entries are returned. */
 #define NI_SCAN_MAX 16
 
+/* GET /api/version: which commit and build time this image carries. Open on
+ * purpose (no admin check): it reveals no secrets and lets a burned device be
+ * identified with one curl before anyone has logged in. */
+static esp_err_t api_version(httpd_req_t *req)
+{
+    const esp_app_desc_t *app = esp_app_get_description();
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    char json[384];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"version\":\"%s\",\"commit\":\"%s\","
+             "\"build_time\":\"%s\",\"build_date\":\"%s\",\"slot\":\"%s\","
+             "\"idf\":\"%s\"}",
+             app != NULL ? app->version : "unknown", ni_build_git(),
+             app != NULL ? app->time : "unknown",
+             app != NULL ? app->date : "unknown", run ? run->label : "?",
+             app != NULL ? app->idf_ver : "unknown");
+    return send_json(req, json);
+}
+
 static esp_err_t api_wifi_scan(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
@@ -1524,6 +1543,8 @@ void ni_web_start(void)
         {.uri = "/api/control/stop", .method = HTTP_POST, .handler = api_control_stop},
         {.uri = "/api/config", .method = HTTP_GET, .handler = api_config_get},
         {.uri = "/api/config", .method = HTTP_POST, .handler = api_config_post},
+        /* Unauthenticated on purpose: one curl names the burned image. */
+        {.uri = "/api/version", .method = HTTP_GET, .handler = api_version},
         {.uri = "/api/sources", .method = HTTP_GET, .handler = api_sources_get},
         {.uri = "/api/sources", .method = HTTP_POST, .handler = api_sources_post},
         {.uri = "/api/sources/probe", .method = HTTP_GET, .handler = api_sources_probe},
