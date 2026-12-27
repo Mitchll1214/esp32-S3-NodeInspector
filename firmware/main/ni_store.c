@@ -1293,12 +1293,17 @@ void ni_store_local_gc(void)
     }
     static const char prefix[] = NI_STORE_MOUNT_POINT "/local_";
     const size_t plen = sizeof(prefix) - 1;
-    ni_source_t rows[NI_MAX_SOURCES];
+    /* Heap, not stack: 16 rows x ~460 B (~7.4 KB). See ni_sources_from_body. */
+    ni_source_t *rows = malloc(NI_MAX_SOURCES * sizeof(ni_source_t));
+    if (rows == NULL) {
+        return;
+    }
     const int n = ni_store_sources(rows, NI_MAX_SOURCES);
 
     flush_lock();
     DIR *dir = opendir(NI_STORE_MOUNT_POINT);
     if (dir == NULL) {
+        free(rows);
         flush_unlock();
         return;
     }
@@ -1338,6 +1343,7 @@ void ni_store_local_gc(void)
     }
     closedir(dir);
     flush_unlock();
+    free(rows);
 }
 
 bool ni_store_local_get(uint16_t source_id, char **out, size_t *out_len)

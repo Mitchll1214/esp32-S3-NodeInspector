@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "ni_store.h"
 #include "nodeinsp/json.h"
 #include "nodeinsp/probe.h"
@@ -127,15 +128,22 @@ int ni_sources_to_json(char *out, size_t cap)
     }
     size_t o = (size_t)head;
 
-    ni_source_t rows[NI_MAX_SOURCES];
+    /* Heap, not stack: 16 rows x ~460 B would take ~7.4 KB off the httpd
+     * task stack (see ni_sources_from_body). */
+    ni_source_t *rows = malloc(NI_MAX_SOURCES * sizeof(ni_source_t));
+    if (rows == NULL) {
+        return -1;
+    }
     const int n = ni_store_sources(rows, NI_MAX_SOURCES);
     for (int i = 0; i < n; i++) {
         const int w = put_source(out, cap, o, &rows[i], i == 0);
         if (w < 0) {
+            free(rows);
             return -1;
         }
         o = (size_t)w;
     }
+    free(rows);
     if (o + 3 > cap) {
         return -1;
     }
@@ -271,8 +279,22 @@ int ni_sources_from_body(const char *body, const char **err)
     }
 
     /* Rows are staged first: the stored table is only replaced once every row
-     * validated, so a bad edit cannot wipe a working configuration. */
-    ni_source_t staged[NI_MAX_SOURCES];
+     * validated, so a bad edit cannot wipe a working configuration.
+     * The staging array is heap-allocated, not stack: 16 rows x ~460 B is
+     * ~7.4 KB, which blew the 10 KB httpd task stack on the first save and
+     * corrupted whatever lived next to it (crash in esp_partition_next when
+     * the following ni_store_flush wrote flash). */
+    ni_source_t *staged = heap_caps_malloc(NI_MAX_SOURCES * sizeof(ni_source_t),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (staged == NULL) {
+        staged = malloc(NI_MAX_SOURCES * sizeof(ni_source_t));
+    }
+    if (staged == NULL) {
+        free(nodes);
+        free(arena);
+        if (err) *err = "out of memory";
+        return -1;
+    }
     int n = 0;
     const char *why = NULL;
     for (const ni_json_value_t *row = arr->first_child; row != NULL;
@@ -295,6 +317,7 @@ int ni_sources_from_body(const char *body, const char **err)
     }
     free(nodes);
     free(arena);
+    free(staged);
     if (why != NULL) {
         if (err) *err = why;
         return -1;

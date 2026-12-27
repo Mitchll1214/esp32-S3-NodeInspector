@@ -339,7 +339,12 @@ bool ni_probe_request(uint16_t source_id)
 
 int ni_probe_request_all(void)
 {
-    ni_source_t rows[NI_MAX_SOURCES];
+    /* Heap, not stack: 16 rows x ~460 B (~7.4 KB) vs an 8 KB task stack.
+     * See ni_sources_from_body. */
+    ni_source_t *rows = malloc(NI_MAX_SOURCES * sizeof(ni_source_t));
+    if (rows == NULL) {
+        return 0;
+    }
     const int n = ni_store_sources(rows, NI_MAX_SOURCES);
     int queued = 0;
     for (int i = 0; i < n; i++) {
@@ -351,6 +356,7 @@ int ni_probe_request_all(void)
             queued++;
         }
     }
+    free(rows);
     return queued;
 }
 

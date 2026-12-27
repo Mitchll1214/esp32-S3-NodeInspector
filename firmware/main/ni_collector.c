@@ -174,7 +174,12 @@ void ni_collector_stats(ni_collector_stats_t *out)
  * being repeated by accident. */
 int ni_collector_ingest_local(uint16_t skip_id)
 {
-    ni_source_t rows[NI_MAX_SOURCES];
+    /* Heap, not stack: 16 rows x ~460 B (~7.4 KB) would blow the caller's
+     * 8 KB stack (app_main / httpd task). See ni_sources_from_body. */
+    ni_source_t *rows = malloc(NI_MAX_SOURCES * sizeof(ni_source_t));
+    if (rows == NULL) {
+        return 0;
+    }
     const int n = ni_store_sources(rows, NI_MAX_SOURCES);
     int fed = 0;
     for (int i = 0; i < n; i++) {
@@ -199,5 +204,6 @@ int ni_collector_ingest_local(uint16_t skip_id)
     if (fed > 0) {
         ni_store_flush();
     }
+    free(rows);
     return fed;
 }
