@@ -176,7 +176,7 @@ static size_t read_whole(const char *path, char **out)
         fclose(f);
         return 0;
     }
-    char *buf = malloc((size_t)size);
+    char *buf = static_cast<char *>(malloc((size_t)size));
     if (buf == NULL) {
         fclose(f);
         return 0;
@@ -349,7 +349,7 @@ static bool seen_reserve(size_t need)
         if (cap > SEEN_ARENA_MAX) {
             cap = SEEN_ARENA_MAX;
         }
-        char *grown = heap_caps_realloc(s_seen_arena, cap, MALLOC_CAP_SPIRAM);
+        char *grown = static_cast<char *>(heap_caps_realloc(s_seen_arena, cap, MALLOC_CAP_SPIRAM));
         if (grown != NULL) {
             s_seen_arena = grown;
             s_seen_arena_cap = cap;
@@ -451,7 +451,7 @@ bool ni_store_seen_uri(uint32_t fingerprint, char *out, size_t cap, size_t *out_
 static bool flush_sources(uint32_t *gen_out)
 {
     const size_t cap = (size_t)NI_MAX_SOURCES * (NI_CACHE_LINE_MAX + 8u) + 64u;
-    char *buf = malloc(cap);
+    char *buf = static_cast<char *>(malloc(cap));
     if (buf == NULL) {
         return false;
     }
@@ -502,7 +502,7 @@ static bool flush_nodes(uint32_t *gen_out)
         return true; /* nothing to do is not a failure */
     }
     const size_t cap = (size_t)n * (NI_CACHE_LINE_MAX + 8u) + 64u;
-    char *buf = malloc(cap);
+    char *buf = static_cast<char *>(malloc(cap));
     if (buf == NULL) {
         return false;
     }
@@ -601,7 +601,7 @@ static bool flush_seen(uint32_t *gen_out)
 static bool flush_progress(uint32_t *gen_out)
 {
     const size_t cap = (size_t)NI_MAX_SOURCES * 96u + 64u;
-    char *buf = malloc(cap);
+    char *buf = static_cast<char *>(malloc(cap));
     if (buf == NULL) {
         return false;
     }
@@ -814,28 +814,32 @@ void ni_store_init(void)
      * the two big ones (nodes, seen ring) degrade to a smaller capacity
      * instead of failing the boot: the device boots, fetches and checks,
      * and the web UI reports the reduced capacity. */
-    s_sources = heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_source_t),
-                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_sources = static_cast<decltype(s_sources)>(
+        heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_source_t),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (s_sources == NULL) {
-        s_sources = calloc(NI_MAX_SOURCES, sizeof(ni_source_t));
+        s_sources = static_cast<decltype(s_sources)>(calloc(NI_MAX_SOURCES, sizeof(ni_source_t)));
     }
-    s_progress = heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_progress_t),
-                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_progress = static_cast<decltype(s_progress)>(
+        heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_progress_t),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (s_progress == NULL) {
-        s_progress = calloc(NI_MAX_SOURCES, sizeof(ni_progress_t));
+        s_progress = static_cast<decltype(s_progress)>(calloc(NI_MAX_SOURCES, sizeof(ni_progress_t)));
     }
-    s_src_staging = heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_source_t),
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_src_staging = static_cast<decltype(s_src_staging)>(
+        heap_caps_calloc(NI_MAX_SOURCES, sizeof(ni_source_t),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (s_src_staging == NULL) {
-        s_src_staging = calloc(NI_MAX_SOURCES, sizeof(ni_source_t));
+        s_src_staging = static_cast<decltype(s_src_staging)>(calloc(NI_MAX_SOURCES, sizeof(ni_source_t)));
     }
 
-    s_nodes = heap_caps_calloc(NI_STORE_MAX_NODES, sizeof(ni_known_node_t),
-                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_nodes = static_cast<decltype(s_nodes)>(
+        heap_caps_calloc(NI_STORE_MAX_NODES, sizeof(ni_known_node_t),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (s_nodes != NULL) {
         s_node_cap = NI_STORE_MAX_NODES;
     } else {
-        s_nodes = calloc(NI_NODES_FALLBACK, sizeof(ni_known_node_t));
+        s_nodes = static_cast<decltype(s_nodes)>(calloc(NI_NODES_FALLBACK, sizeof(ni_known_node_t)));
         if (s_nodes != NULL) {
             s_node_cap = NI_NODES_FALLBACK;
         }
@@ -843,21 +847,23 @@ void ni_store_init(void)
                  s_node_cap, s_node_cap ? "internal RAM" : "disabled");
     }
 
-    s_seen = heap_caps_calloc(NI_STORE_SEEN_CAP, sizeof(seen_row_t),
-                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_seen = static_cast<decltype(s_seen)>(
+        heap_caps_calloc(NI_STORE_SEEN_CAP, sizeof(seen_row_t),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     int seen_cap = NI_STORE_SEEN_CAP;
     if (s_seen == NULL) {
-        s_seen = calloc(NI_SEEN_FALLBACK, sizeof(seen_row_t));
+        s_seen = static_cast<decltype(s_seen)>(calloc(NI_SEEN_FALLBACK, sizeof(seen_row_t)));
         seen_cap = s_seen != NULL ? NI_SEEN_FALLBACK : 0;
         ESP_LOGW(TAG, "seen ring degraded: %d rows (%s)",
                  seen_cap, seen_cap ? "internal RAM" : "disabled");
     }
     s_seen_cap = seen_cap;
 
-    s_seen_bucket = heap_caps_calloc(SEEN_BUCKETS, sizeof(int16_t),
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    s_seen_bucket = static_cast<decltype(s_seen_bucket)>(
+        heap_caps_calloc(SEEN_BUCKETS, sizeof(int16_t),
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (s_seen_bucket == NULL) {
-        s_seen_bucket = calloc(SEEN_BUCKETS, sizeof(int16_t));
+        s_seen_bucket = static_cast<decltype(s_seen_bucket)>(calloc(SEEN_BUCKETS, sizeof(int16_t)));
     }
     if (s_seen_bucket == NULL) {
         /* No bucket index: seen_find() degrades to the linear scan. */
@@ -1294,7 +1300,7 @@ void ni_store_local_gc(void)
     static const char prefix[] = NI_STORE_MOUNT_POINT "/local_";
     const size_t plen = sizeof(prefix) - 1;
     /* Heap, not stack: 16 rows x ~460 B (~7.4 KB). See ni_sources_from_body. */
-    ni_source_t *rows = malloc(NI_MAX_SOURCES * sizeof(ni_source_t));
+    ni_source_t *rows = static_cast<ni_source_t *>(malloc(NI_MAX_SOURCES * sizeof(ni_source_t)));
     if (rows == NULL) {
         return;
     }
@@ -1371,7 +1377,7 @@ bool ni_store_local_get(uint16_t source_id, char **out, size_t *out_len)
     }
     /* Callers treat the body as text: give it a terminator. read_whole() has
      * no spare byte, so the copy is one byte longer. */
-    char *text = malloc(len + 1);
+    char *text = static_cast<char *>(malloc(len + 1));
     if (text == NULL) {
         free(buf);
         return false;

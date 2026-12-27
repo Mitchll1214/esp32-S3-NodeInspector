@@ -10,7 +10,7 @@ idf_component_register(
         "ni_wifi.c"
         "ni_web.c"
         "ni_http_client.cpp"
-        "ni_store.c"
+        "ni_store.cpp"
         "ni_sources_api.c"
         "ni_collector.c"
         "ni_fetch.c"
