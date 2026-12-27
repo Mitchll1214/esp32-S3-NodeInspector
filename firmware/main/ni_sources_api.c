@@ -317,13 +317,14 @@ int ni_sources_from_body(const char *body, const char **err)
     }
     free(nodes);
     free(arena);
-    free(staged);
     if (why != NULL) {
+        free(staged);
         if (err) *err = why;
         return -1;
     }
 
     const int stored = ni_store_sources_replace(staged, n);
+    free(staged);
     if (stored < 0) {
         if (err) *err = "duplicate source id";
         return -1;
