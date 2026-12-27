@@ -122,7 +122,10 @@ jobs:
           rm -f sdkconfig sdkconfig.old
           idf.py set-target esp32s3
           # 版本号写进固件：真机 Web 后台的 fw.version 就是这一串。
-          idf.py -DAPP_PROJECT_VER="${{ steps.ver.outputs.version }}" build \
+          # project.cmake 只认 PROJECT_VER（version.txt → project(VERSION) →
+          # git describe → 默认 "1"）；-DAPP_PROJECT_VER 是没人消费的死变量，
+          # 曾让每次 CI 构建的版本都落到默认值 "1"。
+          idf.py -DPROJECT_VER="${{ steps.ver.outputs.version }}" build \
             2>&1 | tee /tmp/build.log
           idf.py size > /tmp/size.txt || true
           idf.py size-components > /tmp/size-components.txt || true
