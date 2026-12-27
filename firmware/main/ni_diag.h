@@ -5,16 +5,14 @@
 extern "C" {
 #endif
 
-/* Prints the frame the panic handler saved before the previous reboot, plus
- * the breadcrumbs ni_diag_mark() left behind (one log line when there was no
- * panic). Call first in app_main(). */
-void ni_diag_dump_last_panic(void);
+/* Prints the previous boot's breadcrumb trail from RTC memory (if the
+ * previous boot recorded any before dying) and reseeds the ring for the boot
+ * that is starting. Call first in app_main(). */
+void ni_diag_dump_marks(void);
 
-/* Breadcrumb for the boot sequence: "mark: <stage>" plus heap figures. */
+/* Records a boot-stage breadcrumb in RTC memory (printed by the next boot)
+ * and logs it with the current heap figures. */
 void ni_diag_mark(const char *stage);
-
-/* Forgets the breadcrumbs of the previous boot (after they were reported). */
-void ni_diag_clear_marks(void);
 
 #ifdef __cplusplus
 }

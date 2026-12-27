@@ -4,6 +4,7 @@ idf_component_register(
     SRCS
         "app_main.c"
         "ni_config.c"
+        "ni_diag.c"
         "ni_hwinfo.c"
         "ni_state.c"
         "ni_wifi.c"

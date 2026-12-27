@@ -24,6 +24,7 @@
 #include "ni_cloud.h"
 #include "ni_collector.h"
 #include "ni_config.h"
+#include "ni_diag.h"
 #include "ni_fetch.h"
 #include "ni_probe.h"
 #include "ni_hwinfo.h"
@@ -37,6 +38,12 @@ static const char *TAG = "ni_app";
 
 void app_main(void)
 {
+    /* Crash forensics: print the previous boot's breadcrumb trail (present
+     * only when that boot recorded marks before dying), then start recording
+     * this one. RTC_NOINIT survives the panic handler's reset. */
+    ni_diag_dump_marks();
+    ni_diag_mark("boot");
+
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
@@ -46,6 +53,7 @@ void app_main(void)
 
     ni_cfg_load();
     ESP_LOGI(TAG, "device '%s', config loaded", ni_cfg_get()->device_name);
+    ni_diag_mark("cfg-loaded");
 
     /* LittleFS tables (sources, node stats, dedup ring, progress). A mount
      * failure is reported, not fatal: the device keeps working on RAM tables
@@ -56,9 +64,11 @@ void app_main(void)
      * nodes it carried would vanish from the table after a reboot. The store
      * is mounted and the collector owns no task yet, so this runs inline. */
     ni_collector_ingest_local(0);
+    ni_diag_mark("store-mounted");
 
     ni_hwinfo_t hw;
     ni_hwinfo_collect(&hw);
+    ni_diag_mark("hwinfo");
 
     if (!ni_state_start()) {
         ESP_LOGE(TAG, "state machine failed to start");
@@ -66,7 +76,9 @@ void app_main(void)
     }
 
     ni_wifi_start();
+    ni_diag_mark("wifi-started");
     ni_web_start();
+    ni_diag_mark("web-started");
     /* Downloader scheduler: it only fetches while the state machine reports
      * RUNNING, so creating it here does not violate the IDLE contract. */
     ni_fetch_start();
@@ -85,10 +97,12 @@ void app_main(void)
     if (!ni_cloud_start()) {
         ESP_LOGE(TAG, "cloud task failed to start");
     }
+    ni_diag_mark("tasks-started");
 
     /* Boot is complete: the state machine enters IDLE (unarmed). The device
      * performs no collection or checking until /api/control/start. */
     ni_state_post(NI_EV_BOOT_DONE);
+    ni_diag_mark("idle-entered");
 
     /* app_main's 8 KB stack is pure overhead once every subsystem task is
      * running: returning into a self-delete frees it back to the heap. */

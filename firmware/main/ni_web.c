@@ -17,6 +17,7 @@
 #include "ni_cloud.h"
 #include "ni_config.h"
 #include "ni_collector.h"
+#include "ni_diag.h"
 #include "ni_fetch.h"
 #include "ni_hwinfo.h"
 #include "ni_probe.h"
@@ -240,6 +241,9 @@ static esp_err_t api_logout(httpd_req_t *req)
 
 static esp_err_t api_state(httpd_req_t *req)
 {
+    /* The poller hits this every second: the last mark written before a crash
+     * names the handler that was running when the heap blew up. */
+    ni_diag_mark("http:/api/state");
     ni_state_snapshot_t snap;
     ni_state_snapshot(&snap);
     ni_hwinfo_t hw;
@@ -1647,6 +1651,7 @@ static const char NI_INDEX_HTML[] =
 
 static esp_err_t index_page(httpd_req_t *req)
 {
+    ni_diag_mark("http:/");
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
     /* No caching: the page ships with the firmware, so a stale copy after an

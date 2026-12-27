@@ -1,16 +1,20 @@
 /*
- * Node Inspector — temporary boot diagnostics (panic forensics + stage marks).
+ * Node Inspector — temporary boot diagnostics (stage breadcrumbs in RTC).
  *
- * Purpose: the board reboots about 1.5 s after `ni_state: state BOOT -> IDLE`
- * with a StoreProhibited fault at an address in the flash data window
- * (EXCVADDR 0x8200ceca), and the reported backtrace is identical across
- * separately built images. This file makes such a fault traceable:
+ * Purpose: the board reboots ~1.5 s after `ni_state: state BOOT -> IDLE`
+ * (StoreProhibited at 0x8200ceca), and the crash signature is identical
+ * across separately built images. This file answers "which stage had been
+ * reached" without a serial monitor attached at the moment of the crash:
  *
- *   - ni_diag_dump_last_panic() reads the frame the panic handler saved in RTC
- *     memory before it rebooted, so the faulting PC is known even when no
- *     serial monitor was attached at the moment of the crash.
- *   - ni_diag_mark("...") stamps the boot sequence, so the last stage reached
- *     before the crash is visible in the next boot's log.
+ *   - ni_diag_mark("stage") appends a breadcrumb to a ring buffer in
+ *     RTC_NOINIT memory, which survives the panic handler's software reset.
+ *   - ni_diag_dump_marks() prints the previous boot's trail first thing on
+ *     the next boot, so the log always shows the last stages before death.
+ *
+ * Note: the IDF panic handler does NOT save its register frame to RTC, so
+ * there is nothing to read back except our own breadcrumbs. The PC /
+ * EXCVADDR dump still comes from the serial log; symbolising it needs
+ * `idf.py monitor` (or addr2line) against the exact ELF that was flashed.
  *
  * Remove this file (and its calls in app_main.c) once the fault is fixed.
  */
@@ -25,86 +29,55 @@
 
 static const char *TAG = "ni_diag";
 
-/* Mirror of the ESP-IDF panic-saved frame (`panic_info_t`, IDF 5.5
- * components/esp_system/panic.c). It lives in RTC_NOINIT memory and survives
- * the RTC_SW_CPU_RST reset the handler performs:
- *
- *   typedef struct { uint32_t exccause, excvaddr, excsave1..5,
- *                    epc1..7, eps2..6, ps, sar, core_id; } panic_info_t;
- *
- * The layout is pinned by the size check below: a future IDF that reorders it
- * then shows up as a rejected frame instead of a wrong but plausible PC. */
-typedef struct {
-    uint32_t exccause;
-    uint32_t excvaddr;
-    uint32_t excsave[5]; /* a0..a3, and the caller's frame bits */
-    uint32_t epc1, epc2, epc3, epc4, epc5, epc6, epc7;
-    uint32_t eps2, eps3, eps4, eps5, eps6;
-    uint32_t ps, sar, core_id;
-} ni_diag_panic_info_t;
-
-#define NI_DIAG_MARKS 8
-
-/* Same section the IDF handler uses, so it is restored on the next boot. */
-static RTC_NOINIT_ATTR ni_diag_panic_info_t s_panic;
-/* Breadcrumbs left by ni_diag_mark(): the last stages reached. */
-static RTC_NOINIT_ATTR struct {
-    volatile uint32_t next;
-    char text[NI_DIAG_MARKS][32];
-} s_marks;
-
-_Static_assert(sizeof(ni_diag_panic_info_t) == 25 * 4, "panic_info_t layout");
-
-static bool is_code(uint32_t pc)
+static const char *reset_reason_name(esp_reset_reason_t r)
 {
-    /* ESP32-S3 instructions: IROM (0x400D_0000..0x4040_0000), IRAM, and the
-     * XIP app at 0x4200_0000+. Data and RTC addresses are not code. */
-    return (pc >= 0x400D0000u && pc < 0x40400000u) ||
-           (pc >= 0x40370000u && pc < 0x40390000u) ||
-           (pc >= 0x42000000u && pc < 0x44000000u);
+    switch (r) {
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_TASK_WDT: return "task-wdt";
+    case ESP_RST_INT_WDT: return "int-wdt";
+    case ESP_RST_POWERON: return "power-on";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_DEEPSLEEP: return "deep-sleep";
+    default: return "other";
+    }
 }
 
-void ni_diag_dump_last_panic(void)
+/* Breadcrumb trail: 24 chars each, ring of 16 (~400 bytes of RTC slow mem).
+ * RTC_NOINIT is neither initialised on reset nor cleared, so the values seen
+ * on the first-ever boot are flash garbage: the magic word guards against
+ * reporting that garbage as a trail. */
+#define NI_DIAG_MARKS 16
+#define NI_DIAG_MAGIC 0x4E494447u /* "NIDG" */
+
+static RTC_NOINIT_ATTR struct {
+    uint32_t magic;
+    volatile uint32_t next;
+    char text[NI_DIAG_MARKS][24];
+} s_marks;
+
+void ni_diag_dump_marks(void)
 {
-    const ni_diag_panic_info_t *const p = &s_panic;
-    /* exccause is gated to the panic-handler values (load/store errors and
-     * prohibited load/store); anything else means RTC held no frame. */
-    const bool is_panic = p->exccause == 3u || p->exccause == 28u ||
-                          p->exccause == 29u;
-    if (!is_panic || !is_code(p->epc1)) {
-        ESP_LOGI(TAG, "no panic frame in RTC (exccause=%" PRIu32
-                 " pc=0x%08" PRIx32 ")",
-                 (uint32_t)p->exccause, (uint32_t)p->epc1);
+    if (s_marks.magic != NI_DIAG_MAGIC) {
+        /* First boot after power-on (or the region was erased): seed it. */
+        memset((void *)&s_marks, 0, sizeof(s_marks));
+        s_marks.magic = NI_DIAG_MAGIC;
+        ESP_LOGI(TAG, "no previous boot trail (RTC seeded)");
         return;
     }
-    /* Exccause 29 = StoreProhibited: 0x8200____ is the high bank of the PSRAM
-     * data window, so something wrote through a pointer that came out of our
-     * own static data (or a miscalculated offset), not a wild stack write. */
-    ESP_LOGE(TAG, "LAST PANIC: exccause=%" PRIu32 " excvaddr=0x%08" PRIx32
-             " pc=0x%08" PRIx32 " ps=0x%08" PRIx32 " core=%" PRIu32,
-             (uint32_t)p->exccause, (uint32_t)p->excvaddr, (uint32_t)p->epc1,
-             (uint32_t)p->ps, (uint32_t)p->core_id);
-    /* A0 carries the caller's return address in a windowed call: with the PC
-     * that is the outer frame of the faulting function. The A1 stack pointer
-     * is not part of the saved frame, so no synthesized backtrace is printed
-     * here; `idf.py monitor` shows the full list on the crash itself. */
-    ESP_LOGE(TAG, "  a0=0x%08" PRIx32 " a2=0x%08" PRIx32 " a3=0x%08" PRIx32
-             " a4=0x%08" PRIx32 " a5=0x%08" PRIx32,
-             (uint32_t)p->excsave[0], (uint32_t)p->excsave[1],
-             (uint32_t)p->excsave[2], (uint32_t)p->excsave[3],
-             (uint32_t)p->excsave[4]);
-    ESP_LOGE(TAG, "  epc2=0x%08" PRIx32 " epc3=0x%08" PRIx32
-             " epc4=0x%08" PRIx32 " epc5=0x%08" PRIx32,
-             (uint32_t)p->epc2, (uint32_t)p->epc3, (uint32_t)p->epc4,
-             (uint32_t)p->epc5);
-    /* CPENABLE (PS bit 18) set => coprocessor/float state was live. */
-    ESP_LOGE(TAG, "  cpenable=%" PRIu32, (uint32_t)((p->ps >> 18) & 3u));
+    ESP_LOGE(TAG, "previous boot breadcrumb trail (reset reason: %s):",
+             reset_reason_name(esp_reset_reason()));
+    /* Ring order: (next + i) walks oldest -> newest, so the trail reads like
+     * the boot log. Empty slots were never written during that boot. */
     for (uint32_t i = 0; i < NI_DIAG_MARKS; i++) {
         const char *m = s_marks.text[(s_marks.next + i) % NI_DIAG_MARKS];
-        if (m[0] != '\0' && m[0] != '\xff') {
-            ESP_LOGE(TAG, "  previous mark: %s", m);
+        if (m[0] != '\0') {
+            ESP_LOGE(TAG, "  %u: %s", (unsigned)(i + 1), m);
         }
     }
+    /* Reset for the boot that is starting now. */
+    memset((void *)&s_marks, 0, sizeof(s_marks));
+    s_marks.magic = NI_DIAG_MAGIC;
 }
 
 void ni_diag_mark(const char *stage)
@@ -113,12 +86,7 @@ void ni_diag_mark(const char *stage)
     strncpy((char *)s_marks.text[slot], stage, sizeof(s_marks.text[slot]) - 1);
     ((char *)s_marks.text[slot])[sizeof(s_marks.text[slot]) - 1] = '\0';
     s_marks.next = (s_marks.next + 1) % NI_DIAG_MARKS;
-    ESP_LOGI(TAG, "mark: %s (free heap %" PRIu32 ", min ever %" PRIu32 ")",
-             stage, (uint32_t)esp_get_free_heap_size(),
+    ESP_LOGI(TAG, "mark: %s (free heap %" PRIu32 ", min %" PRIu32 ")", stage,
+             (uint32_t)esp_get_free_heap_size(),
              (uint32_t)esp_get_minimum_free_heap_size());
-}
-
-void ni_diag_clear_marks(void)
-{
-    memset((void *)&s_marks, 0, sizeof(s_marks));
 }
