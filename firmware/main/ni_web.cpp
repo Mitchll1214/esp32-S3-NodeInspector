@@ -568,7 +568,7 @@ static esp_err_t api_sources_local_get(httpd_req_t *req)
      * in a PSRAM buffer: the escaped worst case adds one byte per control
      * character, and the source itself is capped at NI_SOURCE_PASTE_MAX. */
     const size_t need = len * 2u + 64u;
-    char *out = malloc(need);
+    char *out = static_cast<char *>(malloc(need));
     if (out == NULL) {
         free(body);
         return send_err(req, "500 Internal Server Error", "out of memory");

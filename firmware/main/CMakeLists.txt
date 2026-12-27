@@ -8,7 +8,7 @@ idf_component_register(
         "ni_hwinfo.c"
         "ni_state.c"
         "ni_wifi.cpp"
-        "ni_web.c"
+        "ni_web.cpp"
         "ni_http_client.cpp"
         "ni_store.cpp"
         "ni_sources_api.c"
