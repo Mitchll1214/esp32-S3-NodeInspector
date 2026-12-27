@@ -1658,8 +1658,11 @@ static esp_err_t index_page(httpd_req_t *req)
 void ni_web_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 16 routes below; the IDF default is 8, so raise it explicitly. */
-    config.max_uri_handlers = 20;
+    /* 26 routes below (20 exact + 6 "/api/sources/" prefix rules); the IDF
+     * default is 8. Each URI+method pair occupies one slot, and a slot that
+     * runs out is a silent 404 for that endpoint, so this must never fall
+     * below the table size. */
+    config.max_uri_handlers = 32;
     /* The web task renders node/history JSON (multi-KB) and parses a source
      * table body, so it needs more stack than the default 4 KB. */
     config.stack_size = 10240;
