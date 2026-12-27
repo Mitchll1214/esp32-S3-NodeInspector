@@ -1,7 +1,7 @@
 /*
  * Node Inspector — source management API helpers (stage 2, p2_store).
  *
- * The handlers live in ni_web.c; this file only converts between the stored
+ * The handlers live in ni_web.cpp; this file only converts between the stored
  * ni_source_t rows and JSON, so the HTTP code stays about HTTP.
  */
 #ifndef NI_SOURCES_API_H
