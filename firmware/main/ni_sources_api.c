@@ -206,7 +206,10 @@ static int parse_row(const ni_json_value_t *obj, ni_source_t *s,
     if (en == NULL) {
         /* absent: keep the default (a new row is on by default) */
     } else if (en->type == NI_JSON_BOOL) {
-        s->enabled = en->number != 0;
+        /* The parser stores literals in .boolean (json.c), not .number —
+         * reading .number here made every explicit "enabled":true save as
+         * enabled=false. */
+        s->enabled = en->boolean;
     } else if (en->type == NI_JSON_STRING) {
         s->enabled = parse_bool(en->str);
     } else if (en->type == NI_JSON_NUMBER) {

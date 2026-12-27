@@ -1034,7 +1034,7 @@ static esp_err_t api_sources_probe_run(httpd_req_t *req)
             return send_err(req, "400 Bad Request", "body is not valid JSON");
         }
         const ni_json_value_t *v = ni_json_get(root, "all");
-        if (v != NULL && ((v->type == NI_JSON_BOOL && v->number != 0) ||
+        if (v != NULL && ((v->type == NI_JSON_BOOL && v->boolean) ||
                           (v->type == NI_JSON_STRING && strcmp(v->str, "true") == 0))) {
             all = true;
         } else {
