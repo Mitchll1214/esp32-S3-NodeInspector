@@ -81,8 +81,6 @@ jobs:
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
 
       - name: 生成版本号
         id: ver

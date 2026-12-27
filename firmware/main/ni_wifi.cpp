@@ -51,6 +51,14 @@ static bool s_inited;
 /* True once the setup AP is running. The AP stays up for the whole boot
  * (APSTA) so 192.168.4.1 remains reachable after credentials are saved. */
 static bool s_ap_up;
+/* The driver stays in the mode set by the last esp_wifi_set_mode(), and mode
+ * changes rebuild the interfaces, so a call is only issued when the wanted
+ * mode is not already in place. The flag flips only after a successful call so
+ * a failed one stays retryable. WIFI_MODE_NULL would be the natural "not set
+ * yet" value, but a plain flag keeps this independent of which enum members
+ * the host stub happens to carry. */
+static bool s_mode_set;
+static wifi_mode_t s_mode;
 
 static esp_netif_t *s_sta;
 static esp_netif_t *s_ap;
@@ -234,17 +242,22 @@ static bool start_setup_ap(void)
     /* APSTA, always: the station interface must stay alive next to the AP so
      * credentials saved through the setup page connect without a reboot.
      *
-     * set_mode() is only issued while the driver is not running yet (first
-     * boot). Once the radio is up, a redundant call rebuilds the station
-     * interface and tears down the very connection
-     * ni_wifi_apply_credentials() is about to re-establish: that is what made
-     * "save credentials" drop the AP and the station together, leaving
-     * 192.168.4.1 unreachable. */
-    if (!s_inited) {
-        if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
-            ESP_LOGE(TAG, "cannot switch to APSTA mode");
+     * This used to be gated on !s_inited, which ni_wifi_start() sets before it
+     * calls here — so the mode was never issued at all and the driver stayed in
+     * its default STA mode. Gate on the recorded mode instead: a redundant
+     * set_mode() while the radio is up rebuilds the station interface and tears
+     * down the connection ni_wifi_apply_credentials() is about to re-establish,
+     * which is what once made "save credentials" drop the AP and the station
+     * together. A matching s_mode makes this a no-op. */
+    if (!s_mode_set || s_mode != WIFI_MODE_APSTA) {
+        const esp_err_t mode_err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (mode_err != ESP_OK) {
+            ESP_LOGE(TAG, "cannot switch to APSTA mode: %s (%d)",
+                     esp_err_to_name(mode_err), (int)mode_err);
             return false;
         }
+        s_mode = WIFI_MODE_APSTA;
+        s_mode_set = true;
     }
     if (esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK) {
         ESP_LOGE(TAG, "cannot apply setup AP config");
@@ -474,7 +487,11 @@ const char *ni_wifi_sta_ssid(void)
  * started, and with no credentials stored that is exactly the state the
  * device boots into. A scan is a read-only operation, so start the station
  * just long enough to run it; on_wifi_event() must not try to connect while
- * we are doing this (see the s_scan_running check there). */
+ * we are doing this (see the s_scan_running check there).
+ *
+ * Every failure returns its own driver error. The first version collapsed all
+ * of them into ESP_FAIL, which surfaced on the web as a bare 409 "ESP_FAIL"
+ * and sent us looking at the route table while the radio was the problem. */
 static esp_err_t scan_prepare_station(void)
 {
     if (s_state != NI_WIFI_AP_ONLY) {
@@ -485,11 +502,38 @@ static esp_err_t scan_prepare_station(void)
     /* A placeholder SSID is required by the driver; nothing is ever joined
      * because the auto-connect on STA_START is suppressed. */
     snprintf((char *)sta.sta.ssid, sizeof(sta.sta.ssid), "ni-scan");
-    if (esp_wifi_set_config(WIFI_IF_STA, &sta) != ESP_OK) {
-        return ESP_FAIL;
+    if (!s_mode_set || s_mode != WIFI_MODE_APSTA) {
+        const esp_err_t mode_err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (mode_err != ESP_OK) {
+            ESP_LOGW(TAG, "scan: cannot switch to APSTA: %s (%d)",
+                     esp_err_to_name(mode_err), (int)mode_err);
+            return mode_err;
+        }
+        s_mode = WIFI_MODE_APSTA;
+        s_mode_set = true;
     }
+    const esp_err_t cfg_err = esp_wifi_set_config(WIFI_IF_STA, &sta);
+    if (cfg_err != ESP_OK) {
+        ESP_LOGW(TAG, "scan: cannot set placeholder station config: %s (%d)",
+                 esp_err_to_name(cfg_err), (int)cfg_err);
+        return cfg_err;
+    }
+    /* The radio is already up whenever the setup AP is serving this request,
+     * and esp_wifi_start() then reports that it was already started instead of
+     * ESP_OK. Treating any non-zero answer as a failure aborted every scan on a
+     * device that boots with no credentials — the only state this branch runs
+     * in. Only a hard failure should stop the scan, so the "already started"
+     * case is recognised by name where the header provides it and otherwise
+     * ignored, because by this point the station config was accepted and the
+     * driver is up either way. */
     const esp_err_t rc = esp_wifi_start();
-    if (rc != ESP_OK && rc != ESP_ERR_WIFI_CONN) {
+    if (rc != ESP_OK && rc != ESP_ERR_WIFI_CONN
+#ifdef ESP_ERR_WIFI_START
+        && rc != ESP_ERR_WIFI_START
+#endif
+    ) {
+        ESP_LOGW(TAG, "scan: cannot start the station: %s (%d)",
+                 esp_err_to_name(rc), (int)rc);
         return rc;
     }
     s_scan_sta_bootstrapped = true;
