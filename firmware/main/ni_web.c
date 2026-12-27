@@ -969,7 +969,7 @@ static esp_err_t api_checks_run(httpd_req_t *req)
     if (!admin_ok(req)) {
         return send_err(req, "401 Unauthorized", "admin password required");
     }
-    if (strcmp(ni_state_current_name(), "running") != 0) {
+    if (strcmp(ni_state_current_name(), ni_state_name(NI_STATE_RUNNING)) != 0) {
         /* The checker only claims work while RUNNING (§9.1); say so instead of
          * reporting a queued run that would never happen. */
         return send_err(req, "409 Conflict", "device is not running");

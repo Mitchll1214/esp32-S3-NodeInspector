@@ -439,7 +439,10 @@ static void run_one(int index)
 
 static bool state_running(void)
 {
-    return strcmp(ni_state_current_name(), "running") == 0;
+    /* ni_state_name() returns the upper-case NI_STATE_RUNNING spelling; a
+     * lower-case literal here never matched, so the checker task never claimed
+     * work and /api/checks/run reported "device is not running" while it was. */
+    return strcmp(ni_state_current_name(), ni_state_name(NI_STATE_RUNNING)) == 0;
 }
 
 static void checker_task(void *arg)
