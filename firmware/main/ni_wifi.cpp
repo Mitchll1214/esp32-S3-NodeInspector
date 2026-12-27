@@ -259,7 +259,15 @@ static bool start_setup_ap(void)
     const ni_cfg_t *cfg = ni_cfg_get();
     const char *ap_pass =
         cfg->admin_pass[0] != '\0' ? cfg->admin_pass : NI_SETUP_AP_PASS_DEFAULT;
-    snprintf((char *)ap.ap.password, sizeof(ap.ap.password), "%s", ap_pass);
+    /* admin_pass is char[65] and the default "12345678", so a copy into the
+     * 64-byte WPA2 key field (whose NUL terminator is optional) can never
+     * truncate — but the compiler cannot see through the ternary and folds the
+     * 65-byte worst case into -Werror=format-truncation. Use a bounded memcpy
+     * of the strnlen result instead: same bytes, copy bounded by the key size,
+     * and no truncation warning to suppress. */
+    size_t pass_len = ni_strnlen_local(ap_pass, sizeof(ap.ap.password) - 1);
+    memcpy(ap.ap.password, ap_pass, pass_len);
+    ap.ap.password[pass_len] = '\0';
 
     /* APSTA, always: the station interface must stay alive next to the AP so
      * credentials saved through the setup page connect without a reboot.
