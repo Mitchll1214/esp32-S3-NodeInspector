@@ -102,29 +102,29 @@ ni_http_result_t ni_http_fetch(const ni_http_req_t *req, ni_http_resp_t *resp)
         return NI_HTTP_INTERNAL;
     }
 
-    const bool is_post = req->body != NULL;
-    esp_http_client_config_t cfg = {
-        .url = req->url,
-        .method = is_post ? HTTP_METHOD_POST : HTTP_METHOD_GET,
-        .event_handler = on_event,
-        .timeout_ms = (int)req->timeout_ms,
-        .buffer_size = 2048,
-        /* API and subscriptions are HTTPS: verify against the IDF bundle.
-         * There is deliberately no "skip verification" switch. */
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .keep_alive_enable = false,
-        .disable_auto_redirect = false,
-    };
+    const bool is_post = (req->body != NULL);
+    /* C++ (unlike C) has no designated initialisers, so every field of the
+     * IDF config struct is set explicitly instead. */
+    esp_http_client_config_t cfg = {};
+    cfg.url = req->url;
+    cfg.method = is_post ? HTTP_METHOD_POST : HTTP_METHOD_GET;
+    cfg.event_handler = on_event;
+    cfg.timeout_ms = (int)req->timeout_ms;
+    cfg.buffer_size = 2048;
+    /* API and subscriptions are HTTPS: verify against the IDF bundle.
+     * There is deliberately no "skip verification" switch. */
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    cfg.keep_alive_enable = false;
+    cfg.disable_auto_redirect = false;
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
     if (cli == NULL) {
         return NI_HTTP_INTERNAL;
     }
 
-    ctx_t ctx = {
-        .out = req->out,
-        .out_cap = req->out_cap,
-        .max_bytes = req->max_bytes,
-    };
+    ctx_t ctx = {};
+    ctx.out = req->out;
+    ctx.out_cap = req->out_cap;
+    ctx.max_bytes = req->max_bytes;
     if (req->out != NULL && req->out_cap > 0) {
         req->out[0] = '\0';
     }

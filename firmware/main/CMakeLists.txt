@@ -9,7 +9,7 @@ idf_component_register(
         "ni_state.c"
         "ni_wifi.c"
         "ni_web.c"
-        "ni_http_client.c"
+        "ni_http_client.cpp"
         "ni_store.c"
         "ni_sources_api.c"
         "ni_collector.c"
@@ -39,7 +39,7 @@ idf_component_register(
         esp_psram
         # esp_app_desc.h -> ni_config.c / ni_web.c (firmware version in the UI).
         esp_app_format
-        # esp_crt_bundle.h -> ni_http_client.c (TLS trust for GitHub/cloud).
+        # esp_crt_bundle.h -> ni_http_client.cpp (TLS trust for GitHub/cloud).
         esp-tls
 )
 
