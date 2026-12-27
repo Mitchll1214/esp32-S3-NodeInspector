@@ -13,7 +13,8 @@
 固件（本机无 ESP-IDF，构建走 GitHub Actions）：
 
 ```bash
-# Actions → 「固件构建与发布」 → Run workflow → 填版本号
+# Actions → 「固件构建与发布」 → Run workflow（不用填版本号，
+#          版本号自动取 v1.0-<7 位短 SHA>）
 # 产物在该次运行的 Artifacts，同时发到 Releases
 ```
 

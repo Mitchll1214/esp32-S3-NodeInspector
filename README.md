@@ -232,28 +232,24 @@ npx wrangler deploy
 
 ### 方式一：GitHub Actions（推荐，不用装工具链）
 
-推送到 `main` / `master`、或提 PR，会自动跑主机测试并构建固件；产物在该次
-Actions 运行的 Artifacts 里。
+在 Actions 页面选「固件构建与发布」→ **Run workflow**，**不需要填版本号**：
+版本号自动取 **`v1.0-<7 位提交短 SHA>`**（如 `v1.0-0754e1c`），同时作为
+Release tag 与固件内的版本号（真机 `/api/version` 可见）。同一提交重复构建会
+覆盖同名 Release，不同提交各留一个，历史全部保留。
 
-发布正式版本：
-
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-会创建 Release，并附上可直接烧录的镜像。也可在 Actions 页面手动触发
-`workflow_dispatch` 并指定 ESP-IDF 版本 / 发布 tag。
+构建只手动触发：push / PR / 打 tag 都不会自动跑固件构建，避免未经确认就发出固件。
 
 产物说明：
 
 | 文件 | 用途 |
 | --- | --- |
-| `nodeinspector-factory-16MB.bin` | **首次烧录 / 升级**：0x0 起的合并镜像 |
-| `nodeinspector-ota.bin` | 仅应用分区，为将来的 OTA 通道预留，**当前无法上传到设备** |
-| `bootloader.bin`、`partition-table.bin`、`ota_data_initial.bin`、`nodeinspector.bin` | 分片烧录用 |
-| `flasher_args.json` | `esptool.py write_flash @flasher_args.json` |
-| `build.log`、`size.txt`、`size-components.txt` | 排查构建问题 |
+| `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：0x0 起、填满 16 MB 的合并镜像 |
+| `nodeinspector-ota.bin` | 仅应用分区，为后续 Web OTA 在线升级预留（当前固件还没有上传接口） |
+| `nodeinspector.elf` / `nodeinspector.map` | 崩溃 backtrace 地址反解 |
+| `build-info.txt` | 版本、提交、IDF 版本、构建序号 |
+
+不再产出分片 `bootloader.bin` 等单体 bin 与 `flasher_args.json`：内容已全部
+包含在 factory 镜像里。
 
 ### 方式二：本地 ESP-IDF
 
@@ -263,14 +259,10 @@ git push origin v0.1.0
 cd firmware
 rm -f sdkconfig sdkconfig.old      # 从 sdkconfig.defaults 重新生成
 idf.py set-target esp32s3
-idf.py build
+# 版本号与 CI 规则一致：v1.0-<7 位短 SHA>；不传时会落到默认值 "1"。
+export NI_GIT_COMMIT="$(git rev-parse --short=7 HEAD)"
+idf.py -DPROJECT_VER="v1.0-$NI_GIT_COMMIT" build
 idf.py -p <PORT> flash monitor
-```
-
-只换应用、保留现场数据的分片烧法：
-
-```sh
-esptool.py --chip esp32s3 -p <PORT> -b 460800 write_flash 0x20000 nodeinspector.bin
 ```
 
 > 重烧 factory 合并镜像会覆盖 `nvs`（Wi-Fi 凭据、后台密码、数据源、云端设置）

@@ -11,34 +11,41 @@ Actions 页面选 `firmware` → Run workflow，CI 在 Linux + ESP-IDF 容器里
 
 ## 1. 触发方式
 
-只有一种：**手动 `workflow_dispatch`**。
+只有一种：**手动 `workflow_dispatch`**，**不需要填版本号**。
 
-在 Actions 页面点击 `firmware` → **Run workflow**，可填两个输入：
+在 Actions 页面点击 `firmware` → **Run workflow**，只有一个可选输入：
 
 | 输入 | 说明 | 默认 |
 | --- | --- | --- |
-| `idf_version` | ESP-IDF 容器 tag | `v5.5.1` |
-| `release_tag` | 填了才创建 GitHub Release（如 `v0.1.0`）；留空只构建并上传 artifact | 空 |
+| `idf_version` | ESP-IDF 容器 tag，留空用默认值 | `v5.5.1` |
 
-- 只填 `idf_version`：跑主机测试 + 构建，产物作为 workflow artifact 上传。
-- 填了 `release_tag`：构建完成后再创建同名 GitHub Release，附带烧录镜像。
+版本号全自动生成：**`v1.0-<提交短 SHA（7 位）>`**，例如 `v1.0-0754e1c`。它同时是
 
-发布示例：在 Actions 页面手动触发时把 `release_tag` 填成 `v0.1.0` 即可。
+- GitHub Release 的 tag 和标题；
+- 写进固件的 `PROJECT_VER`（真机 `/api/version` 与 Web 后台的 `fw.version` 直接可见）；
+- 启动日志首行的提交号（`NI_GIT_COMMIT`），与版本号里的 SHA 一致。
+
+同一个提交重复构建：**覆盖**同名 tag 与 Release，附件替换成最新那次的产物；
+不同提交各留一个 Release，历史全部保留。
+
+push / PR / 打 tag 都不会自动触发，避免每次提交都消耗 CI 时间、也避免未经确认就发出固件。
 
 ---
 
 ## 2. 产物说明
 
-每次构建后，在 Actions → 该次运行 → Artifacts 下载 `firmware-esp32s3-<sha>`，或
-在 Release 页面直接下载：
+每次构建只产出三样东西，都在 Actions → 该次运行 → Artifacts
+（`固件-esp32s3-v1.0-<sha>`）以及 Release 里：
 
 | 文件 | 用途 |
 | --- | --- |
-| `nodeinspector-factory-16MB.bin` | **首次烧录**：从 0x0 开始的合并镜像，含 bootloader、分区表、ota_data 和应用 |
-| `nodeinspector-ota.bin` | **OTA 升级**：只含应用分区 |
-| `bootloader.bin` / `partition-table.bin` / `ota_data_initial.bin` / `nodeinspector.bin` | 分片烧录时用 |
-| `flasher_args.json` | `esptool.py write_flash @flasher_args.json` 可直接使用 |
-| `bootloader.bin` 等 + `build.log` / `size.txt` | 排查构建问题 |
+| `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：从 0x0 起、按 16 MB 填满的合并镜像，含 bootloader、分区表、ota_data 和应用 |
+| `nodeinspector-ota.bin` | 仅应用分区，为后续 Web OTA 在线升级预留（当前固件还没有上传接口） |
+| `nodeinspector.elf` / `nodeinspector.map` | 串口崩溃 backtrace 的地址反解，必须与镜像同一次构建 |
+| `build-info.txt` | 版本号、提交、IDF 版本、构建序号对照 |
+
+不再产出分片 `bootloader.bin` 等单体 bin 与 `flasher_args.json`：
+内容已被 factory 镜像全部包含，单独下载没有额外用处。
 
 ---
 
@@ -65,25 +72,20 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 ## 4. 之后的升级（重烧）
 
 当前版本固件**没有** Web 后台的 OTA 上传接口（`ni_web.cpp` 里没有 `/api/ota`
-路由，也没有 `esp_ota_write` 调用），所以升级仍然走 USB：
+路由，也没有 `esp_ota_write` 调用），所以升级仍然走 USB，烧的还是同一块整片镜像：
 
 ```sh
 esptool.py --chip esp32s3 -p <PORT> -b 460800 \
   write_flash 0x0 nodeinspector-factory-16MB.bin
 ```
 
-重烧 factory 镜像会覆盖 `nvs`（Wi-Fi 凭据、后台密码、数据源、云端设置）和
-`storage`（节点表、检测历史、同步队列），即等于恢复出厂。只想换固件、保留
-数据的分片烧法：
+> 注意：整片烧录会覆盖 `nvs`（Wi-Fi 凭据、后台密码、数据源、云端设置）和
+> `storage`（节点表、检测历史、同步队列），即等于恢复出厂。
 
-```sh
-esptool.py --chip esp32s3 -p <PORT> -b 460800 \
-  write_flash 0x20000 nodeinspector.bin
-```
-
-`nodeinspector-ota.bin` 只含应用分区，是为以后接入 `esp_https_ota` 预留的，
-现在**不能**直接上传到设备。分区表里预留了两个 3.5 MB 的 OTA 槽
-（`ota_0` / `ota_1`），接线后可以做到失败回滚。
+构建产物**不再包含**分片 `nodeinspector.bin` 与 `flasher_args.json`：
+factory 镜像本身已含全部分片内容。`nodeinspector-ota.bin` 仍然产出——它只含
+应用分区，是将来接入 `esp_https_ota` 后的在线升级包；分区表里保留了两个
+3.5 MB 的 `ota_0` / `ota_1` 槽，接线后可以做到升级与失败回滚。
 
 ---
 
@@ -108,7 +110,9 @@ CC=gcc sh tools/host_test.sh
 cd firmware
 rm -f sdkconfig sdkconfig.old
 idf.py set-target esp32s3
-idf.py build
+# 版本号与 CI 规则相同：v1.0-<7 位短 SHA>。不传 PROJECT_VER 时固件会落到默认值 "1"。
+export NI_GIT_COMMIT="$(git rev-parse --short=7 HEAD)"
+idf.py -DPROJECT_VER="v1.0-$NI_GIT_COMMIT" build
 idf.py -p <PORT> flash monitor
 ```
 
@@ -122,7 +126,8 @@ CI 里的命令与上面完全一致，唯一的差别是：CI 每次都会先�
 | 现象 | 处理 |
 | --- | --- |
 | `host tests` 失败 | 纯 C 核心的回归，先本地 `CC=gcc sh tools/host_test.sh` 复现 |
-| `set-target` 报错找不到 IDF | 容器镜像 tag 与 `IDF_VERSION` 不匹配，改 `workflow_dispatch` 的 `idf_version` |
+| `set-target` 报错找不到 IDF | 容器镜像 tag 与 `idf_version` 输入不匹配（`env.IDF_VER`），改 `workflow_dispatch` 的 `idf_version` |
+| 同一提交重跑后 Release 附件是旧的 | 看该次运行里 `创建 / 覆盖 Release` 步骤是否成功；同 tag 的发布会串行（`concurrency`），等前一次结束再重试 |
 | 管理器组件下载失败 | 缓存键含 `idf_component.yml`，重试一次；`joltwallet/littlefs` 版本已固定 |
 | 烧录后反复重启 | 多半是 PSRAM 配置：必须用 R8N16 板（八线 PSRAM），串口日志会打印 `SPIRAM` 初始化失败 |
 | 设备连不上 Wi-Fi | 串口日志看 `ni_wifi` 的失败原因；热点不会关闭，可重新进 192.168.4.1 重新配网 |

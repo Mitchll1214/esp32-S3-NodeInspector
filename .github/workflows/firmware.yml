@@ -2,15 +2,18 @@
 #
 # 目标板：ESP32-S3-R8N16（8 MB 八线 PSRAM + 16 MB flash），ESP-IDF v5.5.x。
 #
-# 只手动触发：Actions 页面 → 「固件构建与发布」 → Run workflow → 填版本号。
+# 只手动触发：Actions 页面 → 「固件构建与发布」 → Run workflow，**不用填版本号**。
 # 不随 push / PR / tag 自动运行：真机固件应由人确认后发布，也省 CI 时间。
 #
-# 填写说明：
-#   version  必填的版本号，同时用于三处
-#              · 构建产物的版本标识
-#              · GitHub Release 的 tag 与标题（如填 v0.1.0 → tag v0.1.0）
-#              · 固件里的 APP_PROJECT_VER，真机 Web 后台可直接看到这串号
-#   idf_version  可选，ESP-IDF 容器 tag，留空用 v5.5.1
+# 版本号规则（全自动，无需手填）：
+#   固件版本 = v1.0-<提交短 SHA>，如 v1.0-0754e1c
+#     · 构建产物的版本标识
+#     · GitHub Release 的 tag 与标题
+#     · 固件里的 PROJECT_VER，真机 Web 后台 /api/version 可直接看到
+#   tag 在固定点上自动化：同一个提交重复构建会覆盖同名 tag 与 Release（包被替换成
+#   最新的那次），不同提交各留一个 Release，历史全部保留。
+#
+# idf_version  可选，ESP-IDF 容器 tag，留空用 v5.5.1
 #
 # 构建完成后产物在该次运行页面的 Artifacts 里，同时也会发到 Releases。
 #
@@ -20,10 +23,6 @@ name: 固件构建与发布
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: "版本号（如 0.1.0 或 v0.1.0），用作 Release tag 与固件版本"
-        required: true
-        type: string
       idf_version:
         description: "ESP-IDF 版本（可留空，默认 v5.5.1）"
         required: false
@@ -39,8 +38,6 @@ env:
   APP_NAME: nodeinspector
   # 统一存一份，避免各 job 各自拼装导致版本不一致。
   IDF_VER: ${{ inputs.idf_version || 'v5.5.1' }}
-  # 版本号去掉可能的 v 前缀后再用于固件版本，便于真机对照。
-  FW_VER: ${{ inputs.version }}
 
 jobs:
   # ---------------------------------------------------------------------
@@ -78,29 +75,27 @@ jobs:
     container:
       image: espressif/idf:${{ inputs.idf_version || 'v5.5.1' }}
     outputs:
+      # v1.0-<短SHA>：既是 Release tag，也是写进固件的版本号。
       version: ${{ steps.ver.outputs.version }}
+      commit: ${{ steps.ver.outputs.commit }}
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: 整理版本号
+      - name: 生成版本号
         id: ver
         shell: bash
         run: |
           set -euo pipefail
-          # 用户可能填 0.1.0 也可能填 v0.1.0：tag 保留原样，固件版本去掉 v。
-          raw="${{ inputs.version }}"
-          raw="$(printf '%s' "$raw" | tr -d '[:space:]')"
-          if [ -z "$raw" ]; then
-            echo "::error::version 不能为空"
-            exit 1
-          fi
-          fw="${raw#v}"
-          echo "version=$fw" >> "$GITHUB_OUTPUT"
-          echo "Release tag: $raw"
-          echo "Firmware version: $fw"
+          # 版本号完全由提交派生，不再手填：同一个提交永远是同一个版本号。
+          # 7 位短 SHA 与启动日志里的 NI_GIT_COMMIT 一致，一眼能对上源码。
+          sha="$(git rev-parse --short=7 HEAD)"
+          version="v1.0-$sha"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$sha" >> "$GITHUB_OUTPUT"
+          echo "Release tag / Firmware version: $version"
 
       - name: 缓存托管组件与 ccache
         uses: actions/cache@v4
@@ -120,7 +115,7 @@ jobs:
           cd firmware
           # 每次构建都把这个提交号编进固件：启动日志首行与 /api/version 会
           # 报出它，用来确认板上跑的到底是哪一次构建（旧 bin 一眼可辨）。
-          export NI_GIT_COMMIT="$(git rev-parse --short HEAD)"
+          export NI_GIT_COMMIT="${{ steps.ver.outputs.commit }}"
           echo "NI_GIT_COMMIT=$NI_GIT_COMMIT"
           # 每次都从 sdkconfig.defaults 重新生成，避免缓存里残留旧配置。
           rm -f sdkconfig sdkconfig.old
@@ -138,20 +133,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 绝对路径：下面要 cd 进 firmware/build，相对路径会跟着基准漂移，
-          # cp 会去找 firmware/build/dist 而失败。
+          # 产物只保留真正会用到的两件烧录包 + 两个排查文件：
+          #   nodeinspector-factory-16MB.bin  —— 整片烧录（USB），含 bootloader /
+          #                                     分区表 / ota_data / 应用，一次写完整片
+          #   nodeinspector-ota.bin           —— 仅应用分区，供以后 Web OTA 升级用
+          #   nodeinspector.elf / .map        —— 串口 backtrace 反解地址用
+          #   build-info.txt                  —— 版本、提交、IDF 版本对照
+          # 不再产出分片 bin 与 flasher_args.json（内容已被 factory 镜像全部包含）。
           out="$PWD/dist"
           mkdir -p "$out"
-          cd firmware/build
-          cp bootloader/bootloader.bin "$out"/ 2>/dev/null || true
-          cp partition_table/partition-table.bin "$out"/ 2>/dev/null || true
-          cp ota_data_initial.bin "$out"/ 2>/dev/null || true
-          cp "$APP_NAME.bin" "$out"/ || cp *.bin "$out"/
-          cp flasher_args.json "$out"/ 2>/dev/null || true
           # 崩溃排查需要:串口 backtrace 的地址要用同一次构建的 elf/map 反解。
-          cp "$APP_NAME.elf" "$out"/ 2>/dev/null || true
-          cp "$APP_NAME.map" "$out"/ 2>/dev/null || true
-          cd ../..
+          cp firmware/build/"$APP_NAME.elf" "$out"/ 2>/dev/null || true
+          cp firmware/build/"$APP_NAME.map" "$out"/ 2>/dev/null || true
+          # 只含应用分区。目前固件还没有 OTA 上传接口，但通道先保留：
+          # 分区表里有两个 3.5 MB 的 ota_0 / ota_1 槽，接上 OTA 后直接可用。
+          cp firmware/build/"$APP_NAME.bin" "$out/nodeinspector-ota.bin"
           # 合并成单文件 factory 镜像（0x0 起），16 MB 分区表必须整片填满。
           . "$IDF_PATH/export.sh" >/dev/null
           python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
@@ -165,15 +161,13 @@ jobs:
                  0x8000 firmware/build/partition_table/partition-table.bin \
                  0xf000 firmware/build/ota_data_initial.bin \
                  0x20000 firmware/build/"$APP_NAME".bin
-          # 只含应用分区，供将来的 OTA 通道；当前固件没有上传接口。
-          cp firmware/build/"$APP_NAME".bin "$out/nodeinspector-ota.bin"
           {
             echo "version=${{ steps.ver.outputs.version }}"
-            echo "tag=${{ inputs.version }}"
-            echo "commit=$(git rev-parse --short HEAD)"
+            echo "tag=${{ steps.ver.outputs.version }}"
+            echo "commit=${{ steps.ver.outputs.commit }}"
             echo "idf=${{ env.IDF_VER }}"
+            echo "run=${{ github.run_number }}"
           } > "$out/build-info.txt"
-          cp /tmp/build.log /tmp/size.txt /tmp/size-components.txt "$out"/ 2>/dev/null || true
           ls -lh "$out"
 
       - name: 上传构建产物
@@ -184,12 +178,19 @@ jobs:
           retention-days: 90
 
   # ---------------------------------------------------------------------
-  # 三、发布：把构建产物发到 Releases，tag 就是你填的版本号。
+  # 三、发布：把构建产物发到 Releases，tag 自动取 v1.0-<短SHA>。
+  #     同一个提交重复构建会覆盖同名 tag 与 Release（包被替换成最新那次的产物），
+  #     不同提交各留一个 Release，历史全部保留。
   # ---------------------------------------------------------------------
   release:
     name: 发布到 Releases
     needs: build
     runs-on: ubuntu-latest
+    # 同一 tag 的两次发布不能重叠：GitHub 的附件 API 不是原子替换，
+    # overwrite_files 会先删旧附件再上传，并发时会互相踩掉。
+    concurrency:
+      group: release-${{ needs.build.outputs.version }}
+      cancel-in-progress: false
     steps:
       - name: 拉取代码
         uses: actions/checkout@v4
@@ -200,41 +201,45 @@ jobs:
           name: 固件-esp32s3-${{ needs.build.outputs.version }}
           path: dist
 
-      - name: 创建 Release
+      - name: 创建 / 覆盖 Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.version }}
-          name: Node Inspector ${{ inputs.version }}
+          tag_name: ${{ needs.build.outputs.version }}
+          # 新 tag 指向本次构建的提交（tag 已存在时 GitHub 会忽略此值，保持不动）。
+          target_commitish: ${{ github.sha }}
+          name: Node Inspector ${{ needs.build.outputs.version }}
+          # 同一提交重跑时，覆盖已有的 Release 与同名 tag，而不是报 "already exists"。
+          make_latest: true
+          overwrite_files: true
           generate_release_notes: true
           body: |
-            版本 **${{ inputs.version }}**，ESP32-S3-R8N16（16 MB flash / 8 MB octal PSRAM）。
+            版本 **${{ needs.build.outputs.version }}**（提交 `${{ needs.build.outputs.commit }}`，
+            第 ${{ github.run_number }} 次构建），ESP32-S3-R8N16（16 MB flash / 8 MB octal PSRAM）。
 
-            **首次烧录 / 整片重烧（USB）**
+            **整片烧录（USB）**
             ```sh
             esptool.py --chip esp32s3 -p <PORT> -b 460800 \
               write_flash 0x0 nodeinspector-factory-16MB.bin
             ```
-            或按 `flasher_args.json` 分片烧录
-            （bootloader 0x0 / 分区表 0x8000 / ota_data 0xf000 / 应用 0x20000）。
+            `nodeinspector-factory-16MB.bin` 是从 0x0 起、按 16 MB 填满的合并镜像，
+            已含 bootloader、分区表、ota_data 和应用，一次写完整片即可。
 
-            > 重烧 factory 镜像会覆盖 `nvs`（Wi-Fi、后台密码、数据源、云端设置）
-            > 和 `storage`（节点表、检测历史、同步队列）。只想换固件、保留数据：
-            > ```sh
-            > esptool.py --chip esp32s3 -p <PORT> -b 460800 \
-            >   write_flash 0x20000 nodeinspector.bin
-            > ```
+            > 注意：整片烧录会覆盖 `nvs`（Wi-Fi、后台密码、数据源、云端设置）
+            > 和 `storage`（节点表、检测历史、同步队列）。
 
             **关于 OTA**
-            当前固件没有 Web 后台 OTA 上传接口，`nodeinspector-ota.bin`
-            仅含应用分区，为将来接入的 OTA 通道预留，不能直接上传到设备。
+            当前固件还没有 Web 后台 OTA 上传接口，但在线升级通道已按设计留好：
+            `nodeinspector-ota.bin` 只含应用分区，分区表保留了两个 3.5 MB 的
+            `ota_0` / `ota_1` 槽。接入 OTA 后，本文件即可作为在线升级包使用。
+
+            崩溃时串口 backtrace 的地址，用同一版本的 `nodeinspector.elf`
+            （或 `nodeinspector.map`）反解。
 
             构建信息见 `build-info.txt`，详细步骤见仓库 `docs/testing/gha-build.md`。
           files: |
             dist/nodeinspector-factory-16MB.bin
             dist/nodeinspector-ota.bin
-            dist/*.bin
             dist/nodeinspector.elf
             dist/nodeinspector.map
-            dist/flasher_args.json
             dist/build-info.txt
           fail_on_unmatched_files: false
