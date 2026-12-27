@@ -12,6 +12,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
 
 #include "ni_config.h"
 
@@ -167,9 +168,26 @@ static bool start_setup_ap(void)
      * stable once chosen: re-applying the AP config with a fresh SSID on every
      * call would rename the network under a phone that is mid-save. */
     if (s_ap_ssid[0] == '\0') {
-        uint32_t rnd = (uint32_t)esp_timer_get_time();
+        /* Seeded from the config-storage namespace because the SSID has to
+         * survive a power cycle: esp_timer_get_time() restarts near zero on
+         * every boot, so a timer seed gave the board a new network name each
+         * time it was reset (NodeInspector-392A, -352A, -41D1, ... on one
+         * board in one afternoon), and a saved phone profile then had nothing
+         * to attach to. */
+        uint32_t seed = (uint32_t)esp_timer_get_time();
+        nvs_handle_t h;
+        if (nvs_open("nodeinsp_ap", NVS_READWRITE, &h) == ESP_OK) {
+            uint32_t stored = 0;
+            if (nvs_get_u32(h, "ssid", &stored) == ESP_OK && stored != 0) {
+                seed = stored;
+            } else {
+                nvs_set_u32(h, "ssid", seed);
+                nvs_commit(h);
+            }
+            nvs_close(h);
+        }
         snprintf(s_ap_ssid, sizeof(s_ap_ssid), NI_SETUP_AP_PREFIX "%04X",
-                 (unsigned)(rnd & 0xffffu));
+                 (unsigned)(seed & 0xffffu));
     }
 
     wifi_config_t ap;
@@ -427,6 +445,11 @@ const char *ni_wifi_sta_ssid(void)
  * driver would return ESP_ERR_WIFI_STATE and the UI could not explain why. */
 static volatile bool s_scan_done;
 static volatile bool s_scan_running;
+/* s_scan_running is only cleared once the result has been collected, so a
+ * previous scan that was never collected would block every later one. The
+ * deadline below retires such a scan instead of refusing the next click. */
+static uint32_t s_scan_started_ms;
+#define NI_SCAN_STALE_MS 20000u
 
 bool ni_wifi_scan_start(const char **err)
 {
@@ -440,10 +463,18 @@ bool ni_wifi_scan_start(const char **err)
         return false;
     }
     if (s_scan_running) {
-        if (err != NULL) {
-            *err = "scan already running";
+        /* A scan whose result was never collected must not lock the button
+         * for the rest of the boot; retire it once it is clearly stale. */
+        const bool stale = (uint32_t)(now_ms() - s_scan_started_ms) > NI_SCAN_STALE_MS;
+        if (!stale) {
+            if (err != NULL) {
+                *err = "scan already running";
+            }
+            return false;
         }
-        return false;
+        esp_wifi_scan_stop();
+        s_scan_running = false;
+        s_scan_done = false;
     }
     /* The scan blocks the radio for its duration, so it is capped to the 2.4 GHz
      * band this chip can join and to a short dwell time; the picker does not
@@ -457,8 +488,12 @@ bool ni_wifi_scan_start(const char **err)
         .scan_time = {.active = {.min = 60, .max = 150}},
     };
     s_scan_done = false;
+    s_scan_started_ms = now_ms();
     const esp_err_t rc = esp_wifi_scan_start(&cfg, false);
     if (rc != ESP_OK) {
+        /* Name the driver error: "ESP_FAIL" alone sent us looking at the
+         * route table when the radio was the problem. */
+        ESP_LOGW(TAG, "scan start failed: %s (%d)", esp_err_to_name(rc), (int)rc);
         if (err != NULL) {
             *err = esp_err_to_name(rc);
         }

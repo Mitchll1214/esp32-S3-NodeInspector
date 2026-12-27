@@ -517,29 +517,32 @@ static esp_err_t api_sources_post(httpd_req_t *req)
  * Editing is refused while armed for the same reason the table is. */
 static int parse_local_id(httpd_req_t *req, uint16_t *out)
 {
-    /* Accept "/api/sources/<id>/local" only; anything else is a 404 so a
-     * typo cannot silently address another source. */
-    static const char prefix[] = "/api/sources/";
-    static const char suffix[] = "/local";
-    const char *uri = req->uri;
-    const size_t plen = sizeof(prefix) - 1;
-    const size_t slen = sizeof(suffix) - 1;
-    const size_t ulen = strlen(uri);
-    if (ulen <= plen + slen || strncmp(uri, prefix, plen) != 0 ||
-        strcmp(uri + ulen - slen, suffix) != 0) {
+    /* Accept "/api/sources/local?id=<n>" only. The id used to sit in the path
+     * as /api/sources/<id>/local, which needs a wildcard route; the IDF matcher
+     * does not match that reliably (it answered the built-in 404 on real
+     * hardware), so the id moved to a query parameter and the route is now an
+     * exact string that cannot be mis-matched. A missing or bad id is a 400:
+     * the route did match, the caller just sent nothing usable. */
+    static const char prefix[] = "/api/sources/local?";
+    char query[64];
+    (void)prefix;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK) {
         return -1;
     }
-    const char *num = uri + plen;
-    const size_t nlen = ulen - plen - slen;
+    char val[8];
+    if (httpd_query_key_value(query, "id", val, sizeof(val)) != ESP_OK) {
+        return -1;
+    }
+    size_t nlen = strlen(val);
     if (nlen == 0 || nlen > 5) {
         return -1;
     }
     long v = 0;
     for (size_t i = 0; i < nlen; i++) {
-        if (num[i] < '0' || num[i] > '9') {
+        if (val[i] < '0' || val[i] > '9') {
             return -1;
         }
-        v = v * 10 + (num[i] - '0');
+        v = v * 10 + (val[i] - '0');
     }
     if (v <= 0 || v > 0xFFFF) {
         return -1;
@@ -1415,9 +1418,9 @@ static const char NI_INDEX_HTML[] =
     "source_id,ta.value||'',msg)};cl.onclick=function(){if(!confirm('清空该本地数据源的内容？'))return;localPos"
     "t(s.source_id,'',msg)};bar.appendChild(up2);bar.appendChild(cl);bar.appendChild(msg);w.appendC"
     "hild(bar);if(s.source_id)localGet(s.source_id,ta,msg);return w}function localGet(id,ta,msg){re"
-    "turn api('/api/sources/'+id+'/local').then(function(j){ta.value=j.body||'';msg.textContent=(j."
+    "turn api('/api/sources/local?id='+id).then(function(j){ta.value=j.body||'';msg.textContent=(j."
     "len||0)+' 字节'}).catch(function(e){msg.textContent='读取失败: '+e.message})}function localPost(id,b"
-    "ody,msg){msg.textContent='上传中…';return api('/api/sources/'+id+'/local',{method:'POST',body:{bo"
+    "ody,msg){msg.textContent='上传中…';return api('/api/sources/local?id='+id,{method:'POST',body:{bo"
     "dy:body}}).then(function(j){msg.textContent='已保存 '+(j.len||0)+' 字节';toast(body?'已保存本地列表':'已清空本"
     "地列表','ok')}).catch(function(e){msg.textContent=e.message;toast(e.message,'bad')})}function src"
     "Field(label,key,val,type,locked){var w=el('div','','<label>'+label+'</label>');var f=document."
@@ -1550,19 +1553,16 @@ void ni_web_start(void)
         {.uri = "/api/sources/probe", .method = HTTP_GET, .handler = api_sources_probe},
         {.uri = "/api/sources/probe", .method = HTTP_POST, .handler = api_sources_probe_run},
         {.uri = "/api/sources/probe", .method = HTTP_DELETE, .handler = api_sources_probe_clear},
-        /* Exact paths under the wildcard below must be registered BEFORE it:
-         * the IDF handler list is a linear scan where the first match wins,
-         * and a wildcard registered first would swallow every method it
-         * declares. /api/sources/probe is listed above for that reason. */
         {.uri = "/api/sources/local/ingest", .method = HTTP_POST,
          .handler = api_sources_local_ingest},
-        /* Wildcard match: /api/sources/<id>/local (pasted body of a local
-         * source). The IDF matcher compares whole strings unless the URI ends
-         * in '*', so the old "/api/sources/" entry never matched a path with an
-         * id and the three local endpoints answered 404 to every request. */
-        {.uri = "/api/sources/*", .method = HTTP_GET, .handler = api_sources_local_get},
-        {.uri = "/api/sources/*", .method = HTTP_POST, .handler = api_sources_local_post},
-        {.uri = "/api/sources/*", .method = HTTP_DELETE, .handler = api_sources_local_del},
+        /* Exact match, id in the query string: /api/sources/local?id=<n>.
+         * The previous form put the id in the path and needed a wildcard
+         * route; on real hardware the IDF matcher answered the built-in 404
+         * for every one of these three endpoints, so the paste feature never
+         * worked. An exact URI cannot be mis-matched by any IDF version. */
+        {.uri = "/api/sources/local", .method = HTTP_GET, .handler = api_sources_local_get},
+        {.uri = "/api/sources/local", .method = HTTP_POST, .handler = api_sources_local_post},
+        {.uri = "/api/sources/local", .method = HTTP_DELETE, .handler = api_sources_local_del},
         {.uri = "/api/collect", .method = HTTP_GET, .handler = api_collect},
         {.uri = "/api/nodes", .method = HTTP_GET, .handler = api_nodes_get},
         {.uri = "/api/nodes", .method = HTTP_POST, .handler = api_nodes_post},
