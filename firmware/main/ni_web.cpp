@@ -239,6 +239,29 @@ static esp_err_t api_logout(httpd_req_t *req)
 /* State                                                                      */
 /* ------------------------------------------------------------------------- */
 
+/* Escapes a text block for a JSON string value. */
+static void json_escape(const char *in, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in;
+         *p != 0 && o + 7 < cap; p++) {
+        switch (*p) {
+        case '"': out[o++] = '\\'; out[o++] = '"'; break;
+        case '\\': out[o++] = '\\'; out[o++] = '\\'; break;
+        case '\n': out[o++] = '\\'; out[o++] = 'n'; break;
+        case '\r': out[o++] = '\\'; out[o++] = 'r'; break;
+        case '\t': out[o++] = '\\'; out[o++] = 't'; break;
+        default:
+            if (*p < 0x20) {
+                o += (size_t)snprintf(out + o, cap - o, "\\u%04x", (unsigned)*p);
+            } else {
+                out[o++] = (char)*p;
+            }
+        }
+    }
+    out[o] = '\0';
+}
+
 static esp_err_t api_state(httpd_req_t *req)
 {
     /* Every other handler guards itself; this one used to be reachable without
@@ -259,8 +282,15 @@ static esp_err_t api_state(httpd_req_t *req)
     const esp_app_desc_t *app = esp_app_get_description();
     const esp_partition_t *run = esp_ota_get_running_partition();
 
+    /* The ring separates its entries with a real newline; written straight into
+     * the JSON string that made the whole reply invalid, so the browser's
+     * response.json() threw and the overview showed "读取失败: HTTP 200" on every
+     * poll. Escaped, the same text arrives as one JSON string and is rendered
+     * verbatim by the log panel. */
     char hist[512];
+    static EXT_RAM_BSS_ATTR char hist_json[1040];
     ni_state_history(hist, sizeof(hist));
+    json_escape(hist, hist_json, sizeof(hist_json));
 
     char json[1760];
     snprintf(json, sizeof(json),
@@ -289,7 +319,7 @@ static esp_err_t api_state(httpd_req_t *req)
              ni_wifi_ap_ssid(), ni_wifi_ever_connected() ? "true" : "false",
              (unsigned)ni_wifi_reconnects(), app->version,
              run ? run->label : "?", app->idf_ver, (unsigned)now_ms(),
-             hist);
+             hist_json);
     return send_json(req, json);
 }
 
@@ -297,6 +327,26 @@ static esp_err_t api_control_start(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
         return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    /* Refuse to arm an empty run. With no enabled source there is nothing to
+     * fetch or check, so START used to succeed and left the device RUNNING
+     * with an idle scheduler while the operator saw "设备未运行" (the /api/state
+     * reply was invalid, see api_state). A real message is better than a
+     * successful start that does nothing. */
+    ni_source_t *rows = static_cast<ni_source_t *>(
+        malloc((size_t)NI_MAX_SOURCES * sizeof(ni_source_t)));
+    if (rows != NULL) {
+        const int n = ni_store_sources(rows, NI_MAX_SOURCES);
+        int enabled = 0;
+        for (int i = 0; i < n; i++) {
+            if (rows[i].enabled) {
+                enabled++;
+            }
+        }
+        free(rows);
+        if (enabled == 0) {
+            return send_err(req, "409 Conflict", "没有启用的数据源，无法开始运行");
+        }
     }
     /* Report RUNNING only once the runner has applied the event: a queued
      * start that never lands must not look like success. */
@@ -639,10 +689,14 @@ static esp_err_t api_sources_local_post(httpd_req_t *req)
     }
     paste[total] = '\0';
 
+    /* The only member is `body`, but its value is the whole paste: a 64 KB
+     * list needs a text arena that large. The 64-byte arena this used to have
+     * made every real paste fail as "body is not valid JSON". The arena is a
+     * PSRAM static because the httpd stack cannot hold 64 KB. */
+    static EXT_RAM_BSS_ATTR char paste_arena[NI_SOURCE_PASTE_MAX + 64];
     ni_json_value_t nodes[8];
-    char arena[64];
     ni_json_pool_t pool;
-    ni_json_init_ex(&pool, nodes, 8, arena, sizeof(arena));
+    ni_json_init_ex(&pool, nodes, 8, paste_arena, sizeof(paste_arena));
     const ni_json_value_t *root = ni_json_parse(&pool, paste);
     if (root == NULL || root->type != NI_JSON_OBJECT) {
         return send_err(req, "400 Bad Request", "body is not valid JSON");
@@ -1429,7 +1483,9 @@ static const char NI_INDEX_HTML[] =
     "len||0)+' 字节'}).catch(function(e){msg.textContent='读取失败: '+e.message})}function localPost(id,b"
     "ody,msg){msg.textContent='上传中…';return api('/api/sources/local?id='+id,{method:'POST',body:{bo"
     "dy:body}}).then(function(j){msg.textContent='已保存 '+(j.len||0)+' 字节';toast(body?'已保存本地列表':'已清空本"
-    "地列表','ok')}).catch(function(e){msg.textContent=e.message;toast(e.message,'bad')})}function src"
+    "地列表','ok');/* 本地数据源不做抓取，保存后立即入库，节点表才会更新。*/"
+    "if(!body)return;return api('/api/sources/local/ingest',{method:'POST'}).then(function(){"
+    "loadSources()})}).catch(function(e){msg.textContent=e.message;toast(e.message,'bad')})}function src"
     "Field(label,key,val,type,locked){var w=el('div','','<label>'+label+'</label>');var f=document."
     "createElement('input');f.dataset.k=key;f.type=type||'text';f.value=val==null?'':val;f.disabled"
     "=locked;w.appendChild(f);return w}function srcSelect(label,key,val,opts,locked){var w=el('div'"
@@ -1447,7 +1503,7 @@ static const char NI_INDEX_HTML[] =
     "rcLocked){toast('运行中，数据源不可编辑','bad');return}var rows=[];var bad=0;srcRows.forEach(function(s,i"
     "){var r={source_id:s.source_id||0,enabled:!!s.enabled,name:(s.name||'').trim(),url:(s.url||'')"
     ".trim(),type:s.type||'raw',parser:s.parser||'auto',fetch_interval_s:+s.fetch_interval_s||300,p"
-    "riority:i};if(!r.url){bad++}rows.push(r)});if(bad){toast(bad+' 个数据源缺少 URL','bad');return}retur"
+    "riority:i};if(!r.url&&r.type!=='local'){bad++}rows.push(r)});if(bad){toast(bad+' 个数据源缺少 URL（本地源除外）','bad');return}retur"
     "n api('/api/sources',{method:'POST',body:{sources:rows}}).then(function(j){toast('已保存 '+j.stor"
     "ed+' 个数据源','ok');loadSources()}).catch(function(e){toast(e.message,'bad')})}function loadConfi"
     "g(){return api('/api/config').then(function(j){var c=j.config;$('#cfName').value=c.device_name"

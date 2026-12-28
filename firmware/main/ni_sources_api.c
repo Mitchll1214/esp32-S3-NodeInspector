@@ -75,7 +75,11 @@ static int put_source(char *out, size_t cap, size_t o, const ni_source_t *s, boo
     w = put_json_str(out, cap, o, s->url);
     if (w < 0) return -1;
     o = (size_t)w;
-    w = snprintf(out + o, cap - o, ",\"fetch_interval\":%lu,\"max_download\":%lu,"
+    /* `fetch_interval_s` matches the field the cloud side and the web form
+     * both use. It was emitted as `fetch_interval` while the editor read and
+     * posted `fetch_interval_s`, so the box showed blank and every save fell
+     * back to the default instead of the number the operator typed. */
+    w = snprintf(out + o, cap - o, ",\"fetch_interval_s\":%lu,\"max_download\":%lu,"
                                    "\"batch_size\":%u,\"status\":\"%s\","
                                    "\"last_fetch\":%lu,\"last_modified\":%lu,"
                                    "\"http_status\":%lu,\"nodes_last\":%lu,\"etag\":",
@@ -190,17 +194,21 @@ static long parse_long(const ni_json_value_t *obj, const char *key, long dflt)
 /* `row_index` is the position in the POSTed array: the array order *is* the
  * operator's order, so it becomes the stored priority unless the request also
  * carries an explicit one. */
-static int parse_row(const ni_json_value_t *obj, ni_source_t *s,
-                     uint16_t fallback_id, int row_index)
+static int parse_row(const ni_json_value_t *obj, ni_source_t *s, int row_index)
 {
-    ni_source_defaults(s, fallback_id);
+    /* id 0 means "new row": ni_sources_from_body() assigns a table-unique id
+     * after every row is parsed. A row that posts its own id keeps it. */
+    ni_source_defaults(s, 0);
     const ni_json_value_t *v = ni_json_get(obj, "source_id");
+    long sid = 0;
     if (v != NULL && v->type == NI_JSON_NUMBER) {
-        s->source_id = (uint16_t)v->number;
+        sid = (long)v->number;
+    } else if (v != NULL && v->type == NI_JSON_STRING && v->str != NULL &&
+               v->str[0] != '\0') {
+        sid = strtol(v->str, NULL, 10);
     }
-    if (v != NULL && v->type == NI_JSON_STRING && v->str != NULL &&
-        v->str[0] != '\0') {
-        s->source_id = (uint16_t)strtoul(v->str, NULL, 10);
+    if (sid > 0 && sid <= 0xFFFF) {
+        s->source_id = (uint16_t)sid;
     }
     const ni_json_value_t *en = ni_json_get(obj, "enabled");
     if (en == NULL) {
@@ -222,12 +230,28 @@ static int parse_row(const ni_json_value_t *obj, ni_source_t *s,
     const char *url = ni_json_get_str(obj, "url", "");
     snprintf(s->name, sizeof(s->name), "%s", name);
     snprintf(s->url, sizeof(s->url), "%s", url);
-    s->fetch_interval_s =
-        (uint32_t)ni_json_get_int(obj, "fetch_interval", (long)s->fetch_interval_s);
+    /* The editor and the cloud config both name this field `fetch_interval_s`;
+     * the older `fetch_interval` is still read so a stored body from an older
+     * build is not rewritten with the default interval. */
+    s->fetch_interval_s = (uint32_t)ni_json_get_int(
+        obj, "fetch_interval_s",
+        ni_json_get_int(obj, "fetch_interval", (long)s->fetch_interval_s));
     s->max_download =
         (uint32_t)ni_json_get_int(obj, "max_download", (long)s->max_download);
     s->batch_size = (uint16_t)ni_json_get_int(obj, "batch_size", s->batch_size);
     return 0;
+}
+
+/* True when one of the first `n` staged rows already claims `id`. New rows are
+ * assigned ids in request order, so a row staged earlier must be skipped. */
+static bool staged_has_id(const ni_source_t *staged, int n, uint16_t id)
+{
+    for (int i = 0; i < n; i++) {
+        if (staged[i].source_id == id) {
+            return true;
+        }
+    }
+    return false;
 }
 
 int ni_sources_from_body(const char *body, const char **err)
@@ -310,12 +334,36 @@ int ni_sources_from_body(const char *body, const char **err)
             why = "too many sources";
             break;
         }
-        const uint16_t fallback = ni_store_source_next_id();
-        parse_row(row, &staged[n], fallback ? fallback : (uint16_t)(n + 1), n);
-        ni_source_sanitize(&staged[n]);
-        why = ni_source_validate(&staged[n]);
-        if (why != NULL) {
-            break;
+        parse_row(row, &staged[n], n);
+    }
+    /* Ids are handed out only after every id the request itself carries is
+     * known. A new row posts id 0 and gets the next id free in the stored table
+     * *and* unused by any row of this same request. (The old code asked
+     * ni_store_source_next_id() inside the parse loop, which answered with the
+     * same value for every new row — the stored table is only replaced after
+     * the loop — so the replace then failed as "duplicate source id". That is
+     * the error the operator saw when adding a local source.) */
+    if (why == NULL) {
+        uint16_t next_id = ni_store_source_next_id();
+        if (next_id == 0) {
+            next_id = 1;
+        }
+        for (int i = 0; i < n; i++) {
+            if (staged[i].source_id != 0) {
+                continue;
+            }
+            /* At most NI_MAX_SOURCES ids are in use, so this cannot wrap. */
+            while (staged_has_id(staged, n, next_id)) {
+                next_id++;
+            }
+            staged[i].source_id = next_id++;
+        }
+        for (int i = 0; i < n; i++) {
+            ni_source_sanitize(&staged[i]);
+            why = ni_source_validate(&staged[i]);
+            if (why != NULL) {
+                break;
+            }
         }
     }
     free(nodes);
