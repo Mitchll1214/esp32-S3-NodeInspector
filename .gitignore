@@ -9,6 +9,9 @@ sdkconfig.old
 dependencies.lock
 managed_components/
 
+# Rust build output
+rust/target/
+
 # Host test objects (tools/host_test.sh writes to $TMPDIR, but be safe)
 *.o
 *.exe

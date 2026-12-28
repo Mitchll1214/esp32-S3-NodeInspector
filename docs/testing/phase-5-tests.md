@@ -130,7 +130,6 @@ cloud_task  ──(results_next)──> GET /api/v1/device/checks
 | VLESS / Trojan / VMess 真实 L3 | 节点状态变 `VALID`，`http_status` 非 0 |
 | RAM / PSRAM 占用 | `idf.py size`，以及运行时的 heap 心跳 |
 | Hysteria2 云端回填 | 设备上传节点后云端 `cloud_check_tasks` 有行，结果回来后节点脱离 UNSUPPORTED |
-| OTA | 用 `nodeinspector-ota.bin` 升级，重启后版本号变化 |
 | 掉电恢复 | 拔电重启，`nodes.dat` / `seen.dat` / 队列仍在 |
 
 ## 5. 已知边界

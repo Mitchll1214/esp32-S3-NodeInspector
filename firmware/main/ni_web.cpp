@@ -8,7 +8,6 @@
 #include "esp_attr.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
-#include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -280,7 +279,6 @@ static esp_err_t api_state(httpd_req_t *req)
     ni_hwinfo_collect(&hw);
 
     const esp_app_desc_t *app = esp_app_get_description();
-    const esp_partition_t *run = esp_ota_get_running_partition();
 
     /* The ring separates its entries with a real newline; written straight into
      * the JSON string that made the whole reply invalid, so the browser's
@@ -303,7 +301,7 @@ static esp_err_t api_state(httpd_req_t *req)
              "\"wifi\":{\"state\":\"%s\",\"ip\":\"%s\",\"rssi\":%d,"
              "\"configured\":%s,\"ssid\":\"%s\",\"sta_ssid\":\"%s\","
              "\"ap_ssid\":\"%s\",\"ever_connected\":%s,\"reconnects\":%u},"
-             "\"fw\":{\"version\":\"%s\",\"slot\":\"%s\",\"idf\":\"%s\"},"
+             "\"fw\":{\"version\":\"%s\",\"idf\":\"%s\"},"
              "\"uptime_ms\":%u,\"history\":\"%s\"}",
              ni_cfg_get()->device_name, ni_state_current_name(),
              snap.shell.armed ? "true" : "false", (unsigned)snap.transitions,
@@ -317,8 +315,8 @@ static esp_err_t api_state(httpd_req_t *req)
              ni_cfg_get()->wifi_ssid[0] ? "true" : "false",
              ni_cfg_get()->wifi_ssid, ni_wifi_sta_ssid(),
              ni_wifi_ap_ssid(), ni_wifi_ever_connected() ? "true" : "false",
-             (unsigned)ni_wifi_reconnects(), app->version,
-             run ? run->label : "?", app->idf_ver, (unsigned)now_ms(),
+             (unsigned)ni_wifi_reconnects(), app->version, app->idf_ver,
+             (unsigned)now_ms(),
              hist_json);
     return send_json(req, json);
 }
@@ -1187,15 +1185,14 @@ static esp_err_t api_cloud_sync(httpd_req_t *req)
 static esp_err_t api_version(httpd_req_t *req)
 {
     const esp_app_desc_t *app = esp_app_get_description();
-    const esp_partition_t *run = esp_ota_get_running_partition();
     char json[384];
     snprintf(json, sizeof(json),
              "{\"ok\":true,\"version\":\"%s\",\"commit\":\"%s\","
-             "\"build_time\":\"%s\",\"build_date\":\"%s\",\"slot\":\"%s\","
+             "\"build_time\":\"%s\",\"build_date\":\"%s\","
              "\"idf\":\"%s\"}",
              app != NULL ? app->version : "unknown", ni_build_git(),
              app != NULL ? app->time : "unknown",
-             app != NULL ? app->date : "unknown", run ? run->label : "?",
+             app != NULL ? app->date : "unknown",
              app != NULL ? app->idf_ver : "unknown");
     return send_json(req, json);
 }
@@ -1391,7 +1388,7 @@ static const char NI_INDEX_HTML[] =
     "'已配置':'未配置','是否配置'],[w.configured?(w.sta_ssid||'未连接'):'—','当前无线网络'],[w.state,'连接状态'],[w.ip||'-"
     "','IP'],[w.rssi+' dBm','信号'],[w.reconnects,'重连次数']].map(function(x){return '<div><span>'+x[1]+"
     "'</span><b>'+esc(x[0])+'</b></div>'}).join('');$('#ovKv').innerHTML=[[d.state,'状态'],[Math.floo"
-    "r(j.uptime_ms/1e3)+' s','运行时长'],[f.version+' @'+f.slot,'固件'],[(h.free_heap/1024).toFixed(0)+' "
+    "r(j.uptime_ms/1e3)+' s','运行时长'],[f.version,'固件'],[(h.free_heap/1024).toFixed(0)+' "
     "KB','可用堆'],[(h.free_psram/1024).toFixed(0)+' KB','可用 PSRAM']].map(function(x){return '<div><sp"
     "an>'+x[1]+'</span><b>'+esc(x[0])+'</b></div>'}).join('');$('#ovLog').textContent=j.history||'("
     "无)';return api('/api/checks').then(function(k){var r=k.runs,l=k.last;$('#ckKv').innerHTML=[['v"

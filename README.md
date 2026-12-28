@@ -41,7 +41,7 @@
 | | |
 | --- | --- |
 | **是** | 运行在 ESP32-S3 上的节点采集 + 检测固件，含板载 Web 后台、本地持久化、可选云端同步 |
-| **是** | 一个可以被证明的判定系统：纯 C 核心零 ESP-IDF 依赖，判定规则在 PC 上逐条断言 |
+| **是** | 一个可以被证明的判定系统：核心逻辑零 ESP-IDF 依赖，判定规则在 PC 上逐条断言 |
 | **不是** | 代理软件。它不转发流量、不做分流、不提供可导出的订阅 |
 | **不是** | 云端图形后台。云端只保留 API 契约 + 建表 SQL + 一个 Workers/D1 参考实现 |
 | **不是** | 通用测速工具。它关心的是「这个节点现在能不能真的用」，不是带宽跑分 |
@@ -91,7 +91,7 @@
 - **不做代理**。只检测节点，不转发流量，不保存可导出的完整订阅。
 - **不支持 5 GHz Wi-Fi**（ESP32-S3 只有 2.4 GHz）。
 - **QUIC 系协议本机不检测**。Hysteria2 等 QUIC 节点一律标 `UNSUPPORTED`，本机不给结论。
-- **没有 Web OTA 升级**。分区表预留了双 OTA 槽，但固件尚未接入上传接口，升级需要 USB 重烧。
+- **不支持 OTA 升级**。分区表只有一个 `factory` 应用槽，升级只能用 USB 重烧整片镜像。
 - **默认不校验节点证书**：按 SNI 正常握手，证书状态作为独立字段记录，后台可切严格模式。
 
 ---
@@ -129,7 +129,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 进下载模式：按住 **BOOT** → 点一下 **RST** → 松开 **BOOT**；烧完按 **RST** 启动。
 
-> 这是从 `0x0` 起、按 16 MB 填满的合并镜像，已含 bootloader、分区表、otadata 与应用，
+> 这是从 `0x0` 起、按 16 MB 填满的合并镜像，已含 bootloader、分区表与应用，
 > 一次写完整片即可。它也会**覆盖** `nvs` 与 `storage`，等于恢复出厂设置。
 
 ### 2. 配网
@@ -241,7 +241,9 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 - **TLS 证书状态是独立结论。** 握手完成但证书链不被信任，记 `TLS_ERROR` 状态但 `reach = TLS`——
   它确实跑完了一次 TLS 会话，不能和「对端根本不是 TLS」混为一谈。
 - **分段计时。** 执行器分别记录首字节时间（TTFB）与总耗时，能区分「连不上」和「连上了很慢」。
-- **纯 C 核心。** 判定逻辑在 `components/nodeinsp_core`，零 ESP-IDF 依赖，能在 PC 上逐条断言；
+- **核心与设备层分离。** 判定逻辑有两份等价实现：`firmware/components/nodeinsp_core`（纯 C，
+  固件直接调用）与 `rust/nodeinsp-core`（`no_std`、零三方依赖、禁 `unsafe`）。两者都不依赖
+  ESP-IDF，共用同一份语料期望结果，`tools/host_test.sh` 与 `cargo test` 都能在 PC 上逐条断言；
   设备层只做 I/O，然后把传输结果喂回核心。
 
 ### 状态取值
@@ -335,10 +337,8 @@ Flash 布局见 [`firmware/partitions.csv`](firmware/partitions.csv)：
 | 分区 | 偏移 | 大小 | 用途 |
 | --- | --- | --- | --- |
 | `nvs` | 0x9000 | 24 KB | Wi-Fi、后台密码、数据源表、协议开关、云端设置 |
-| `otadata` | 0xF000 | 8 KB | OTA 选择器 |
 | `phy_init` | 0x11000 | 4 KB | RF 校准 |
-| `ota_0` | 0x20000 | 3.5 MB | 应用槽 A（固件 + 内嵌前端） |
-| `ota_1` | 0x3A0000 | 3.5 MB | 应用槽 B |
+| `factory` | 0x20000 | 7 MB | 唯一应用槽（固件 + 内嵌前端），不支持 OTA |
 | `storage` | 0x720000 | 8.81 MB | LittleFS：节点表、检测历史、同步队列 |
 
 `storage` 里放的是「能被重建、但重建很贵」的东西：节点原始 URI、每个节点的统计记录
@@ -406,7 +406,7 @@ Release 标题与固件内的版本标识（真机 `GET /api/version` 可直接�
 
 构建**只手动触发**：push / PR / 打 tag 都不会自动跑固件构建——未经确认不应该发出固件。
 
-流水线先跑主机单元测试（纯 C 核心，编译快、失败原因精确），通过后才进入固件构建，
+流水线先跑主机单元测试（C 核心 + Rust 核心，编译快、失败原因精确），通过后才进入固件构建，
 避免逻辑回归被编译产物掩盖。
 
 产物：
@@ -414,7 +414,6 @@ Release 标题与固件内的版本标识（真机 `GET /api/version` 可直接�
 | 文件 | 用途 |
 | --- | --- |
 | `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：`0x0` 起、按 16 MB 填满的合并镜像 |
-| `nodeinspector-ota.bin` | 仅应用分区，为后续 Web OTA 预留（当前固件还没有上传接口） |
 | `nodeinspector.elf` / `nodeinspector.map` | 崩溃 backtrace 地址反解 |
 | `build-info.txt` | 版本、提交、IDF 版本、构建序号 |
 
@@ -456,12 +455,17 @@ idf.py -p <PORT> flash monitor
 
 ## 主机单元测试
 
-纯 C 核心不依赖 ESP-IDF，任何 C11 编译器都能跑整套回归。这是「检测判定必须能被证明」
+两份核心都不依赖 ESP-IDF，在 PC 上就能跑整套回归。这是「检测判定必须能被证明」
 的落地方式：判定表、状态机、帧格式都在 PC 上逐条断言，而不是靠真机上看日志猜。
 
 ```sh
+# C 核心：任何 C11 编译器都能跑
 sh tools/host_test.sh                 # 自动找 cc / gcc / clang
 CC=/path/to/gcc sh tools/host_test.sh # 指定编译器
+
+# Rust 核心：no_std、零三方依赖，stable 工具链即可
+cd rust && cargo test                 # 103 个测试（101 单测 + 2 语料回归）
+cd rust && cargo clippy --all-targets -- -D warnings
 ```
 
 - 编译选项：`-std=c11 -O1 -g -Wall -Wextra -Werror`
@@ -501,7 +505,7 @@ CC=/path/to/gcc sh tools/host_test.sh # 指定编译器
 ```text
 firmware/
 ├── CMakeLists.txt                  # ESP-IDF 工程入口
-├── partitions.csv                  # 16 MB 分区表（双 OTA + 8.81 MB LittleFS）
+├── partitions.csv                  # 16 MB 分区表（单应用 7 MB + 8.81 MB LittleFS）
 ├── sdkconfig.defaults              # R8N16 默认配置（Octal PSRAM、16 MB flash）
 ├── components/nodeinsp_core/       # ★ 纯 C 核心：零 IDF 依赖，可主机测试
 │   ├── include/nodeinsp/           #   json subparse node check l3 sched fetch
@@ -516,6 +520,12 @@ firmware/
     ├── ni_collector.c  ni_checker.c  ni_checker_exec.c
     ├── ni_probe.c  ni_sources_api.c  ni_cloud.c
     └── ni_web.cpp                  # 内置 SPA + JSON API
+rust/
+├── Cargo.toml                     # workspace（成员只有核心库，主机 cargo test 直接可用）
+└── nodeinsp-core/                 # ★ 同一套判定模型的 Rust 实现：no_std、零依赖、禁 unsafe
+    ├── src/                       #   node subparse base64 clash json fixed crc32
+    │                              #   check sched store api
+    └── tests/                     #   语料回归（与 C 版共用同一份期望结果）
 cloud/
 ├── worker/src/index.js             # 参考后端（Cloudflare Workers + D1，零依赖）
 ├── worker/wrangler.toml
@@ -562,7 +572,7 @@ docs/
 - **QUIC 未在本机实现**：Hysteria2 等一律标 `UNSUPPORTED`。固件是单向上报，没有云端拉取
   链路，所以这类节点在本机上不会出现 `VALID`——这是设计选择，不是 bug。
 - **REALITY / gRPC / XHTTP / KCP / chacha20 系 SS 不检测**：解析保留，检测标 `UNSUPPORTED`。
-- **无 Web OTA 升级**：只能 USB 重烧；双 OTA 槽已预留。
+- **不支持 OTA**：只有一个 `factory` 应用槽，升级只能 USB 重烧。
 - **节点证书默认不校验**：按 SNI 正确握手即可，证书状态单独记录，可切严格模式。
 - **L3 的请求是 HTTP over tunnel**，不是 HTTPS-over-CONNECT。这样同一条判据能覆盖 TCP / TLS / WS
   全部分支，且不需要在一次检测预算里再套一层握手。隧道本身若带 TLS，流量仍在该层内加密。
@@ -623,6 +633,8 @@ docs/
 | D9 | 不强制安装 ESP-IDF / 主机编译器；构建与测试在需要时自行执行 |
 | D10 | 设备层 `main/` 改为 C/C++，`nodeinsp_core` 保留纯 C 由 C++ 调用 |
 | D11 | 固件自报构建身份（启动首行 + 免登录 `GET /api/version`），用于区分「旧 bin 重烧」与「新代码真有问题」 |
+| D12 | 判定核心增加 **Rust 实现**（`rust/nodeinsp-core`，`no_std`、零依赖、禁用 unsafe、主机测试），与 C 核心共用同一份语料期望 |
+| D13 | **不支持 OTA**：分区表只有一个 `factory` 应用槽，升级一律 USB 重烧整片镜像 |
 
 完整表格（含用户确认来源）见该文件。
 

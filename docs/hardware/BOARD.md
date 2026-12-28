@@ -11,7 +11,7 @@
 | MCU | ESP32-S3（双核 Xtensa LX7，最高 240MHz） | 主频由 IDF 决定 |
 | 片内 SRAM | 512KB（部分被 ROM/bootloader 占用） | TLS 缓冲、网络栈、任务栈、多级解析中间层 |
 | PSRAM | 8MB Octal SPI | 节点结构体、订阅中间数据、批次缓存 |
-| Flash | 16MB 外部 SPI | OTA 双槽 + LittleFS + NVS |
+| Flash | 16MB 外部 SPI | 单应用槽 + LittleFS + NVS（不支持 OTA） |
 | Wi-Fi | 2.4GHz（802.11 b/g/n） | STA 连路由器；**不支持 5GHz-only 网络** |
 | USB | 原生 USB-Serial-JTAG | 烧录和串口日志 |
 | 天线 | 板载 PCB 天线或 IPEX（取决于具体批次） | — |
@@ -21,10 +21,8 @@
 | 分区 | 类型 | 偏移 | 大小 | 用途 |
 |---|---|---|---|---|
 | `nvs` | data/nvs | 0x9000 | 24KB | Wi-Fi 凭据、后台密码、数据源、协议开关、云端设置、运行配置 |
-| `otadata` | data/ota | 0xf000 | 8KB | OTA 选择器（阶段 6） |
 | `phy_init` | data/phy | 0x11000 | 4KB | RF 校准 |
-| `ota_0` | app/ota_0 | 0x20000 | 3.5MB | 应用槽 0（固件 + 内嵌前端） |
-| `ota_1` | app/ota_1 | 0x3a0000 | 3.5MB | 应用槽 1 |
+| `factory` | app/factory | 0x20000 | 7MB | 唯一应用槽（固件 + 内嵌前端），不支持 OTA |
 | `storage` | data/littlefs | 0x720000 | ~8.8MB | 节点缓存、同步队列、检测历史、断点 |
 
 ## 3. 烧录默认参数

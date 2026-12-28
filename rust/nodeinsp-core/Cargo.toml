@@ -1,0 +1,17 @@
+[package]
+name = "nodeinsp-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-logic core of the ESP32-S3 Node Inspector: one unified node model, subscription parsing, check policy, scheduling, and persistence codec. No ESP-IDF dependency, no unsafe, host-testable with `cargo test`."
+
+[dependencies]
+# Deliberately empty. The core must stay dependency-free so it compiles for the
+# host (tests) and for x86/xtensa alike with no feature matrix.
+
+[dev-dependencies]
+# Integration tests read tests/corpus_cases.json. The library itself never sees
+# serde: JSON *inside* the firmware is handled by the no-alloc reader in
+# `src/json.rs`, which runs on the device where serde would not fit.
+serde_json = "1"

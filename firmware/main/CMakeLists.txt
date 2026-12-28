@@ -29,7 +29,6 @@ idf_component_register(
         esp_event
         nvs_flash
         esp_timer
-        app_update
         joltwallet__littlefs
     PRIV_REQUIRES
         heap

@@ -39,8 +39,7 @@ push / PR / 打 tag 都不会自动触发，避免每次提交都消耗 CI 时�
 
 | 文件 | 用途 |
 | --- | --- |
-| `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：从 0x0 起、按 16 MB 填满的合并镜像，含 bootloader、分区表、ota_data 和应用 |
-| `nodeinspector-ota.bin` | 仅应用分区，为后续 Web OTA 在线升级预留（当前固件还没有上传接口） |
+| `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：从 0x0 起、按 16 MB 填满的合并镜像，含 bootloader、分区表和应用 |
 | `nodeinspector.elf` / `nodeinspector.map` | 串口崩溃 backtrace 的地址反解，必须与镜像同一次构建 |
 | `build-info.txt` | 版本号、提交、IDF 版本、构建序号对照 |
 
@@ -71,8 +70,8 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ## 4. 之后的升级（重烧）
 
-当前版本固件**没有** Web 后台的 OTA 上传接口（`ni_web.cpp` 里没有 `/api/ota`
-路由，也没有 `esp_ota_write` 调用），所以升级仍然走 USB，烧的还是同一块整片镜像：
+本固件**不支持 OTA**：分区表里只有一个 `factory` 应用槽，没有 `otadata` /
+`ota_0` / `ota_1`，升级一律用 USB 重烧整片镜像：
 
 ```sh
 esptool.py --chip esp32s3 -p <PORT> -b 460800 \
@@ -81,11 +80,6 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 > 注意：整片烧录会覆盖 `nvs`（Wi-Fi 凭据、后台密码、数据源、云端设置）和
 > `storage`（节点表、检测历史、同步队列），即等于恢复出厂。
-
-构建产物**不再包含**分片 `nodeinspector.bin` 与 `flasher_args.json`：
-factory 镜像本身已含全部分片内容。`nodeinspector-ota.bin` 仍然产出——它只含
-应用分区，是将来接入 `esp_https_ota` 后的在线升级包；分区表里保留了两个
-3.5 MB 的 `ota_0` / `ota_1` 槽，接线后可以做到升级与失败回滚。
 
 ---
 
@@ -103,7 +97,8 @@ factory 镜像本身已含全部分片内容。`nodeinspector-ota.bin` 仍然产
 
 ```sh
 # 主机单元测试（不需要 ESP-IDF）
-CC=gcc sh tools/host_test.sh
+CC=gcc sh tools/host_test.sh          # C 核心
+(cd rust && cargo test)               # Rust 核心，共用同一份语料期望
 
 # 固件
 . $IDF_PATH/export.sh
@@ -125,7 +120,7 @@ CI 里的命令与上面完全一致，唯一的差别是：CI 每次都会先�
 
 | 现象 | 处理 |
 | --- | --- |
-| `host tests` 失败 | 纯 C 核心的回归，先本地 `CC=gcc sh tools/host_test.sh` 复现 |
+| `host tests` 失败 | 核心逻辑的回归：C 版先本地 `CC=gcc sh tools/host_test.sh` 复现，Rust 版 `cd rust && cargo test` |
 | `set-target` 报错找不到 IDF | 容器镜像 tag 与 `idf_version` 输入不匹配（`env.IDF_VER`），改 `workflow_dispatch` 的 `idf_version` |
 | 同一提交重跑后 Release 附件是旧的 | 看该次运行里 `创建 / 覆盖 Release` 步骤是否成功；同 tag 的发布会串行（`concurrency`），等前一次结束再重试 |
 | 管理器组件下载失败 | 缓存键含 `idf_component.yml`，重试一次；`joltwallet/littlefs` 版本已固定 |

@@ -63,26 +63,33 @@ BOOT ──▶ IDLE ──(start)──▶ RUNNING ──(stop 请求)──▶ 
 firmware/
   CMakeLists.txt                 # IDF 工程入口
   sdkconfig.defaults             # N16R8：16MB flash / Octal 8MB PSRAM / 16 socket
-  partitions.csv                 # nvs 0x10000, ota_0/1 各 3.5MB, littlefs 8MB
+  partitions.csv                 # nvs, factory 7MB（单应用槽，无 OTA）, littlefs 8.81MB
   components/
     nodeinsp_core/               # 纯 C11，零 ESP-IDF 依赖 —— 可在 PC 上测试
-      include/nodeinsp/*.h
-      src/state_machine.c  fingerprint.c  uri_parse.c  node_model.c
-         vmess_aead.c  base64.c  classify.c  failure_directive.c
-      test/                      # 主机单测（不依赖框架，自写断言）
-    nodeinsp_net/                # ESP-IDF 层：wifi/tls/dns
-    nodeinsp_cloud/
-    nodeinsp_collect/
-    nodeinsp_check/              # checker + protocols（vless/trojan/vmess/hysteria2）
-    nodeinsp_web/                # httpd + API + 内嵌前端
-  main/app_main.c                # 装配 + supervisor
+      include/nodeinsp/*.h       # json subparse node check l3 sched fetch
+                                 # vless trojan vmess ss collect cache
+                                 # probe cloud state_machine
+      src/
+      test/                      # 17 个主机测试套件（不依赖框架，自写断言）
+  main/                          # 设备层（C/C++）：只做 I/O 与调度
+    app_main.c  ni_wifi.cpp  ni_tls.c  ni_http_client.cpp  ni_fetch.c
+    ni_store.cpp  ni_config.c  ni_state.c  ni_hwinfo.c  ni_diag.c
+    ni_collector.c  ni_checker.c  ni_checker_exec.c  ni_probe.c
+    ni_sources_api.c  ni_cloud.c  ni_web.cpp
+rust/
+  Cargo.toml                     # workspace：成员只有 nodeinsp-core
+  nodeinsp-core/                 # 同一套判定模型的 Rust 实现：no_std、零三方依赖、禁 unsafe
+    src/                         # node subparse base64 clash json fixed crc32
+                                 # check sched store api
+    tests/                       # 语料回归（与 C 版共用同一份期望结果）
 cloud/worker/                    # 参考实现：Workers + D1（schema.sql, worker.js, README）
 docs/                            # 本目录
 ```
 
 约定：
-- **解析/指纹/状态机/协议头构造/失败分类全部放 `nodeinsp_core`**，ESP-IDF 层只做 I/O（socket、TLS、QUIC）。这样“机制正确性”可以在没有开发板的机器上被证明。
-- `nodeinsp_core` 不 include 任何 `esp_*` 头；CI/主机测试可 `cc -I include test/*.c src/*.c`。
+- **解析/指纹/状态机/协议头构造/失败分类全部放 `nodeinsp_core`**（C 版由固件直接调用，Rust 版是等价实现），ESP-IDF 层只做 I/O（socket、TLS）。这样“机制正确性”可以在没有开发板的机器上被证明。
+- 两份核心都不 include 任何 `esp_*` 头；C 版 `cc -I include test/*.c src/*.c`、Rust 版 `cargo test` 都能在主机上跑。
+- 不做 OTA：分区表只有一个 `factory` 应用槽，升级一律 USB 重烧整片镜像。
 
 ## 4. 核心数据流
 
@@ -170,7 +177,7 @@ POST /v1/heartbeat              → {server_time}
 - `memory_monitor`：每 30s 记录 `esp_get_free_heap_size`、`heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)`、PSRAM 空闲；检测前后差值入统计；差值持续 > N 告警。
 - 错误日志环形缓冲 + 计数（按失败分类），web 可看，不无限增长。
 - 看门狗：`esp_task_wdt` 监控 main/detect/wifi 任务；panic → 重启后必 IDLE。
-- OTA：分区表预留，阶段 6 接 `esp_https_ota`。
+- 升级：不支持 OTA，只有一个 `factory` 应用槽，升级一律 USB 重烧整片镜像。
 
 ## 10. 可测试性设计（D5 / D9 的关键）
 

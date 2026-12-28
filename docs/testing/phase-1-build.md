@@ -51,7 +51,7 @@ idf.py -p COMx flash monitor     # Linux usually /dev/ttyACM0
 
 What the build must show:
 
-- `App "nodeinspector"` at 3.5 MB or less per slot (`partitions.csv`).
+- `App "nodeinspector"` fits the single 7 MB `factory` slot (`partitions.csv`); OTA is not supported.
 - `Target: esp32s3`, flash 16 MB, `SPI RAM: Enabled, Octal`.
 - No warnings from `firmware/main/*.c` (the component is built with `-Wall
   -Wextra`).

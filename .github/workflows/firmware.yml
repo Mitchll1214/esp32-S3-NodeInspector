@@ -41,7 +41,7 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------
-  # 一、主机单元测试：纯 C 核心，编译快、失败原因精确。
+  # 一、主机单元测试：核心逻辑（C + Rust），编译快、失败原因精确。
   #     先跑，不让固件构建掩盖逻辑回归。
   # ---------------------------------------------------------------------
   host-tests:
@@ -51,10 +51,18 @@ jobs:
       - name: 拉取代码
         uses: actions/checkout@v4
 
-      - name: 编译并运行测试套件
+      - name: 编译并运行 C 核心测试套件
         run: |
           set -eu
           CC=gcc sh tools/host_test.sh
+
+      # rust/nodeinsp-core 是与 C 核心同一套模型的 Rust 实现（无 std、无依赖、
+      # 无 unsafe）。runner 自带 stable 工具链，只需要 cargo test。
+      - name: 运行 Rust 核心测试套件
+        working-directory: rust
+        run: |
+          set -eu
+          cargo test --locked --all-targets
 
       - name: 上传测试日志
         if: always()
@@ -133,21 +141,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 产物只保留真正会用到的两件烧录包 + 两个排查文件：
+          # 产物只保留真正会用到的烧录包 + 两个排查文件：
           #   nodeinspector-factory-16MB.bin  —— 整片烧录（USB），含 bootloader /
-          #                                     分区表 / ota_data / 应用，一次写完整片
-          #   nodeinspector-ota.bin           —— 仅应用分区，供以后 Web OTA 升级用
+          #                                     分区表 / 应用，一次写完整片
           #   nodeinspector.elf / .map        —— 串口 backtrace 反解地址用
           #   build-info.txt                  —— 版本、提交、IDF 版本对照
           # 不再产出分片 bin 与 flasher_args.json（内容已被 factory 镜像全部包含）。
+          # 也不产出 ota.bin：本固件不支持 OTA，升级一律 USB 重烧。
           out="$PWD/dist"
           mkdir -p "$out"
           # 崩溃排查需要:串口 backtrace 的地址要用同一次构建的 elf/map 反解。
           cp firmware/build/"$APP_NAME.elf" "$out"/ 2>/dev/null || true
           cp firmware/build/"$APP_NAME.map" "$out"/ 2>/dev/null || true
-          # 只含应用分区。目前固件还没有 OTA 上传接口，但通道先保留：
-          # 分区表里有两个 3.5 MB 的 ota_0 / ota_1 槽，接上 OTA 后直接可用。
-          cp firmware/build/"$APP_NAME.bin" "$out/nodeinspector-ota.bin"
           # 合并成单文件 factory 镜像（0x0 起），16 MB 分区表必须整片填满。
           . "$IDF_PATH/export.sh" >/dev/null
           python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
@@ -159,7 +164,6 @@ jobs:
                  -o "$out/nodeinspector-factory-16MB.bin" \
                  0x0 firmware/build/bootloader/bootloader.bin \
                  0x8000 firmware/build/partition_table/partition-table.bin \
-                 0xf000 firmware/build/ota_data_initial.bin \
                  0x20000 firmware/build/"$APP_NAME".bin
           {
             echo "version=${{ steps.ver.outputs.version }}"
@@ -222,15 +226,10 @@ jobs:
               write_flash 0x0 nodeinspector-factory-16MB.bin
             ```
             `nodeinspector-factory-16MB.bin` 是从 0x0 起、按 16 MB 填满的合并镜像，
-            已含 bootloader、分区表、ota_data 和应用，一次写完整片即可。
+            已含 bootloader、分区表和应用，一次写完整片即可。
 
             > 注意：整片烧录会覆盖 `nvs`（Wi-Fi、后台密码、数据源、云端设置）
             > 和 `storage`（节点表、检测历史、同步队列）。
-
-            **关于 OTA**
-            当前固件还没有 Web 后台 OTA 上传接口，但在线升级通道已按设计留好：
-            `nodeinspector-ota.bin` 只含应用分区，分区表保留了两个 3.5 MB 的
-            `ota_0` / `ota_1` 槽。接入 OTA 后，本文件即可作为在线升级包使用。
 
             崩溃时串口 backtrace 的地址，用同一版本的 `nodeinspector.elf`
             （或 `nodeinspector.map`）反解。
@@ -238,7 +237,6 @@ jobs:
             构建信息见 `build-info.txt`，详细步骤见仓库 `docs/testing/gha-build.md`。
           files: |
             dist/nodeinspector-factory-16MB.bin
-            dist/nodeinspector-ota.bin
             dist/nodeinspector.elf
             dist/nodeinspector.map
             dist/build-info.txt

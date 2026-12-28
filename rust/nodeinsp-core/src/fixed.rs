@@ -1,0 +1,181 @@
+//! Fixed-capacity UTF-8 text, plus the byte helpers the parsers share.
+//!
+//! A parsed [`crate::node::Node`] never allocates: every text field is a
+//! `FixedStr<N>`, so the whole struct is `Copy` and its size is known at
+//! compile time. That matters on the device — thousands of rows parsed in one
+//! pass must not fragment the heap, and a multi-day run must not slowly lose
+//! memory to per-node `String`s.
+//!
+//! `set` truncates on a UTF-8 character boundary, so [`as_str`] can never panic
+//! on a split code point even when a hostile subscription sends an absurdly
+//! long name. Invalid UTF-8 is truncated at the first bad byte: a node name is
+//! display text, and keeping a broken tail would only produce mojibake.
+
+use core::fmt;
+use core::ops::Deref;
+
+/// A UTF-8 string with a fixed byte capacity `N` (use `N <= 255`).
+#[derive(Clone, Copy)]
+pub struct FixedStr<const N: usize> {
+    len: u8,
+    buf: [u8; N],
+}
+
+impl<const N: usize> FixedStr<N> {
+    pub const fn new() -> Self {
+        Self { len: 0, buf: [0; N] }
+    }
+
+    /// The stored text. Always valid UTF-8: `set` only ever copies whole
+    /// characters and `set_bytes` stops at the first invalid byte.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Replace the contents with `s`, truncated to fit. Returns the number of
+    /// bytes actually stored.
+    pub fn set(&mut self, s: &str) -> usize {
+        let cap = if N < 255 { N } else { 255 };
+        let s = truncate(s, cap);
+        self.buf[..s.len()].copy_from_slice(s.as_bytes());
+        self.len = s.len() as u8;
+        s.len()
+    }
+
+    /// Replace the contents from raw bytes. A sequence that is not valid UTF-8
+    /// is cut at the first invalid byte; the tail is dropped rather than
+    /// guessed at.
+    pub fn set_bytes(&mut self, bytes: &[u8]) -> usize {
+        match core::str::from_utf8(bytes) {
+            Ok(s) => self.set(s),
+            Err(e) => {
+                let valid = e.valid_up_to();
+                self.set(core::str::from_utf8(&bytes[..valid]).unwrap_or(""))
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl<const N: usize> Default for FixedStr<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Deref for FixedStr<N> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl<const N: usize> fmt::Debug for FixedStr<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl<const N: usize> fmt::Display for FixedStr<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<const N: usize> PartialEq for FixedStr<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl<const N: usize> Eq for FixedStr<N> {}
+
+impl<const N: usize> PartialEq<&str> for FixedStr<N> {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl<const N: usize> From<&str> for FixedStr<N> {
+    fn from(s: &str) -> Self {
+        let mut out = Self::new();
+        out.set(s);
+        out
+    }
+}
+
+/// Longest prefix of `s` that fits in `max` bytes without splitting a char.
+fn truncate(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut n = max;
+    while n > 0 && !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+/// ASCII case-insensitive byte comparison. Scheme names, query keys and
+/// cipher names all arrive in whatever case the publisher used.
+pub fn eq_ascii_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stores_and_reads() {
+        let mut s = FixedStr::<8>::new();
+        assert_eq!(s.set("abc"), 3);
+        assert_eq!(s.as_str(), "abc");
+        assert_eq!(s.len(), 3);
+        assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn truncates_on_char_boundary() {
+        // "开源" is 6 bytes; a 7-byte cap must drop the second char, not split it.
+        let mut s = FixedStr::<7>::new();
+        s.set("开源项目");
+        assert_eq!(s.as_str(), "开源");
+        assert_eq!(s.as_bytes().len(), 6);
+    }
+
+    #[test]
+    fn invalid_utf8_stops_at_first_bad_byte() {
+        let mut s = FixedStr::<16>::new();
+        s.set_bytes(&[b'a', b'b', 0xFF, b'c']);
+        assert_eq!(s.as_str(), "ab");
+    }
+
+    #[test]
+    fn compare_helpers() {
+        assert!(eq_ascii_ci(b"VlEsS", b"vless"));
+        assert!(!eq_ascii_ci(b"vless", b"trojan"));
+        assert!(!eq_ascii_ci(b"ws", b"wss"));
+    }
+}

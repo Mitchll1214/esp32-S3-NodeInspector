@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+# nodeinsp-core is a plain host-testable crate: it has no ESP-IDF dependency
+# and no third-party dependency, so `cargo test` runs anywhere (host and CI).
+# The ESP32-S3 device layer stays in firmware/ (C/C++ via ESP-IDF).
+members = ["nodeinsp-core"]
+default-members = ["nodeinsp-core"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.82"
+license = "MIT OR Apache-2.0"
