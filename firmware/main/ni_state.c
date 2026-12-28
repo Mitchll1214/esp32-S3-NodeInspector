@@ -41,12 +41,56 @@ static uint32_t now_ms(void)
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
+/* Chinese spellings for the state-history lines only. The API's machine
+ * fields (state, sched status) stay in their stable ASCII form so the UI, the
+ * cloud and the tests keep talking the same vocabulary; this is display text,
+ * which the operator reads in the overview's 状态变化 panel. */
+static const char *state_cn(ni_state_t s)
+{
+    switch (s) {
+    case NI_STATE_BOOT: return "启动";
+    case NI_STATE_IDLE: return "空闲";
+    case NI_STATE_READY: return "就绪";
+    case NI_STATE_RUNNING: return "运行中";
+    case NI_STATE_PAUSING: return "暂停中";
+    case NI_STATE_RUN: return "运行";
+    case NI_STATE_STOPPED: return "已停止";
+    case NI_STATE_SYNCING: return "同步中";
+    case NI_STATE_ERROR: return "错误";
+    default: return "未知";
+    }
+}
+
+/* The shell stores one of a fixed set of English phrases in last_reason; a
+ * machine phrase shown verbatim made the panel read half-English. Unknown
+ * phrases pass through unchanged so a new one is never silently dropped. */
+static const char *reason_cn(const char *r)
+{
+    if (r == NULL || r[0] == '\0') {
+        return "";
+    }
+    if (strcmp(r, "boot") == 0) return "启动";
+    if (strcmp(r, "boot complete -> idle") == 0) return "启动完成";
+    if (strcmp(r, "user start") == 0) return "用户启动";
+    if (strcmp(r, "user stop") == 0) return "用户停止";
+    if (strcmp(r, "stop during sync") == 0) return "同步中收到停止";
+    if (strcmp(r, "drained") == 0) return "已排空";
+    if (strcmp(r, "sync begin") == 0) return "开始同步";
+    if (strcmp(r, "sync done -> running") == 0) return "同步完成";
+    if (strcmp(r, "sync done -> stopped") == 0) return "同步完成并停止";
+    if (strcmp(r, "source exhausted") == 0) return "数据源已处理完";
+    if (strcmp(r, "error") == 0) return "发生错误";
+    if (strcmp(r, "recover -> idle") == 0) return "错误恢复";
+    if (strcmp(r, "reset") == 0) return "复位";
+    return r;
+}
+
 static void history_add(ni_state_t from, ni_state_t to, const char *reason, uint32_t at)
 {
     /* Format into a local line first: the reader may be copying the slot. */
     char line[sizeof(s_history[0])];
-    snprintf(line, sizeof(line), "%u %s->%s %s", (unsigned)at,
-             ni_state_name(from), ni_state_name(to), reason ? reason : "");
+    snprintf(line, sizeof(line), "%u 秒 %s → %s %s", (unsigned)at,
+             state_cn(from), state_cn(to), reason_cn(reason));
     taskENTER_CRITICAL(&s_history_mux);
     memcpy(s_history[s_history_head], line, sizeof(line));
     s_history_head = (s_history_head + 1) % NI_HISTORY_LEN;

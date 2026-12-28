@@ -382,6 +382,18 @@ bool ni_store_seen_has(uint32_t fingerprint)
     return found;
 }
 
+bool ni_store_seen_has_uri(uint32_t fingerprint)
+{
+    if (fingerprint == 0) {
+        return false;
+    }
+    tbl_lock();
+    const int idx = seen_find(fingerprint);
+    const bool has = idx >= 0 && s_seen[idx].uri_len > 0;
+    tbl_unlock();
+    return has;
+}
+
 void ni_store_seen_add(uint32_t fingerprint, const char *uri, size_t uri_len)
 {
     if (fingerprint == 0 || s_seen_cap == 0) {
@@ -389,6 +401,26 @@ void ni_store_seen_add(uint32_t fingerprint, const char *uri, size_t uri_len)
     }
     tbl_lock();
     if (seen_find(fingerprint) >= 0) {
+        /* A row written by an older build carries no URI (that build never
+         * called this function), and without one the node can never be
+         * re-checked: every attempt would report "uri evicted" forever.
+         * Backfill the URI here so an upgrade repairs the existing table
+         * instead of forcing the operator to delete and re-add every node. */
+        const int before = seen_find(fingerprint);
+        if (before >= 0 && s_seen[before].uri_len == 0 && uri != NULL &&
+            uri_len > 0 && uri_len <= 0xFFFFu && seen_reserve(uri_len)) {
+            /* seen_reserve() may compact the ring, and the compact reorders
+             * rows and rewrites their URI offsets: look the row up again. */
+            const int idx = seen_find(fingerprint);
+            if (idx >= 0 && s_seen[idx].uri_len == 0) {
+                memcpy(s_seen_arena + s_seen_arena_used, uri, uri_len);
+                s_seen[idx].uri_off = (uint32_t)s_seen_arena_used;
+                s_seen[idx].uri_len = (uint16_t)uri_len;
+                s_seen_arena_used += uri_len;
+                s_dirty_seen = true;
+                s_gen_seen++;
+            }
+        }
         tbl_unlock();
         return;
     }

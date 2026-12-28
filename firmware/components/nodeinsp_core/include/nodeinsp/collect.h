@@ -59,8 +59,8 @@ typedef struct {
  * Return false to reject the row (counted as `rejected`); the walk continues so
  * one full table cannot abort the rest of the source.
  */
-typedef bool (*ni_collect_sink_t)(void *ud, const ni_node_t *node, bool is_new,
-                                  bool changed);
+typedef bool (*ni_collect_sink_t)(void *ud, const ni_node_t *node, const char *uri,
+                                  size_t uri_len, bool is_new, bool changed);
 
 typedef struct {
     /* Memo of fingerprints already known to the caller, and their config_crc.

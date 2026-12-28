@@ -10,6 +10,7 @@
 
 #include "ni_cloud.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -89,6 +90,10 @@ static void unlock(void)
     }
 }
 
+/* Defined with the scheduler log below; queue maintenance reports through it
+ * too, so it is declared before its definition. */
+static void clog(const char *fmt, ...);
+
 /* ------------------------------------------------------------------------- */
 /* Queue maintenance                                                          */
 /* ------------------------------------------------------------------------- */
@@ -111,6 +116,7 @@ void ni_checker_reload(void)
 
     lock();
     s_cfg = cfg;
+    const int prev_len = s_queue_len;
     s_queue_len = 0;
     for (int i = 0; i < n && s_queue_len < NI_CHECKER_QUEUE_MAX; i++) {
         const ni_known_node_t *k = &rows[i];
@@ -133,8 +139,14 @@ void ni_checker_reload(void)
             e->next_due = 0; /* pending / never checked / known good */
         }
     }
+    const int new_len = s_queue_len;
     unlock();
-    ESP_LOGD(TAG, "queue reloaded: %d entries", s_queue_len);
+    ESP_LOGD(TAG, "queue reloaded: %d entries", new_len);
+    /* One line per actual change: the task reloads every second, so logging
+     * every pass would push each real event straight out of the ring. */
+    if (new_len != prev_len) {
+        clog("队列已重载：%d 个节点", new_len);
+    }
 }
 
 bool ni_checker_request(uint32_t fingerprint)
@@ -151,7 +163,14 @@ bool ni_checker_request(uint32_t fingerprint)
             break;
         }
     }
+    const int queued = s_queue_len;
     unlock();
+    if (found) {
+        clog("手动重检：%08x 已排队", (unsigned)fingerprint);
+    } else {
+        clog("手动重检：%08x 不在队列中（共 %d 个节点）", (unsigned)fingerprint,
+             queued);
+    }
     return found;
 }
 
@@ -162,7 +181,84 @@ void ni_checker_request_all(void)
         s_queue[i].next_due = 0;
         s_queue[i].priority = 1;
     }
+    const int n = s_queue_len;
     unlock();
+    clog("全部重检：%d 个节点已排队", n);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Scheduler log                                                              */
+/* ------------------------------------------------------------------------- */
+
+/* Bounded ring of short Chinese lines saying what the checker is doing right
+ * now: queue reloads, manual re-checks, per-node verdicts, evictions. Without
+ * it the overview showed "运行中" plus a scheduler status word and no evidence
+ * that anything was happening, so a stuck run looked exactly like an idle one.
+ * The device clock is monotonic uptime rather than wall time, so each line
+ * carries "[<uptime>s]" instead of a date that would read as 1970. */
+#define NI_CHECKER_LOG_LEN 40
+#define NI_CHECKER_LOG_LINE 120
+
+static char s_log[NI_CHECKER_LOG_LEN][NI_CHECKER_LOG_LINE];
+static int s_log_head;
+static int s_log_count;
+static portMUX_TYPE s_log_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static const char *result_cn(ni_result_t r)
+{
+    switch (r) {
+    case NI_RESULT_OK: return "有效";
+    case NI_RESULT_UNSUPPORTED: return "不支持";
+    case NI_RESULT_CONFIG_ERROR: return "配置错误";
+    case NI_RESULT_DNS_ERROR: return "域名解析失败";
+    case NI_RESULT_CONNECT_ERROR: return "连接失败";
+    case NI_RESULT_DEVICE_OFFLINE: return "设备离线";
+    case NI_RESULT_TIMEOUT: return "超时";
+    case NI_RESULT_TLS_ERROR: return "TLS 握手失败";
+    case NI_RESULT_TLS_UNTRUSTED: return "TLS 证书不受信任";
+    case NI_RESULT_AUTH_FAILED: return "认证失败";
+    case NI_RESULT_PROTOCOL_ERROR: return "协议错误";
+    case NI_RESULT_PROXY_ERROR: return "代理请求失败";
+    case NI_RESULT_REMOTE_ERROR: return "远端错误";
+    case NI_RESULT_TOO_MANY: return "资源不足";
+    }
+    return "未知";
+}
+
+static const char *reach_cn(ni_check_reach_t r)
+{
+    switch (r) {
+    case NI_REACH_NONE: return "未建立连接";
+    case NI_REACH_DNS: return "已解析域名";
+    case NI_REACH_TCP: return "已建立连接";
+    case NI_REACH_TLS: return "TLS 已握手";
+    case NI_REACH_AUTH: return "已通过认证";
+    case NI_REACH_PROXY: return "代理请求成功";
+    }
+    return "未建立连接";
+}
+
+/* Append one line. Safe from any task and any lock context: the ring has its
+ * own critical section and never touches the checker mutex. */
+static void clog(const char *fmt, ...)
+{
+    char line[NI_CHECKER_LOG_LINE];
+    const int head = snprintf(line, sizeof(line), "[%us] ",
+                              (unsigned)(now_ms() / 1000u));
+    if (head > 0 && (size_t)head < sizeof(line)) {
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(line + head, sizeof(line) - (size_t)head, fmt, ap);
+        va_end(ap);
+    }
+    taskENTER_CRITICAL(&s_log_mux);
+    memcpy(s_log[s_log_head], line, sizeof(s_log[0]));
+    s_log_head = (s_log_head + 1) % NI_CHECKER_LOG_LEN;
+    if (s_log_count < NI_CHECKER_LOG_LEN) {
+        s_log_count++;
+    }
+    taskEXIT_CRITICAL(&s_log_mux);
+    ESP_LOGI(TAG, "%s", line);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -269,6 +365,48 @@ int ni_checker_history_json(char *out, size_t cap)
     return count;
 }
 
+int ni_checker_log_json(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return 0;
+    }
+    size_t used = 0;
+    int count = 0;
+    used += (size_t)snprintf(out + used, cap - used, "[");
+    for (int i = 0; i < NI_CHECKER_LOG_LEN && used + 1 < cap; i++) {
+        char raw[NI_CHECKER_LOG_LINE];
+        bool have = false;
+        /* Copy under the lock; escaping and formatting happen outside so a
+         * long line never holds the critical section. */
+        taskENTER_CRITICAL(&s_log_mux);
+        if (i < s_log_count) {
+            const int slot = (s_log_head - s_log_count + i +
+                              NI_CHECKER_LOG_LEN * 2) %
+                             NI_CHECKER_LOG_LEN;
+            memcpy(raw, s_log[slot], sizeof(raw));
+            have = true;
+        }
+        taskEXIT_CRITICAL(&s_log_mux);
+        if (!have) {
+            break;
+        }
+        char esc[NI_CHECKER_LOG_LINE * 2];
+        jesc(esc, sizeof(esc), raw);
+        const int n = snprintf(out + used, cap - used, "%s\"%s\"",
+                               count ? "," : "", esc);
+        if (n < 0 || (size_t)n >= cap - used) {
+            break;
+        }
+        used += (size_t)n;
+        count++;
+    }
+    if (used + 1 < cap) {
+        out[used++] = ']';
+    }
+    out[used] = '\0';
+    return count;
+}
+
 /* ------------------------------------------------------------------------- */
 /* One check                                                                  */
 /* ------------------------------------------------------------------------- */
@@ -326,13 +464,15 @@ static void run_one(int index)
 
     if (!ni_store_seen_uri(fp, s_uri, sizeof(s_uri), &uri_len)) {
         ESP_LOGW(TAG, "node %08x: uri evicted, check skipped", (unsigned)fp);
+        clog("%08x 缺少节点配置：URI 不在去重环中，本次跳过（重新导入数据源可修复）",
+             (unsigned)fp);
         lock();
         s_stats.other++;
         s_stats.last_ms = now_s();
         snprintf(s_stats.last_result, sizeof(s_stats.last_result), "%s",
                  ni_result_name(NI_RESULT_CONFIG_ERROR));
         snprintf(s_stats.last_reason, sizeof(s_stats.last_reason), "%s",
-                 "uri evicted");
+                 "URI 已丢失，请重新导入数据源");
         unlock();
         /* Nothing changed: put it back so a later re-ingest can check it. */
         lock();
@@ -438,6 +578,11 @@ static void run_one(int index)
              (unsigned)fp, parsed ? ni_protocol_name(node.protocol) : "?",
              ni_result_name(out.result), ni_check_reach_name(out.reach),
              (unsigned)effective_ms, (unsigned)elapsed, out.reason);
+    clog("%08x %s：%s（%s，延迟 %u ms，用时 %u ms）%s%s", (unsigned)fp,
+         parsed ? ni_protocol_name(node.protocol) : "未知协议",
+         result_cn(out.result), reach_cn(out.reach), (unsigned)effective_ms,
+         (unsigned)elapsed, out.reason[0] != '\0' ? "，原因：" : "",
+         out.reason);
 }
 
 /* ------------------------------------------------------------------------- */

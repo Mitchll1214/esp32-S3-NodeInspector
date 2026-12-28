@@ -54,7 +54,8 @@ static bool ingest(void *ud, const ni_node_t *node, const char *line, size_t len
     if (!is_new && changed) {
         w->stats->changed++;
     }
-    if (w->cfg->sink != NULL && !w->cfg->sink(w->cfg->sink_ud, node, is_new, changed)) {
+    if (w->cfg->sink != NULL &&
+        !w->cfg->sink(w->cfg->sink_ud, node, line, len, is_new, changed)) {
         w->stats->rejected++;
         return true; /* keep walking: a full table must not abort the body */
     }

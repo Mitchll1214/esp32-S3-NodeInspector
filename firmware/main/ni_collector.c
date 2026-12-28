@@ -53,7 +53,11 @@ static bool known_cb(void *ud, uint32_t fingerprint, uint32_t config_crc,
     ni_known_node_t row;
     if (ni_store_node_get(fingerprint, &row)) {
         *is_new = false;
-        *changed = row.config_crc != config_crc;
+        /* A row whose URI never reached the ring cannot be re-checked at all;
+         * reporting it as changed makes the walker call the sink again so
+         * ni_store_seen_add() can backfill the URI after an upgrade. */
+        *changed = row.config_crc != config_crc ||
+                   !ni_store_seen_has_uri(fingerprint);
         return true;
     }
     /* Seen before but the row never landed (table was full then): offer it
@@ -63,15 +67,20 @@ static bool known_cb(void *ud, uint32_t fingerprint, uint32_t config_crc,
     return true;
 }
 
-/* Accepted node: one statistics row keyed by fingerprint. Ring membership (the
- * raw URI, needed to re-check the node later) is added by the caller after the
- * walk, which still holds the entry text at that point. */
-static bool sink_cb(void *ud, const ni_node_t *node, bool is_new, bool changed)
+/* Accepted node: one statistics row keyed by fingerprint, plus the raw URI in
+ * the dedup ring. The ring is the only place a node's full config lives, so a
+ * later check re-parses it from there; without the URI every re-check can only
+ * report "uri evicted". */
+static bool sink_cb(void *ud, const ni_node_t *node, const char *uri,
+                    size_t uri_len, bool is_new, bool changed)
 {
     ctx_t *c = (ctx_t *)ud;
     const uint32_t fp = node->fingerprint;
     if (fp == 0) {
         return false;
+    }
+    if (uri != NULL && uri_len > 0) {
+        ni_store_seen_add(fp, uri, uri_len);
     }
 
     ni_known_node_t row;

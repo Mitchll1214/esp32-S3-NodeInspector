@@ -958,18 +958,27 @@ static esp_err_t api_nodes_post(httpd_req_t *req)
     const char *a = ni_json_get_str(root, "action", "");
     snprintf(action, sizeof(action), "%s", a);
     /* Fingerprint travels as 8 hex chars so JSON number precision cannot
-     * mangle it (a 32-bit value is fine, but hex matches the UI and logs). */
+     * mangle it (a 32-bit value is fine, but hex matches the UI and logs).
+     * Copy it out BEFORE freeing the pool: ni_json_get_str() hands back a
+     * pointer into the pool's arena, and strtoul() on that pointer after
+     * free(bufp) read freed heap — every 重检 answered "missing or invalid
+     * fp" no matter what the UI posted. */
     const char *fps = ni_json_get_str(root, "fp", "");
+    char fp_hex[16];
+    snprintf(fp_hex, sizeof(fp_hex), "%s", fps);
     free(bufp);
 
     if (strcmp(action, "recheck_all") == 0) {
         ni_checker_request_all();
         return send_json(req, "{\"ok\":true,\"queued\":\"all\"}");
     }
+    /* A fingerprint is exactly 8 hex chars. Checking the length first means a
+     * longer body cannot be silently truncated into a *different* node's
+     * fingerprint by the 16-byte copy above. */
+    const size_t fp_len = strlen(fp_hex);
     char *endp = NULL;
-    const unsigned long fp = strtoul(fps, &endp, 16);
-    if (fps[0] == '\0' || endp == NULL || *endp != '\0' || fp == 0 ||
-        fp > 0xFFFFFFFFul) {
+    const unsigned long fp = strtoul(fp_hex, &endp, 16);
+    if (fp_len == 0 || fp_len > 8 || endp == NULL || *endp != '\0' || fp == 0) {
         return send_err(req, "400 Bad Request", "missing or invalid fp");
     }
     if (strcmp(action, "delete") == 0) {
@@ -1000,8 +1009,10 @@ static esp_err_t api_checks(httpd_req_t *req)
      * at a time: static keeps these ~12 KB off the 10 KB httpd stack, and PSRAM
      * (.ext_ram_bss) keeps them off internal DRAM. */
     static EXT_RAM_BSS_ATTR char hist[4096];
-    static EXT_RAM_BSS_ATTR char json[8192];
+    static EXT_RAM_BSS_ATTR char logs[6144];
+    static EXT_RAM_BSS_ATTR char json[16384];
     const int n = ni_checker_history_json(hist, sizeof(hist));
+    const int nl = ni_checker_log_json(logs, sizeof(logs));
     const int used = snprintf(
         json, sizeof(json),
         "{\"ok\":true,\"sched\":{\"status\":\"%s\",\"queue\":%lu,\"due\":%lu},"
@@ -1009,7 +1020,7 @@ static esp_err_t api_checks(httpd_req_t *req)
         "\"unsupported\":%lu,\"network_error\":%lu,\"timeout\":%lu,"
         "\"other\":%lu,\"device_offline\":%lu,\"oom\":%lu},"
         "\"last\":{\"at\":%lu,\"latency_ms\":%lu,\"result\":\"%s\","
-        "\"reason\":\"%s\"},\"history\":%s}",
+        "\"reason\":\"%s\"},\"logs\":%s,\"history\":%s}",
         cs.status, (unsigned long)cs.queue_len, (unsigned long)cs.due,
         (unsigned long)cs.claims, (unsigned long)cs.valid,
         (unsigned long)cs.invalid, (unsigned long)cs.retest,
@@ -1018,7 +1029,7 @@ static esp_err_t api_checks(httpd_req_t *req)
         (unsigned long)cs.device_offline, (unsigned long)cs.oom,
         (unsigned long)cs.last_ms, (unsigned long)cs.last_latency_ms,
         cs.last_result[0] != '\0' ? cs.last_result : "none", cs.last_reason,
-        n >= 0 ? hist : "[]");
+        nl >= 0 ? logs : "[]", n >= 0 ? hist : "[]");
     if (used < 0 || (size_t)used >= sizeof(json)) {
         return send_err(req, "500 Internal Server Error", "response too large");
     }
@@ -1359,7 +1370,21 @@ static const char NI_INDEX_HTML[] =
     "argin-top:8px'></div></div></section></main><div id=toast></div><script>\"use strict\";var $=f"
     "unction(s){return document.querySelector(s)};var GRP={valid:'ok',ok:'ok',retest:'warn',pending"
     ":'warn',timeout:'warn',unsupported:'dim',config_error:'bad',invalid:'bad',auth_failed:'bad',tl"
-    "s_error:'bad',remote_error:'bad',network_error:'dim'};function el(t,c,h){var e=document.create"
+    "s_error:'bad',remote_error:'bad',network_error:'dim'};var ST={ok:'有效',valid:'有效',invalid:'失效',"
+"retest:'复检',pending:'待检测',unsupported:'不支持',config_error:'配置错误',timeout:'超时',"
+"auth_failed:'认证失败',tls_error:'TLS 错误',tls_untrusted:'证书不可信',remote_error:'远端错误',"
+"network_error:'网络错误',device_offline:'设备离线',proxy_error:'代理请求失败',protocol_error:'协议错误',"
+"dns_error:'域名解析失败',connect_error:'连接失败'};var SS={idle:'空闲',ready:'就绪',busy:'忙碌',"
+"blocked_offline:'离线阻塞',empty:'队列为空'};var RSN={ok:'成功',uri:'URI 无法解析',tcp_timeout:'连接超时',"
+"tcp_refused:'连接被拒绝',dns:'域名解析失败',tls_handshake:'TLS 握手失败',tls_verify:'证书校验失败',"
+"tls_config:'TLS 配置错误',oom:'内存不足',config:'配置错误','ws upgrade':'WebSocket 握手失败',"
+"'device offline':'设备离线',mode:'该协议模式不支持',unsupported:'不支持','no node':'没有节点配置'};
+"var WS={off:'未开启',connecting:'连接中',connected:'已连接',ap:'仅热点'};"
+"var SSTM={BOOT:'启动',IDLE:'空闲',READY:'就绪',RUNNING:'运行中',PAUSING:'暂停中',RUN:'运行',"
+"STOPPED:'已停止',SYNCING:'同步中',ERROR:'错误'};var REACH={none:'未建立连接',dns:'已解析域名',"
+"tcp:'已建立连接',tls:'TLS 已握手',auth:'已通过认证',proxy:'代理请求成功'};"
+"var VIA={device:'本机',cloud:'云端'};var RST={none:'无'};
+"function el(t,c,h){var e=document.create"
     "Element(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e}function esc(v){var s=String(v"
     "==null?'':v);var o='';for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);if(c===38)o+='&amp;';e"
     "lse if(c===60)o+='&lt;';else if(c===62)o+='&gt;';else if(c===34)o+='&quot;';else if(c===39)o+="
@@ -1370,7 +1395,7 @@ static const char NI_INDEX_HTML[] =
     "ngify(opt.body):undefined,credentials:'same-origin'}).then(function(r){return r.json().catch(f"
     "unction(){return {ok:false,error:'HTTP '+r.status}}).then(function(j){if(!r.ok||j.ok===false)t"
     "hrow new Error(j.error||('HTTP '+r.status));return j})})}function pill(s){return '<span class="
-    "\"pill '+(GRP[s]||'dim')+'\">'+esc(s)+'</span>'}function ts(u){if(!u)return '-';var d=new Date"
+    "\"pill '+(GRP[s]||'dim')+'\">'+esc(ST[s]||s)+'</span>'}function ts(u){if(!u)return '-';var d=new Date"
     "(u*1000);return d.toLocaleString('zh-CN',{hour12:false})}function ago(u){if(!u)return '-';var "
     "s=Math.max(0,Math.floor(Date.now()/1000-u));if(s<60)return s+' 秒前';if(s<3600)return Math.floor"
     "(s/60)+' 分钟前';if(s<86400)return Math.floor(s/3600)+' 小时前';return Math.floor(s/86400)+' 天前'}var"
@@ -1381,21 +1406,24 @@ static const char NI_INDEX_HTML[] =
     "tab)});/* Reset scroll: a shared <main> meant switching from a long tab kept the old offset, s"
     "o the new tab looked blank. */window.scrollTo(0,0);refresh()};n.appendChild(b)})}function load"
     "Overview(){return api('/api/state').then(function(j){var d=j.device,h=j.hardware,w=j.wifi,f=j."
-    "fw;$('#hdr').textContent=f.version+' / '+d.state;/* d.armed is true from an accepted START unt"
+    "fw;$('#hdr').textContent=f.version+' / '+(SSTM[d.state]||d.state);/* d.armed is true from an accepted START unt"
     "il STOP; it drives both run * buttons and the read-only lock on the data-source tab. */var arm"
     "ed=!!d.armed;$('#btnStart').disabled=armed;$('#btnStop').disabled=!armed;$('#ovRunMsg').textCo"
-    "ntent=(armed?'运行中 · ':'未运行 · ')+d.state;srcLocked=armed;$('#ovWifi').innerHTML=[[w.configured?"
-    "'已配置':'未配置','是否配置'],[w.configured?(w.sta_ssid||'未连接'):'—','当前无线网络'],[w.state,'连接状态'],[w.ip||'-"
+    "ntent=(armed?'运行中 · ':'未运行 · ')+(SSTM[d.state]||d.state);srcLocked=armed;$('#ovWifi').innerHTML=[[w.configured?"
+    "'已配置':'未配置','是否配置'],[w.configured?(w.sta_ssid||'未连接'):'—','当前无线网络'],[WS[w.state]||w.state,'连接状态'],[w.ip||'-"
     "','IP'],[w.rssi+' dBm','信号'],[w.reconnects,'重连次数']].map(function(x){return '<div><span>'+x[1]+"
-    "'</span><b>'+esc(x[0])+'</b></div>'}).join('');$('#ovKv').innerHTML=[[d.state,'状态'],[Math.floo"
+    "'</span><b>'+esc(x[0])+'</b></div>'}).join('');$('#ovKv').innerHTML=[[SSTM[d.state]||d.state,'状态'],[Math.floo"
     "r(j.uptime_ms/1e3)+' s','运行时长'],[f.version,'固件'],[(h.free_heap/1024).toFixed(0)+' "
     "KB','可用堆'],[(h.free_psram/1024).toFixed(0)+' KB','可用 PSRAM']].map(function(x){return '<div><sp"
-    "an>'+x[1]+'</span><b>'+esc(x[0])+'</b></div>'}).join('');$('#ovLog').textContent=j.history||'("
-    "无)';return api('/api/checks').then(function(k){var r=k.runs,l=k.last;$('#ckKv').innerHTML=[['v"
+    "an>'+x[1]+'</span><b>'+esc(x[0])+'</b></div>'}).join('');return api('/api/checks').then(function(k){"
+    "/* 状态变化面板：调度日志（新→旧）在前，状态机迁移在后，能直接看出跑没跑、跑到哪一步 */"
+    "var lg=(k.logs||[]).slice().reverse();$('#ovLog').textContent=(lg.join('\\n')||'(暂无检测日志)')"
+    "+(j.history?'\\n--- 状态迁移 ---\\n'+j.history:'');var r=k.runs,l=k.last;$('#ckKv').innerHTML=[['v"
     "alid','有效'],['invalid','失效'],['retest','复检'],['unsupported','不支持'],['network_error','网络错误'],['"
     "timeout','超时']].map(function(x){return '<div><span>'+x[1]+'</span><b>'+r[x[0]]+'</b></div>'})."
     "join('')+'<div><span>队列</span><b>'+k.sched.queue+'</b></div>';$('#ckStatus').textContent='调度: "
-    "'+k.sched.status+' · 上次: '+l.result+' '+l.reason+' ('+l.latency_ms+' ms)'})}).catch(function(e"
+    "'+(SS[k.sched.status]||k.sched.status||'—')+' · 上次: '+(ST[l.result]||RST[l.result]||l.result)+"
+    "' '+(RSN[l.reason]||l.reason)+' ('+l.latency_ms+' ms)'})}).catch(function(e"
     "){toast('读取失败: '+e.message,'bad')})}function loadNodes(){var q='/api/nodes?offset='+ndOff+'&li"
     "mit='+NDN;return api(q).then(function(j){ndTotal=j.total;var f=($('#ndFilter').value||'').toLo"
     "werCase(),st=$('#ndState').value;var rows=j.nodes.filter(function(n){if(st&&n.state!==st)retur"

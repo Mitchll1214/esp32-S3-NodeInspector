@@ -103,6 +103,11 @@ bool ni_store_node_del(uint32_t fingerprint);
 /* Dedup ring query/insert. `uri` may be NULL/0 for a pure membership test.
  * Inserting a new fingerprint that makes the ring full drops the oldest row. */
 bool ni_store_seen_has(uint32_t fingerprint);
+/* True when the ring holds a URI for this fingerprint, not just the
+ * fingerprint itself. Rows written by an older build have no URI, and such a
+ * node can never be re-checked: the collector uses this to re-offer those rows
+ * so ni_store_seen_add() can backfill the URI. */
+bool ni_store_seen_has_uri(uint32_t fingerprint);
 void ni_store_seen_add(uint32_t fingerprint, const char *uri, size_t uri_len);
 
 /* Fetch a stored URI by fingerprint (needed to re-check a node later).

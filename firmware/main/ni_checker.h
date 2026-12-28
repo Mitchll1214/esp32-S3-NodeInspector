@@ -85,6 +85,12 @@ void ni_checker_stats(ni_checker_stats_t *out);
  * number written (0 when the ring is empty). */
 int ni_checker_history_json(char *out, size_t cap);
 
+/* Recent scheduler events as short Chinese log lines (queue reloads, manual
+ * requests, per-node outcomes), oldest first, JSON array text. The overview
+ * panel renders them so a run that does nothing explains itself instead of
+ * silently sitting at "运行中". Returns the number written (0 when empty). */
+int ni_checker_log_json(char *out, size_t cap);
+
 /* One history record by index (0 = oldest). Returns false when out of range. */
 bool ni_checker_history_at(int index, ni_check_record_t *out);
 

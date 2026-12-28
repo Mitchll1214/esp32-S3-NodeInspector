@@ -58,15 +58,19 @@ typedef struct {
     uint32_t last_fp;
     bool first_new;
     uint32_t last_crc;
+    size_t first_uri_len;
 } sink_t;
 
-static bool sink_cb(void *ud, const ni_node_t *node, bool is_new, bool changed)
+static bool sink_cb(void *ud, const ni_node_t *node, const char *uri,
+                    size_t uri_len, bool is_new, bool changed)
 {
     sink_t *s = (sink_t *)ud;
+    (void)uri;
     s->calls++;
     if (s->calls == 1) {
         s->first_fp = node->fingerprint;
         s->first_new = is_new;
+        s->first_uri_len = uri_len;
     }
     s->last_fp = node->fingerprint;
     (void)changed;
