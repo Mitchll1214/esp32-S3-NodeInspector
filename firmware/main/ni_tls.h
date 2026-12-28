@@ -56,7 +56,8 @@ typedef struct {
      * it is reported as a timeout, never as an endless wait. */
     int64_t started_ms;
     uint32_t budget_ms;
-    void *ctx;                 /* opaque mbedtls context bundle */
+    bool plain;                /* plain TCP: no TLS layer on this session */
+    void *ctx;                 /* opaque mbedtls context bundle (NULL if plain) */
 } ni_tls_t;
 
 /*
@@ -67,6 +68,18 @@ typedef struct {
  */
 ni_tls_t *ni_tls_open(const char *host, uint16_t port, const char *sni,
                       bool verify, uint32_t timeout_ms, const char **err);
+
+/*
+ * Open a plain TCP session: resolve + connect only, no TLS handshake.
+ * For nodes whose URI says security=none (vless://...?security=none or a
+ * trojan:// node without TLS) the tunnel is raw TCP; running a TLS handshake
+ * against it would always fail with "tls_handshake" and make a perfectly
+ * usable node look dead. The returned handle is used exactly like a TLS one
+ * (ni_tls_read / ni_tls_write_all / ni_tls_close); `verify_state` stays
+ * SKIPPED and `tls` is false in the check record.
+ */
+ni_tls_t *ni_tls_open_plain(const char *host, uint16_t port, uint32_t timeout_ms,
+                            const char **err);
 
 /* Returns >0 bytes read, 0 on clean close, -1 on error. */
 int ni_tls_read(ni_tls_t *t, void *buf, size_t len);

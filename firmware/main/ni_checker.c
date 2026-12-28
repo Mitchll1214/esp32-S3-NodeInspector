@@ -357,6 +357,12 @@ static void run_one(int index)
     }
 
     const uint32_t elapsed = ni_check_elapsed_ms(started_ms, now_ms());
+    /* `elapsed` is the wall time of the whole L1..L3 attempt (DNS+TCP+TLS+WS
+     * included); `out.latency_ms` is the tunnel's own round trip (TTFB) when a
+     * reply arrived. The stored/reported latency uses the latter so a slow
+     * TLS handshake cannot be read as a slow node, and falls back to `elapsed`
+     * when nothing came back. */
+    const uint32_t effective_ms = out.latency_ms > 0 ? out.latency_ms : elapsed;
 
     /* Apply the verdict to the persisted record. Device-side failures must not
      * touch the counters (§6.3), which ni_check_apply already enforces. */
@@ -371,7 +377,7 @@ static void run_one(int index)
         ESP_LOGD(TAG, "node %08x deleted mid-check", (unsigned)fp);
         return;
     }
-    ni_check_apply(&known, out.result, now_s(), elapsed);
+    ni_check_apply(&known, out.result, now_s(), effective_ms);
 
     /* Failure policy: a node that accumulates `max_retry` consecutive node
      * faults is dropped from the store entirely instead of lingering as
@@ -397,7 +403,7 @@ static void run_one(int index)
     rec.fingerprint = fp;
     rec.protocol = known.protocol;
     rec.checked_at = now_s();
-    rec.latency_ms = elapsed;
+    rec.latency_ms = effective_ms;
     rec.state = known.state;
     rec.level = (uint8_t)(out.reach >= NI_REACH_PROXY ? NI_LEVEL_L3
                                                       : NI_LEVEL_L2);
@@ -421,16 +427,17 @@ static void run_one(int index)
     lock();
     s_stats.claims++;
     s_stats.last_ms = rec.checked_at;
-    s_stats.last_latency_ms = elapsed;
+    s_stats.last_latency_ms = effective_ms;
     snprintf(s_stats.last_result, sizeof(s_stats.last_result), "%s",
              ni_result_name(out.result));
     snprintf(s_stats.last_reason, sizeof(s_stats.last_reason), "%s", out.reason);
     ni_sched_complete(s_queue, s_queue_len, index, out.result, &s_cfg, now_s());
     unlock();
 
-    ESP_LOGI(TAG, "%08x %s -> %s (reach %s, %u ms, %s)", (unsigned)fp,
-             parsed ? ni_protocol_name(node.protocol) : "?", ni_result_name(out.result),
-             ni_check_reach_name(out.reach), (unsigned)elapsed, out.reason);
+    ESP_LOGI(TAG, "%08x %s -> %s (reach %s, %u ms lat / %u ms total, %s)",
+             (unsigned)fp, parsed ? ni_protocol_name(node.protocol) : "?",
+             ni_result_name(out.result), ni_check_reach_name(out.reach),
+             (unsigned)effective_ms, (unsigned)elapsed, out.reason);
 }
 
 /* ------------------------------------------------------------------------- */

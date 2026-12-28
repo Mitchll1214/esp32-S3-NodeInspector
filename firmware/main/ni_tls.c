@@ -22,6 +22,7 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_crt_bundle.h"
 #include "lwip/netdb.h"
 #include "lwip/sockets.h"
 #include "mbedtls/ctr_drbg.h"
@@ -43,6 +44,7 @@ typedef struct {
     mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context drbg;
     bool cacert_loaded;
+    bool bundle_attached; /* IDF CA bundle attached to this session's conf */
     bool ssl_ready;
     bool conf_ready;
     bool drbg_ready;
@@ -332,12 +334,27 @@ ni_tls_t *ni_tls_open(const char *host, uint16_t port, const char *sni,
     }
     c->conf_ready = true;
 
-    mbedtls_ssl_conf_authmode(&c->conf, verify ? MBEDTLS_SSL_VERIFY_REQUIRED
-                                               : MBEDTLS_SSL_VERIFY_NONE);
     mbedtls_ssl_conf_rng(&c->conf, mbedtls_ctr_drbg_random, &c->drbg);
     if (c->cacert_loaded) {
         mbedtls_ssl_conf_ca_chain(&c->conf, &c->cacert, NULL);
+    } else if (verify) {
+        /* No pinned PEM on this build: fall back to the IDF certificate bundle
+         * (CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y) so "verified" actually checks a
+         * real chain instead of there being nothing to check against. */
+        if (esp_crt_bundle_attach(&c->conf) == ESP_OK) {
+            c->bundle_attached = true;
+        } else {
+            ESP_LOGW(TAG, "certificate bundle attach failed; verification has no CA");
+        }
     }
+    /* Verification needs trust anchors to say anything. Without them a required
+     * handshake fails against the device's own missing CA, which would report a
+     * perfectly good node as "tls_untrusted". Degrade to SKIPPED instead so the
+     * record says "we could not check the chain", never "the chain is bad". */
+    const bool can_verify = c->cacert_loaded || c->bundle_attached;
+    t->verify = verify && can_verify;
+    mbedtls_ssl_conf_authmode(&c->conf, t->verify ? MBEDTLS_SSL_VERIFY_REQUIRED
+                                                  : MBEDTLS_SSL_VERIFY_NONE);
 
     rc = mbedtls_ssl_setup(&c->ssl, &c->conf);
     if (rc != 0) {
@@ -374,7 +391,10 @@ ni_tls_t *ni_tls_open(const char *host, uint16_t port, const char *sni,
     }
 
     fill_verify_state(t, c);
-    if (verify && t->verify_state != NI_TLS_VERIFY_OK) {
+    /* `t->verify`, not the requested `verify`: without trust anchors the
+     * session was degraded to SKIPPED above, and reporting the device's missing
+     * CA as a node certificate failure would be a false accusation. */
+    if (t->verify && t->verify_state != NI_TLS_VERIFY_OK) {
         *err = "tls_verify";
         ni_tls_close(t);
         return NULL;
@@ -382,9 +402,77 @@ ni_tls_t *ni_tls_open(const char *host, uint16_t port, const char *sni,
     return t;
 }
 
+/*
+ * Plain TCP session: resolve + connect, no TLS layer at all.
+ *
+ * The handle is a fully usable ni_tls_t (read / write / close all branch on
+ * `plain`), so the protocol ladders above need no second transport type. Only
+ * the fields that describe a network endpoint are filled; `ctx` stays NULL and
+ * `verify_state` is SKIPPED because there is no certificate to judge.
+ */
+ni_tls_t *ni_tls_open_plain(const char *host, uint16_t port, uint32_t timeout_ms,
+                            const char **err)
+{
+    const char *dummy = "";
+    if (err == NULL) {
+        err = &dummy;
+    }
+    *err = "";
+    if (host == NULL || host[0] == '\0' || port == 0) {
+        *err = "config";
+        return NULL;
+    }
+    if (timeout_ms < 1000u) {
+        timeout_ms = 1000u;
+    }
+
+    int fd = -1;
+    if (tcp_connect(host, port, timeout_ms, &fd, err) != 0) {
+        return NULL;
+    }
+
+    ni_tls_t *t = calloc(1, sizeof(*t));
+    if (t == NULL) {
+        close_fd(&fd);
+        *err = "oom";
+        return NULL;
+    }
+    t->fd = fd;
+    t->plain = true;
+    t->verify = false;
+    t->started_ms = esp_timer_get_time() / 1000;
+    t->budget_ms = timeout_ms;
+    t->ctx = NULL;
+    t->verify_state = NI_TLS_VERIFY_SKIPPED;
+    snprintf(t->sni, sizeof(t->sni), "%s", host);
+    snprintf(t->peer_ip, sizeof(t->peer_ip), "%s", host);
+    return t;
+}
+
 int ni_tls_read(ni_tls_t *t, void *buf, size_t len)
 {
-    if (t == NULL || t->ctx == NULL || len == 0) {
+    if (t == NULL || len == 0) {
+        return -1;
+    }
+    if (t->plain) {
+        /* Plain TCP: no record layer, just the socket. The socket carries
+         * SO_RCVTIMEO, and the session budget is checked as well so a peer
+         * trickling bytes cannot outlast the check. */
+        for (;;) {
+            if (elapsed_since(t->started_ms, t->budget_ms)) {
+                return -1;
+            }
+            const int n = recv(t->fd, buf, len, 0);
+            if (n >= 0) {
+                return n;
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+    }
+    if (t->ctx == NULL) {
         return -1;
     }
     tls_ctx_t *c = (tls_ctx_t *)t->ctx;
@@ -408,7 +496,26 @@ int ni_tls_read(ni_tls_t *t, void *buf, size_t len)
 
 int ni_tls_write_all(ni_tls_t *t, const void *buf, size_t len)
 {
-    if (t == NULL || t->ctx == NULL) {
+    if (t == NULL) {
+        return -1;
+    }
+    if (t->plain) {
+        const uint8_t *p = buf;
+        size_t done = 0;
+        while (done < len) {
+            const int n = send(t->fd, p + done, len - done, 0);
+            if (n > 0) {
+                done += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        return (int)done;
+    }
+    if (t->ctx == NULL) {
         return -1;
     }
     tls_ctx_t *c = (tls_ctx_t *)t->ctx;

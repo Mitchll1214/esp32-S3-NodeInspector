@@ -30,6 +30,7 @@ const char *ni_result_name(ni_result_t r)
     case NI_RESULT_DEVICE_OFFLINE: return "device_offline";
     case NI_RESULT_TIMEOUT: return "timeout";
     case NI_RESULT_TLS_ERROR: return "tls_error";
+    case NI_RESULT_TLS_UNTRUSTED: return "tls_untrusted";
     case NI_RESULT_AUTH_FAILED: return "auth_failed";
     case NI_RESULT_PROTOCOL_ERROR: return "protocol_error";
     case NI_RESULT_PROXY_ERROR: return "proxy_error";
@@ -88,6 +89,11 @@ ni_check_state_t ni_check_state_for(ni_result_t r)
         return NI_CHECK_TIMEOUT;
     case NI_RESULT_TLS_ERROR:
         return NI_CHECK_TLS_ERROR;
+    case NI_RESULT_TLS_UNTRUSTED:
+        /* The handshake completed and the peer spoke TLS; only its certificate
+         * is not trusted. That is a different report from "not TLS at all": the
+         * node did carry a TLS session, so it must not look like a dead host. */
+        return NI_CHECK_TLS_ERROR;
     case NI_RESULT_AUTH_FAILED:
         return NI_CHECK_AUTH_FAILED;
     case NI_RESULT_PROTOCOL_ERROR:
@@ -118,6 +124,11 @@ ni_check_reach_t ni_check_reach_for(ni_result_t r)
         return NI_REACH_DNS;
     case NI_RESULT_TLS_ERROR:
         return NI_REACH_TCP;
+    case NI_RESULT_TLS_UNTRUSTED:
+        /* The handshake itself completed, so the claim that TLS was reached is
+         * true; only the chain failed. Reporting TCP here would understate what
+         * the check proved and hide a working-but-untrusted node. */
+        return NI_REACH_TLS;
     case NI_RESULT_AUTH_FAILED:
         return NI_REACH_TLS;
     case NI_RESULT_PROTOCOL_ERROR:
@@ -137,6 +148,7 @@ bool ni_result_is_node_fault(ni_result_t r)
     switch (r) {
     case NI_RESULT_TIMEOUT:
     case NI_RESULT_TLS_ERROR:
+    case NI_RESULT_TLS_UNTRUSTED:
     case NI_RESULT_AUTH_FAILED:
     case NI_RESULT_PROTOCOL_ERROR:
     case NI_RESULT_PROXY_ERROR:

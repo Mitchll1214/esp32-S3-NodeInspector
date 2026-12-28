@@ -20,8 +20,14 @@
 #include <stdio.h>
 #include <string.h>
 
-#define NI_L3_DEFAULT_HOST "example.com"
-#define NI_L3_DEFAULT_PATH "/probe"
+/* The default probe. A public "204 No Content" endpoint: the reply carries no
+ * body at all, which is the shape a captive portal or an intercepting proxy
+ * cannot produce (it always has something to show the user), and it is served
+ * by a global anycast CDN so the measurement is the tunnel's latency, not a
+ * distant origin's. Diagnostic mode, hence plain HTTP over the tunnel rather
+ * than a nested TLS handshake we cannot verify against this hostname. */
+#define NI_L3_DEFAULT_HOST "www.gstatic.com"
+#define NI_L3_DEFAULT_PATH "/generate_204"
 #define NI_L3_TOKEN_LEN (sizeof(NI_L3_TOKEN) - 1u)
 #define NI_L3_LINE_MAX 128u /* status line, held inside ni_l3_t */
 
@@ -37,16 +43,24 @@ bool ni_l3_default_target(ni_l3_target_t *out)
     memset(out, 0, sizeof(*out));
     memcpy(out->host, NI_L3_DEFAULT_HOST, strlen(NI_L3_DEFAULT_HOST));
     memcpy(out->path, NI_L3_DEFAULT_PATH, strlen(NI_L3_DEFAULT_PATH));
+    out->proof = NI_L3_PROOF_NO_CONTENT;
     return true;
 }
 
-size_t ni_l3_build_request(const char *req_id, uint8_t *out, size_t cap)
+size_t ni_l3_build_request_for(const ni_l3_target_t *target, const char *req_id,
+                               uint8_t *out, size_t cap)
 {
     if (out == NULL || cap == 0) {
         return 0;
     }
-    ni_l3_target_t t;
-    if (!ni_l3_default_target(&t)) {
+    ni_l3_target_t local;
+    if (target == NULL) {
+        if (!ni_l3_default_target(&local)) {
+            return 0;
+        }
+        target = &local;
+    }
+    if (target->host[0] == '\0' || target->path[0] != '/') {
         return 0;
     }
     size_t scope = 0;
@@ -67,7 +81,7 @@ size_t ni_l3_build_request(const char *req_id, uint8_t *out, size_t cap)
                                  "Connection: close\r\n"
                                  "X-Nodeinsp-Check: %s\r\n"
                                  "\r\n",
-                                 t.path, t.host, req_id);
+                                 target->path, target->host, req_id);
     } else {
         scope = (size_t)snprintf((char *)out, cap,
                                  "GET %s HTTP/1.1\r\n"
@@ -76,12 +90,17 @@ size_t ni_l3_build_request(const char *req_id, uint8_t *out, size_t cap)
                                  "Accept: */*\r\n"
                                  "Connection: close\r\n"
                                  "\r\n",
-                                 t.path, t.host);
+                                 target->path, target->host);
     }
     if (scope == 0 || scope >= cap) {
         return 0; /* snprintf truncated: refuse rather than send a cut request */
     }
     return scope;
+}
+
+size_t ni_l3_build_request(const char *req_id, uint8_t *out, size_t cap)
+{
+    return ni_l3_build_request_for(NULL, req_id, out, cap);
 }
 
 /* --- small helpers ------------------------------------------------------- */
@@ -119,14 +138,44 @@ void ni_l3_init(ni_l3_t *p)
     if (p != NULL) {
         memset(p, 0, sizeof(*p));
         p->phase = NI_L3_PHASE_STATUS;
+        p->proof = NI_L3_PROOF_NO_CONTENT; /* what the default target proves */
     }
+}
+
+/* True when the response in hand can still satisfy its proof. Called once the
+ * header block has ended, so the status and framing are known: a 204 with any
+ * body framing, a token response that is not 2xx, and a non-2xx status under
+ * either proof are all settled. */
+static bool l3_proof_possible(const ni_l3_t *p)
+{
+    if (p->proof == NI_L3_PROOF_NO_CONTENT) {
+        if (p->status != 204 || p->chunked) {
+            return false;
+        }
+        /* A 204 may carry "Content-Length: 0" — legal and body-less. Any
+         * other length announces a body a 204 cannot have. */
+        return !p->content_length_ok || p->content_length == 0;
+    }
+    return p->status >= 200 && p->status < 300;
 }
 
 /* Scan a body slice for the token, keeping the previous tail so a token split
  * across two feeds is still found. Small and branch-simple on purpose: this
- * runs on every body byte inside a check with a hard timeout. */
+ * runs on every body byte inside a check with a hard timeout.
+ *
+ * In no-content mode a 204 must have no body, so any body byte at all is a
+ * failure of that proof and scanning stops; token mode keeps looking. */
 static void body_scan(ni_l3_t *p, const uint8_t *b, size_t n)
 {
+    if (n == 0) {
+        return;
+    }
+    if (p->proof == NI_L3_PROOF_NO_CONTENT) {
+        /* One byte past the headers is already more than a 204 carries. */
+        p->body_bytes += (uint32_t)n;
+        p->body_overflow = true;
+        return;
+    }
     for (size_t i = 0; i < n; i++) {
         if (p->win_len < NI_L3_TOKEN_LEN) {
             p->win[p->win_len++] = b[i];
@@ -331,7 +380,13 @@ bool ni_l3_feed(ni_l3_t *p, const uint8_t *buf, size_t len)
         }
         if (c == '\n') {
             if (p->line_len == 0) {
-                /* blank line: headers over */
+                /* blank line: headers over. A proof that can never hold is
+                 * settled here, without reading a body byte: a 204 must carry
+                 * nothing, and a non-2xx status is already a failure. */
+                if (!l3_proof_possible(p)) {
+                    p->phase = NI_L3_PHASE_DONE;
+                    return true;
+                }
                 p->phase = NI_L3_PHASE_BODY;
                 break;
             }
@@ -389,10 +444,22 @@ bool ni_l3_feed(ni_l3_t *p, const uint8_t *buf, size_t len)
         return p->phase == NI_L3_PHASE_DONE;
     }
 
-    /* A non-2xx status cannot become VALID whatever the body says, so the
-     * verdict is already settled: do not read (or scan) another byte. This is
-     * what keeps a 404/502 node cheap to reject. */
-    if (p->status < 200 || p->status >= 300) {
+    /* A status that can never satisfy the proof is already settled: do not
+     * read (or scan) another byte. This is what keeps a 404/502 node cheap to
+     * reject, and it is the same rule l3_proof_possible() applies at the end
+     * of the header block (a 204 that arrives with body framing gets here). */
+    if (!l3_proof_possible(p)) {
+        p->phase = NI_L3_PHASE_DONE;
+        return true;
+    }
+
+    if (p->proof == NI_L3_PROOF_NO_CONTENT && i >= len) {
+        /* A body-less 204 IS the whole exchange. Its header block ended and
+         * nothing followed it in this buffer, so the proof holds and there is
+         * nothing left to read: waiting for the peer's FIN would only add a
+         * round trip (or a timeout) to every successful check. Bytes that DID
+         * follow in the same buffer fall through to body_scan, which fails the
+         * proof — a 204 carrying a body is exactly what we must not accept. */
         p->phase = NI_L3_PHASE_DONE;
         return true;
     }
@@ -467,13 +534,25 @@ ni_result_t ni_l3_status_result(int status)
     }
 }
 
-/* True when the body has a definite end and we have reached it. */
+/* True when the body the proof needs is already in hand — i.e. when waiting
+ * for more bytes could no longer change the verdict.
+ *
+ *   token mode     the token was seen. How many bytes followed, or whether
+ *                  the tail was still streaming, no longer matters: scanning
+ *                  stops at the match, so body_bytes must not be compared to
+ *                  Content-Length in that case.
+ *   no-content     only a 204 can satisfy this proof. Any other 2xx is
+ *                  already answered by something that is not our target, so
+ *                  its body is irrelevant: there is nothing to wait for. */
 static bool body_complete(const ni_l3_t *p, bool peer_closed)
 {
-    /* The token is the proof: once it is in the body, how many bytes followed
-     * or whether the tail was still streaming no longer matters. Scanning
-     * stops at the match (a suffix must not be read inside the budget), so
-     * body_bytes cannot be compared to Content-Length in that case. */
+    if (p->proof == NI_L3_PROOF_NO_CONTENT) {
+        /* A 204 proves nothing until its header block has ENDED: the blank
+         * line is what makes it an answer rather than a half-received line.
+         * Before that, the check is still waiting on the peer (TIMEOUT), not
+         * holding a failed response. */
+        return p->phase == NI_L3_PHASE_BODY || p->phase == NI_L3_PHASE_DONE;
+    }
     if (p->token_seen) {
         return true;
     }
@@ -484,21 +563,44 @@ static bool body_complete(const ni_l3_t *p, bool peer_closed)
         return p->body_bytes >= p->content_length;
     }
     /* No length information: the body ends when the peer closes. */
-    return peer_closed || p->token_seen;
+    return peer_closed;
+}
+
+/* True when the response proves the request went through the tunnel. */
+static bool l3_proven(const ni_l3_t *p, bool peer_closed)
+{
+    (void)peer_closed;
+    if (p->proof == NI_L3_PROOF_NO_CONTENT) {
+        /* Exactly 204, no body framing, and nothing followed the header block.
+         * The header block must have ENDED — a 204 line alone is not an
+         * answer, and the proof is about the whole exchange being body-less.
+         * The body scan sets body_overflow on the first byte past the headers,
+         * so a 204 with a body never reaches here as a pass. */
+        if (p->phase != NI_L3_PHASE_BODY && p->phase != NI_L3_PHASE_DONE) {
+            return false;
+        }
+        return p->status == 204 && !p->token_seen && !p->body_overflow &&
+               p->body_bytes == 0 && !p->chunked &&
+               (!p->content_length_ok || p->content_length == 0);
+    }
+    if (p->status < 200 || p->status >= 300) {
+        return false;
+    }
+    /* Token mode is decided by the token alone. A complete body without it is
+     * a hijack's answer, never a pass; body_complete() only tells the verdict
+     * whether waiting for the token is still meaningful (TIMEOUT) or not. */
+    return p->token_seen;
 }
 
 bool ni_l3_is_valid(const ni_l3_t *p, bool peer_closed)
 {
-    if (p == NULL || p->malformed || p->header_overflow) {
+    if (p == NULL || p->malformed || p->header_overflow || p->body_overflow) {
         return false;
     }
     if (p->status < 200 || p->status >= 300) {
         return false;
     }
-    if (!p->token_seen) {
-        return false;
-    }
-    return body_complete(p, peer_closed);
+    return l3_proven(p, peer_closed);
 }
 
 ni_result_t ni_l3_verdict(const ni_l3_t *p, bool peer_closed, bool too_large)
@@ -524,18 +626,21 @@ ni_result_t ni_l3_verdict(const ni_l3_t *p, bool peer_closed, bool too_large)
     if (p->status < 200 || p->status >= 300) {
         return ni_l3_status_result(p->status);
     }
-    if (p->token_seen) {
+    if (l3_proven(p, peer_closed)) {
         return NI_RESULT_OK;
     }
     if (p->body_overflow) {
-        /* A 2xx whose body blew past NI_L3_BODY_MAX without the token: not
-         * our body, and no amount of further reading would make it ours. */
+        /* A 2xx whose body blew past NI_L3_BODY_MAX without the token (or a
+         * 204 that carried a body anyway): not our body, and no amount of
+         * further reading would make it ours. */
         return NI_RESULT_PROXY_ERROR;
     }
-    /* A 2xx without the token: not our body. Either the tunnel mangled data or
-     * something in the middle answered instead of the target. */
+    /* A 2xx that has not established its proof yet, and the body is still
+     * streaming: the tunnel is fine, the answer is just incomplete. */
     if (!body_complete(p, peer_closed) && !peer_closed) {
-        return NI_RESULT_TIMEOUT; /* body still streaming */
+        return NI_RESULT_TIMEOUT;
     }
+    /* Proof impossible for what did arrive: not our body. Either the tunnel
+     * mangled data or something in the middle answered instead of the target. */
     return NI_RESULT_PROXY_ERROR;
 }

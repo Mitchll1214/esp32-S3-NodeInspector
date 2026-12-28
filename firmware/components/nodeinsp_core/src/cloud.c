@@ -883,6 +883,7 @@ ni_result_t ni_cloud_result_from_name(const char *name)
         {"device_offline", NI_RESULT_DEVICE_OFFLINE},
         {"timeout", NI_RESULT_TIMEOUT},
         {"tls_error", NI_RESULT_TLS_ERROR},
+        {"tls_untrusted", NI_RESULT_TLS_UNTRUSTED},
         {"auth_failed", NI_RESULT_AUTH_FAILED},
         {"protocol_error", NI_RESULT_PROTOCOL_ERROR},
         {"proxy_error", NI_RESULT_PROXY_ERROR},

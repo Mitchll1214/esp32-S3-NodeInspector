@@ -62,7 +62,8 @@ typedef enum {
     NI_RESULT_CONNECT_ERROR,     /* TCP/UDP connect failed or refused */
     NI_RESULT_DEVICE_OFFLINE,    /* device had no network: not the node's fault */
     NI_RESULT_TIMEOUT,           /* deadline hit while connecting/reading */
-    NI_RESULT_TLS_ERROR,         /* handshake or certificate failure */
+    NI_RESULT_TLS_ERROR,         /* handshake failed: not TLS at all, or cut off */
+    NI_RESULT_TLS_UNTRUSTED,     /* handshake OK, certificate chain not trusted */
     NI_RESULT_AUTH_FAILED,       /* protocol rejected the credential */
     NI_RESULT_PROTOCOL_ERROR,    /* peer spoke something we cannot parse */
     NI_RESULT_PROXY_ERROR,       /* tunnel up, but the request did not traverse */

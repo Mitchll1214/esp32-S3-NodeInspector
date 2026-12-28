@@ -40,8 +40,9 @@ extern "C" {
  * flooding us); either way the check must not buffer without bound. */
 #define NI_L3_HEADER_MAX 4096u
 
-/* Most body bytes the verdict ever needs: the magic token, which may be
- * preceded by a chunked-encoding length line. */
+/* Most body bytes the verdict ever needs. In 204 mode this is one byte (a
+ * 204 must have no body at all); in token mode the magic token plus the
+ * chunked-encoding length line that may precede it. */
 #define NI_L3_BODY_MAX 256u
 
 /* Status line and one header line are held for parsing; longer lines are
@@ -53,13 +54,29 @@ extern "C" {
 #define NI_L3_REQ_MAX 512u
 
 /*
- * A self-identifying probe target. The response must contain NI_L3_TOKEN: a
- * captive portal, a proxy error page, or a CDN "blocked" body never does, so
- * "the request came back 200" is not enough to mark a node valid.
+ * How a 2xx response proves the request actually traversed the tunnel.
  *
- * The host must answer with a body containing this token; the README test
- * target lives in tools/probe_server.c for the host, and the deployment note
- * in docs/testing says what the cloud target must serve.
+ *   NI_L3_PROOF_NO_CONTENT  the response is 204 with no body at all. This is
+ *                           what the default public probe (gstatic 204)
+ *                           proves: a captive portal, a login page or an
+ *                           intercepting proxy cannot answer 204/empty,
+ *                           because it has something to show the user.
+ *   NI_L3_PROOF_TOKEN       the body contains NI_L3_TOKEN. Stronger, but
+ *                           needs a target we control; kept for deployments
+ *                           that can serve it.
+ *
+ * Neither is a cryptographic proof that *this* node carried the bytes —
+ * only that the path answered with a shape a hijack cannot fake. That is the
+ * strongest statement an on-device check can make without a nonce echo.
+ */
+typedef enum {
+    NI_L3_PROOF_NO_CONTENT = 0,
+    NI_L3_PROOF_TOKEN,
+} ni_l3_proof_t;
+
+/*
+ * The token for token mode. The default probe does not use it (see
+ * NI_L3_PROOF_NO_CONTENT); a deployment that can serve it prefers it.
  */
 #define NI_L3_TOKEN "nodeinsp-ok"
 
@@ -67,17 +84,24 @@ extern "C" {
 typedef struct {
     char host[80]; /* the host header sent to the target */
     char path[64]; /* path and optional query, starts with '/' */
+    ni_l3_proof_t proof;
 } ni_l3_target_t;
 
-/* Fill `out` with the L3 test request: GET the default probe URL with
- * Connection: close and a bounded read. Returns the length, or 0 when the
- * buffer is too small. `req_id` is embedded in the path (or a header) so a log
- * on the target can be matched to a device check; pass NULL for none. */
-size_t ni_l3_build_request(const char *req_id, uint8_t *out, size_t cap);
-
-/* The default probe target parsed into host/path. Returns false when the
- * built-in target does not fit (a build-time bug, asserted in tests). */
+/* The default probe target: the public 204 endpoint, so a check needs no
+ * deployment on our side. Returns false when the built-in target does not fit
+ * (a build-time bug, asserted in tests). */
 bool ni_l3_default_target(ni_l3_target_t *out);
+
+/* Fill `out` with the L3 test request for `target` (NULL: the default one):
+ * GET the probe path with Connection: close and a bounded read. Returns the
+ * length, or 0 when the buffer is too small. `req_id` is sent as
+ * X-Nodeinsp-Check so a log on the target can be matched to a check; pass NULL
+ * for none. */
+size_t ni_l3_build_request_for(const ni_l3_target_t *target, const char *req_id,
+                               uint8_t *out, size_t cap);
+
+/* Same, against ni_l3_default_target(). */
+size_t ni_l3_build_request(const char *req_id, uint8_t *out, size_t cap);
 
 /* ------------------------------------------------------------------------- */
 /* response parser                                                           */
@@ -111,6 +135,7 @@ typedef struct {
     bool content_length_ok;     /* Content-Length parsed */
     bool token_seen;            /* NI_L3_TOKEN found in the body bytes */
     bool body_overflow;         /* body passed NI_L3_BODY_MAX with no token */
+    ni_l3_proof_t proof;        /* which shape of 2xx counts as proof */
     uint32_t content_length;
     uint32_t header_bytes;      /* bytes consumed by the header block */
     uint32_t body_bytes;        /* body bytes scanned */
@@ -147,10 +172,15 @@ bool ni_l3_feed(ni_l3_t *p, const uint8_t *buf, size_t len);
 /*
  * The verdict for the exchange so far.
  *
- * Positive only when: status is 2xx, the body contains NI_L3_TOKEN, and the
- * body was actually complete (Content-Length reached, chunked terminator seen,
- * or the peer closed cleanly on Connection: close). A truncated body without
- * the token is PROXY_ERROR, never OK.
+ * Positive only when `proof` was established and the body was actually
+ * complete (Content-Length reached, chunked terminator seen, or the peer
+ * closed cleanly on Connection: close):
+ *
+ *   NI_L3_PROOF_NO_CONTENT  status is exactly 204 and nothing followed the
+ *                           headers.
+ *   NI_L3_PROOF_TOKEN       status is 2xx and the body contains NI_L3_TOKEN.
+ *
+ * A truncated body without proof is PROXY_ERROR, never OK.
  *
  * `peer_closed` means the stream ended (FIN / TLS close_notify) before or after
  * the bytes fed. `too_large` means the caller hit a read budget without a

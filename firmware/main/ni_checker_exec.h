@@ -35,7 +35,9 @@ extern "C" {
 typedef struct {
     ni_result_t result;
     ni_check_reach_t reach;      /* furthest level proven */
-    uint32_t latency_ms;         /* time to the verdict */
+    uint32_t latency_ms;         /* effective latency: ttfb_ms when known, else total */
+    uint32_t ttfb_ms;            /* request written -> first reply byte; 0 = none */
+    uint32_t total_ms;           /* whole L1..L3 check; diagnostic, not latency */
     bool tls;                    /* TLS was part of the connection */
     uint8_t tls_verify;          /* ni_tls_verify_t when tls */
     uint8_t http_status;         /* /100: compact, 0 = none */
