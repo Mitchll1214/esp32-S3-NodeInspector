@@ -1378,12 +1378,12 @@ static const char NI_INDEX_HTML[] =
 "blocked_offline:'离线阻塞',empty:'队列为空'};var RSN={ok:'成功',uri:'URI 无法解析',tcp_timeout:'连接超时',"
 "tcp_refused:'连接被拒绝',dns:'域名解析失败',tls_handshake:'TLS 握手失败',tls_verify:'证书校验失败',"
 "tls_config:'TLS 配置错误',oom:'内存不足',config:'配置错误','ws upgrade':'WebSocket 握手失败',"
-"'device offline':'设备离线',mode:'该协议模式不支持',unsupported:'不支持','no node':'没有节点配置'};
+"'device offline':'设备离线',mode:'该协议模式不支持',unsupported:'不支持','no node':'没有节点配置'};"
 "var WS={off:'未开启',connecting:'连接中',connected:'已连接',ap:'仅热点'};"
 "var SSTM={BOOT:'启动',IDLE:'空闲',READY:'就绪',RUNNING:'运行中',PAUSING:'暂停中',RUN:'运行',"
 "STOPPED:'已停止',SYNCING:'同步中',ERROR:'错误'};var REACH={none:'未建立连接',dns:'已解析域名',"
 "tcp:'已建立连接',tls:'TLS 已握手',auth:'已通过认证',proxy:'代理请求成功'};"
-"var VIA={device:'本机',cloud:'云端'};var RST={none:'无'};
+"var VIA={device:'本机',cloud:'云端'};var RST={none:'无'};"
 "function el(t,c,h){var e=document.create"
     "Element(t);if(c)e.className=c;if(h!=null)e.innerHTML=h;return e}function esc(v){var s=String(v"
     "==null?'':v);var o='';for(var i=0;i<s.length;i++){var c=s.charCodeAt(i);if(c===38)o+='&amp;';e"
