@@ -80,7 +80,7 @@ static const char *TXT_BODY =
     "# profile\n"
     "vless://" UUID1 "@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#Tokyo\n"
     "trojan://pass@trojan.example.net:443?sni=trojan.example.net#TR\n"
-    "ss://YWVzLTEyOC1nY206cGFzcw==@1.2.3.4:8388#SS\n"
+    "ss://aes-128-gcm:0123456789abcdef@1.2.3.4:8388#SS\n"
     "not a node line\n"
     "vless://" UUID1 "@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#Tokyo\n"
     /* Valid base64 of a VMess JSON: parses as a node, unsupported on device. */
@@ -107,12 +107,12 @@ static void test_txt_body(void)
      * recognised-but-not-target; prose is never a candidate; the repeated
      * VLESS line is counted once as an intra-source duplicate. */
     NI_CHECK(st.parse.format == NI_SUB_FMT_TXT);
-    NI_CHECK(st.parse.ok == 3);
-    NI_CHECK(st.parse.not_target == 1);
+    NI_CHECK(st.parse.ok == 4);
+    NI_CHECK(st.parse.not_target == 0);
     NI_CHECK(st.parse.ignored >= 3); /* header + prose + intra-source dup */
     NI_CHECK(st.parse.duplicates == 1); /* the repeated VLESS line */
-    NI_CHECK(st.ingested == 3);
-    NI_CHECK(sink.calls == 3);
+    NI_CHECK(st.ingested == 4);
+    NI_CHECK(sink.calls == 4);
     NI_CHECK(st.known == 0);
     NI_CHECK(st.rejected == 0);
     /* A fresh caller-processed pass reports every row as new. */
@@ -141,12 +141,13 @@ static void test_known_suppresses(void)
     /* First pass: learn the OK nodes' fingerprints + config CRCs. */
     ni_collect_stats_t st;
     NI_CHECK(ni_collect_body(&cfg, TXT_BODY, strlen(TXT_BODY), &st));
-    NI_CHECK(st.ingested == 3);
+    NI_CHECK(st.ingested == 4);
     /* Seed the memo with the exact entries TXT_BODY carries (fragments
      * included: config_crc is over the raw line). */
     const char *seeds[] = {
         "vless://" UUID1 "@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#Tokyo",
         "trojan://pass@trojan.example.net:443?sni=trojan.example.net#TR",
+        "ss://aes-128-gcm:0123456789abcdef@1.2.3.4:8388#SS",
         "vmess://eyJ2IjoiMiIsInBzIjoiVk0iLCJhZGQiOiJ2bWVzcy5leGFtcGxlLm9yZyIsInBvcnQiOiI0NDMiLCJpZCI6IjExMTExMTExLTExMTEtMTExMS0xMTExLTExMTExMTExMTExMSIsIm5ldCI6IndzIiwidGxzIjoidGxzIn0=",
     };
     ni_node_t n;
@@ -165,7 +166,7 @@ static void test_known_suppresses(void)
     sink.calls = 0;
     NI_CHECK(ni_collect_body(&cfg, TXT_BODY, strlen(TXT_BODY), &st));
     NI_CHECK(st.ingested == 0);
-    NI_CHECK(st.known == 3);
+    NI_CHECK(st.known == 4);
     NI_CHECK(st.changed == 0);
     NI_CHECK(sink.calls == 0);
 

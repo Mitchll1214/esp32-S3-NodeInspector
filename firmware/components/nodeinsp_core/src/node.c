@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "nodeinsp/ss.h" /* method table + PSK validation for ss:// */
+
 /* ------------------------------------------------------------------------- */
 /* helpers                                                                    */
 /* ------------------------------------------------------------------------- */
@@ -494,7 +496,13 @@ static uint16_t default_port(ni_protocol_t p, ni_security_t sec)
 static ni_node_status_t classify(ni_node_t *n)
 {
     if (n->protocol == NI_PROTO_HYSTERIA2) {
-        /* QUIC is still under evaluation (D7); never pretend it works. */
+        /* D7 timebox closed: the device cannot speak QUIC. Building one needs
+         * the TLS 1.3 traffic secrets handed from mbedTLS to the QUIC layer,
+         * and the IDF build exposes no such API (FEASIBILITY.md C.5), on top
+         * of a QUIC v1 stack, H3/QPACK framing and BBR. Per D7 the mode is
+         * therefore permanently cloud-only: the parser still fills every
+         * identity field so the node is reported (and can be handed to the
+         * cloud worker), but it is never checked here and never INVALID. */
         n->status = NI_NODE_UNSUPPORTED;
         set_reason(n, "quic (cloud required)");
         return n->status;
@@ -798,7 +806,12 @@ static ni_node_status_t parse_hysteria2(const char *line, size_t len, ni_node_t 
     }
     pct_decode(u.frag, u.frag_len, n->name, sizeof(n->name));
     q_str(&u, "sni", n->sni, sizeof(n->sni));
-    q_str(&u, "peer", n->sni, sizeof(n->sni));
+    /* `peer` is Hysteria2's alternative spelling of `sni`. Only consult it
+     * when `sni` was absent: q_str() clears the destination first, so an
+     * unconditional second call would blank a perfectly good sni. */
+    if (n->sni[0] == '\0') {
+        q_str(&u, "peer", n->sni, sizeof(n->sni));
+    }
     q_str(&u, "obfs", n->alpn, sizeof(n->alpn)); /* reuse field: obfs type */
     n->security = NI_SECURITY_TLS;
     n->transport = NI_TRANSPORT_QUIC;
@@ -815,11 +828,249 @@ static ni_node_status_t parse_hysteria2(const char *line, size_t len, ni_node_t 
     return node_finish(classify(n), n); /* QUIC -> UNSUPPORTED (cloud) */
 }
 
+/* ss://METHOD:password@host:port#name  and the SIP002 forms:
+ *
+ *   ss://BASE64(METHOD:password)@host:port[?plugin=...#name]
+ *   ss://BASE64(METHOD:password@host:port)[#name]
+ *
+ * Shadowsocks is checkable on device for the AEAD methods the core can speak
+ * (see ss.h); everything else — stream ciphers, chacha20, plugins — is
+ * UNSUPPORTED, never INVALID. The plaintext form is the one every modern
+ * client emits, so it is parsed first and the base64 forms are fallbacks.
+ *
+ * The credential stored is the *PSK text* exactly as the URI carries it: for
+ * 2022 methods that is base64(PSK), for classic AEAD it is the password
+ * itself. ss.h decides how to turn it into key bytes, so this parser does not
+ * have to know the key length of each method.
+ */
+static ni_node_status_t parse_ss(const char *line, size_t len, ni_node_t *n)
+{
+    const size_t sl = 2u; /* "ss" */
+    if (len <= sl + 3u || !(line[sl] == ':' && line[sl + 1] == '/' && line[sl + 2] == '/')) {
+        n->status = NI_NODE_CONFIG_ERROR;
+        set_reason(n, "ss uri");
+        return n->status;
+    }
+    n->protocol = NI_PROTO_SS;
+
+    /* Strip the fragment first: the name may contain '@', ':' or '/'. */
+    const char *rest = line + sl + 3u;
+    size_t rlen = len - sl - 3u;
+    const char *frag = NULL;
+    size_t frag_len = 0;
+    for (size_t i = 0; i < rlen; i++) {
+        if (rest[i] == '#') {
+            frag = rest + i + 1u;
+            frag_len = rlen - i - 1u;
+            rlen = i;
+            break;
+        }
+    }
+    /* Query = client options (plugin, udp...). A plugin is a transport we do
+     * not implement, so it is recorded and rejected, not silently dropped. */
+    const char *query = NULL;
+    size_t query_len = 0;
+    for (size_t i = 0; i < rlen; i++) {
+        if (rest[i] == '?') {
+            query = rest + i + 1u;
+            query_len = rlen - i - 1u;
+            rlen = i;
+            break;
+        }
+    }
+    pct_decode(frag, frag_len, n->name, sizeof(n->name));
+
+    /* Either "userinfo@host:port" or a whole base64 blob. A blob decodes to
+     * "METHOD:password@host:port", so it is decoded into a local buffer and
+     * then parsed exactly like the plaintext form: one code path for both. */
+    char decoded[320];
+    const char *body = rest;
+    size_t blen = rlen;
+    size_t at = rlen;
+    for (size_t i = rlen; i > 0; i--) {
+        if (rest[i - 1u] == '@') {
+            at = i - 1u;
+            break;
+        }
+    }
+    if (at == rlen) {
+        /* No '@': the whole thing must be base64. stop=0 keeps a URL-safe
+         * alphabet intact; stop=1 would turn '-'/'_' into '+'/'/' for a
+         * different decoder and corrupt this one's input. */
+        const int dn = ni_b64_decode(rest, rlen, (uint8_t *)decoded, sizeof(decoded) - 1u);
+        if (dn <= 0) {
+            n->status = NI_NODE_CONFIG_ERROR;
+            set_reason(n, "ss base64");
+            return n->status;
+        }
+        decoded[dn] = '\0';
+        body = decoded;
+        blen = (size_t)dn;
+        at = blen;
+        for (size_t i = blen; i > 0; i--) {
+            if (decoded[i - 1u] == '@') {
+                at = i - 1u;
+                break;
+            }
+        }
+        if (at == blen) {
+            n->status = NI_NODE_CONFIG_ERROR;
+            set_reason(n, "ss uri");
+            return n->status;
+        }
+    }
+
+    /* METHOD:credential. SIP002 additionally allows the userinfo itself to be
+     * base64("METHOD:password"); a plaintext userinfo always contains ':', so
+     * the base64 fallback only triggers when the colon is absent. */
+    const char *userinfo = body;
+    size_t ulen = at;
+    char ub64[320];
+    const char *colon = memchr(userinfo, ':', ulen);
+    if (colon == NULL) {
+        const int un = ni_b64_decode(userinfo, ulen, (uint8_t *)ub64, sizeof(ub64) - 1u);
+        if (un > 0) {
+            ub64[un] = '\0';
+            const char *uc = memchr(ub64, ':', (size_t)un);
+            if (uc != NULL) {
+                userinfo = ub64;
+                ulen = (size_t)un;
+                colon = uc;
+            }
+        }
+    }
+    if (colon == NULL) {
+        n->status = NI_NODE_CONFIG_ERROR;
+        set_reason(n, "ss method");
+        return n->status;
+    }
+    const size_t mlen = (size_t)(colon - userinfo);
+    const char *cred = colon + 1;
+    const size_t clen = ulen - mlen - 1u;
+
+    char method[40];
+    if (mlen == 0 || mlen >= sizeof(method)) {
+        n->status = NI_NODE_CONFIG_ERROR;
+        set_reason(n, "ss method");
+        return n->status;
+    }
+    memcpy(method, userinfo, mlen);
+    method[mlen] = '\0';
+
+    /* Resolve the method first: the literal names here are what is stored in
+     * ss_method (always the canonical spelling, so the checker's lookup works
+     * after a sync round-trip), and an unknown cipher ends the parse as
+     * UNSUPPORTED regardless of the rest of the URI. */
+    const ni_ss_method_t m = ni_ss_method_from_name(method, mlen);
+
+    /* The userinfo of a base64 form may itself be percent-encoded. Only the
+     * decoded text is used from here on, so it is copied into a stable
+     * buffer first (pct_decode does not always terminate at clen). */
+    char cred_txt[192];
+    pct_decode(cred, clen, cred_txt, sizeof(cred_txt));
+    const size_t cred_len = strlen(cred_txt);
+
+    /* host:port */
+    const char *hostport = body + at + 1u;
+    size_t hplen = blen - at - 1u;
+    uri_t u;
+    memset(&u, 0, sizeof(u));
+    /* Reuse the general parser by synthesising a scheme prefix would mean a
+     * copy of the whole line; split the authority here instead, which is the
+     * same rule parse_uri applies (last ':' outside brackets). */
+    const char *host = hostport;
+    size_t host_len = hplen;
+    const char *port = NULL;
+    size_t port_len = 0;
+    if (hplen > 0 && hostport[0] == '[') {
+        for (size_t i = 1; i < hplen; i++) {
+            if (hostport[i] == ']') {
+                host = hostport + 1u;
+                host_len = i - 1u;
+                if (i + 1u < hplen && hostport[i + 1u] == ':') {
+                    port = hostport + i + 2u;
+                    port_len = hplen - i - 2u;
+                }
+                break;
+            }
+        }
+    } else {
+        for (size_t i = hplen; i > 0; i--) {
+            if (hostport[i - 1u] == ':') {
+                host = hostport;
+                host_len = i - 1u;
+                port = hostport + i;
+                port_len = hplen - i;
+                break;
+            }
+        }
+    }
+    set_str(n->server, sizeof(n->server), host, host_len);
+    u.port = port;
+    u.port_len = port_len;
+    if (!parse_port(&u, 0, &n->port)) {
+        n->status = NI_NODE_CONFIG_ERROR;
+        set_reason(n, "bad port");
+        return n->status;
+    }
+    if (n->server[0] == '\0' || n->port == 0) {
+        n->status = NI_NODE_CONFIG_ERROR;
+        set_reason(n, "ss host");
+        return n->status;
+    }
+
+    set_str(n->credential, sizeof(n->credential), cred_txt, cred_len);
+    set_cstr(n->ss_method, sizeof(n->ss_method), ni_ss_method_name(m));
+
+    /* Transport: a plugin query is an obfuscation layer this device does not
+     * speak; TLS-less plain TCP is the norm for SS *except* 2022 methods,
+     * whose URIs run over plain TCP too (the stream is already AEAD). */
+    n->security = NI_SECURITY_NONE;
+    n->transport = NI_TRANSPORT_NONE;
+
+    if (query != NULL && query_len > 0) {
+        for (size_t i = 0; i + 6u < query_len; i++) {
+            if ((query[i] == 'p' || query[i] == 'P') && query[i + 1u] == 'l' &&
+                query[i + 2u] == 'u' && query[i + 3u] == 'g') {
+                n->status = NI_NODE_UNSUPPORTED;
+                set_reason(n, "ss plugin");
+                return node_finish(n->status, n);
+            }
+        }
+    }
+
+    if (m == NI_SS_METHOD_UNKNOWN || !ni_ss_method_supported(m)) {
+        /* Unknown names may be a stream cipher, a chacha20 AEAD method or a
+         * typo. "Cannot check this cipher" is UNSUPPORTED by the PRD; only a
+         * name that looks like our methods but is malformed is an error, and
+         * that shape is not distinguishable, so UNSUPPORTED it is. */
+        n->status = NI_NODE_UNSUPPORTED;
+        set_reason(n, "ss method");
+        return node_finish(n->status, n);
+    }
+    /* The credential must yield the method's master key (2022: base64 PSK;
+     * classic: EVP_BytesToKey over the password). A bad value would make every
+     * connection fail with a tag error and look like a dead node, so it is a
+     * config error here. */
+    uint8_t key[NI_SS_KEY_MAX];
+    size_t key_len = 0;
+    const bool key_ok = ni_ss_key_from_credential(m, cred_txt, cred_len, key, &key_len);
+    memset(key, 0, sizeof(key));
+    if (!key_ok) {
+        n->status = NI_NODE_CONFIG_ERROR;
+        set_reason(n, "ss key");
+        return node_finish(n->status, n);
+    }
+    /* The checker re-derives the key from the credential; it needs the method
+     * to know the key length and the 2022/classic layout. */
+    set_cstr(n->ss_method, sizeof(n->ss_method), ni_ss_method_name(m));
+    return node_finish(classify(n), n);
+}
+
 static ni_node_status_t parse_other(const char *line, size_t len, ni_node_t *n,
                                     const char *scheme, size_t slen)
 {
-    n->protocol = (slen == 2 && ieq_n(scheme, slen, "ss")) ? NI_PROTO_SS
-                                                          : NI_PROTO_OTHER;
+    n->protocol = NI_PROTO_OTHER;
     n->status = NI_NODE_NOT_TARGET;
     snprintf(n->reason, sizeof(n->reason), "%.8s", scheme);
     /* Server/port are still extracted when the shape allows: statistics on
@@ -893,6 +1144,9 @@ ni_node_status_t ni_node_parse_line(const char *line, size_t len, ni_node_t *out
     }
     if (ieq_n(line, slen, "hysteria2") || ieq_n(line, slen, "hy2")) {
         return parse_hysteria2(line, len, out);
+    }
+    if (ieq_n(line, slen, "ss")) {
+        return parse_ss(line, len, out);
     }
     /* parse_uri() wants the scheme *text*, not the whole line, so a scheme
      * alias like hy2:// never breaks host extraction. */

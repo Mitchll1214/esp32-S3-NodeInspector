@@ -42,7 +42,7 @@
 
 | 分类 | 占比 | 本机策略 |
 |---|---|---|
-| `ss://`（非目标协议） | 单源内 ~28% | 解析识别，不动，标 `TARGET_PROTOCOL_MISMATCH` 不参与检测 |
+| `ss://` | 单源内 ~28% | AEAD 方法（`aes-128/256-gcm`、`2022-blake3-aes-128/256-gcm`）**本机支持**（L3，见 `ss.h`）；流密码、`chacha20-ietf-poly1305`、多用户 2022、插件一律 UNSUPPORTED（不进 INVALID） |
 | VLESS + REALITY（多数带 Vision Flow） | ~22%（最单一最大类别） | **UNSUPPORTED（需云端检测）**。REALITY 需 uTLS 浏览器指纹 + X25519 握手，mbedTLS 不支持伪 ClientHello |
 | VLESS + WS/WS+TLS / TCP/TCP+TLS | ~10% + 少量 | **本机支持**（L3） |
 | VLESS + xhttp / gRPC / httpupgrade | ~8% | 本机 UNSUPPORTED；gRPC 可列入云端评测清单 |
@@ -68,6 +68,10 @@
 - **走线**：标准 AEAD（VDLX/VMess AES-128-GCM）请求头，`esp_aes_gcm` 硬件加速；`KDF`= HMAC-SHA256 自实现（mbedTLS 有原语）；传输 `tcp / ws`，TLS 由 `esp_tls` 承担；响应头为 AEAD，随后是明文 HTTP 响应。
 - **风险**：① 协议头实现细节多（时间戳容差 ±30s、aid 兼容、length 字段），需要精确的单测向量对照 PC 端 mihomo 的结果；② 旧 non-AEAD VMess 不实现（明确标 UNSUPPORTED）；③ 时钟必须通过 SNTP 同步，否则 headers 被拒。
 - **结论**：模式清单：`tcp / tcp+tls / ws / ws+tls`，**仅 aid=0 的 AEAD**。
+- **实现现状（已对齐）**：`ni_checker_exec.c` 的 `check_vmess` 接收 `ws_rx_t *`，AEAD 帧的每一次
+  写走 `ws_send`、每一次读走 `ws_read`，与 VLESS/Trojan 共用同一套 WS 帧封装/解包（帧边界与
+  协议边界无关，`ws_rx_t` 跨请求与响应全程持有状态）；`ni_exec_supported()` 由原来的仅
+  `NI_TRANSPORT_NONE` 放宽为 `NONE | WS`。`chacha20-poly1305` 与 `alterId > 0` 仍为 UNSUPPORTED。
 
 ### C.5 Hysteria2
 
@@ -75,6 +79,13 @@
 - **决策**（用户确认）：自研最小 QUIC 栈尝试，**时间盒 2 天**；附带的额外研发项：Hysteria2 的 QUIC 流使用 **HTTP/3 式 framing**（需最小 QPACK 开发），Hysteria2 还定义了自定义 HTTP/3 设置帧 `SETTINGS_HYSTERIA_AUTH` 与 UDP 拥塞控制（BBR）。自研范围：QUIC v1 握手 + TLS 1.3（mbedTLS）+ H3 HEADERS 最小实现 + Hysteria2 认证 → 经 `CONNECT` 请求 TLS 测试站点。
 - **风险**：QUIC 调用 `mbedtls_ssl_set_secret` 之外的 TLS 1.3 keylog 接口——`mbedtls_ssl_get_record_secret` 需 3.6+，可能不可用 → 优先用 `esp_tls` 的底层 `esp_tls_get_ssl_context()` 拿 `mbedtls_ssl_context`；若不支持，标记为**不可实现，转云端**。
 - **结论**：默认标 `CLOUD_REQUIRED`；时间盒到期未通过 L3 → 永久标记“需云端检测”，不宣称完成。
+- **D7 收口结论（已完成）**：时间盒到期，本机实现**不可行**，永久转云端检测。判据：
+  1. QUIC 必须拿到 TLS 1.3 的握手/RTT 密钥，而该能力依赖 `mbedtls_ssl_get_record_secret`（3.6+），
+     IDF 构建未暴露；`esp_tls_get_ssl_context()` 只能拿到 `mbedtls_ssl_context`，没有密钥导出接口。
+  2. 即便密钥可得，仍需 QUIC v1 帧/握手 + H3 HEADERS + 最小 QPACK + `SETTINGS_HYSTERIA_AUTH` + BBR，
+     远超时间盒且无法在主机侧验证。
+  3. 因此 `node.c::classify()` 对 Hysteria2 **永久**返回 `UNSUPPORTED`、reason `quic (cloud required)`，
+     由 `cloud.h` 的云端结果回填链路（`ni_cloud_parse_results`）补充状态；绝不返回 INVALID/CONFIG_ERROR。
 
 ## E. 阶段计划、依赖与验收计划
 

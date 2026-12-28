@@ -28,7 +28,7 @@
     { "name": "HY2-ALIAS-OBFS",   "protocol": "hysteria2", "status": "UNSUPPORTED", "reason": "quic (cloud required)" },
     { "name": "HY2-NO-PASS",      "protocol": "hysteria2", "status": "CONFIG_ERROR", "reason": "missing password" },
 
-    { "name": "SS-AES256",        "protocol": "ss",        "status": "NOT_TARGET" },
+    { "name": "SS-AES256",        "protocol": "ss",        "status": "OK",          "transport": "tcp", "security": "none",     "server": "192.0.2.10",                  "port": 8388 },
     { "name": "SSR",              "protocol": "other",     "status": "NOT_TARGET" },
     { "name": "PLACEHOLDER-VMESS", "protocol": "vmess",    "status": "CONFIG_ERROR" },
     { "name": "TUIC",             "protocol": "other",     "status": "NOT_TARGET" },

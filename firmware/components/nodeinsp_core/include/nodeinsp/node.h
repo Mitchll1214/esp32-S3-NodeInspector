@@ -6,7 +6,7 @@
  *
  *   VALID       -> config parsed, recognised protocol + supported transport
  *   UNSUPPORTED -> protocol recognised but transport/crypto not checkable here
- *                  (REALITY, xhttp, gRPC, non-AEAD VMess, ss://, ...)
+ *                  (REALITY, xhttp, gRPC, non-AEAD VMess, chacha20 SS, ...)
  *   CONFIG_ERROR-> target protocol but the URI is malformed / incomplete
  *
  * `UNSUPPORTED` is never reported as `INVALID`: the PRD forbids collapsing
@@ -29,7 +29,7 @@ typedef enum {
     NI_PROTO_TROJAN,
     NI_PROTO_VMESS,
     NI_PROTO_HYSTERIA2,
-    NI_PROTO_SS,        /* recognised, never checked on device */
+    NI_PROTO_SS,        /* Shadowsocks AEAD (aes-*-gcm, 2022-blake3-aes-*-gcm) */
     NI_PROTO_OTHER,     /* socks/http/tuic/... recognised scheme, not ours */
 } ni_protocol_t;
 
@@ -81,6 +81,10 @@ typedef struct {
     char vmess_security[16];  /* "auto"/"aes-128-gcm"/"none" */
     uint8_t vmess_cipher;     /* 0 auto, 1 aes-128-gcm, 2 chacha20, 3 none */
     char vless_encryption[8];
+    /* Shadowsocks: the method name verbatim ("2022-blake3-aes-128-gcm",
+     * "aes-256-gcm", ...). The checker derives the key length from it; the
+     * parser has already rejected anything the core cannot speak. */
+    char ss_method[40];
     /* classification */
     ni_protocol_t protocol;
     ni_node_status_t status;

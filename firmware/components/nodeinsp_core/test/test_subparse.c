@@ -76,7 +76,7 @@ static const char *TXT =
     "vless://" UUID1 "@a.example:443?security=tls&type=ws&path=%2Fws#One\n"
     "\n"
     "trojan://pw@b.example:443?sni=b.example#Two%20Nodes\n"
-    "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388#ss\n"
+    "ss://aes-256-gcm:0123456789abcdef@1.2.3.4:8388#ss\n"
     "garbage line that is not a node\n"
     "vless://bad-uuid@c.example:443?security=tls\n"
     "hysteria2://pw@d.example:443#hy\n"
@@ -89,8 +89,8 @@ static void test_txt(void)
     run(TXT, strlen(TXT), NI_SUB_FMT_UNKNOWN, 0, &st, &s);
     NI_CHECK(st.format == NI_SUB_FMT_TXT);
     NI_CHECK(st.candidates == 6); /* 3 vless/ok + trojan + ss + bad uuid + hy */
-    NI_CHECK(st.ok == 3);         /* 2 vless (one repeated) + trojan */
-    NI_CHECK(st.not_target == 1); /* ss */
+    NI_CHECK(st.ok == 4);         /* 2 vless (one repeated) + trojan + ss */
+    NI_CHECK(st.not_target == 0); /* ss */
     NI_CHECK(st.config_error == 1);
     NI_CHECK(st.unsupported == 1); /* hysteria2 */
     NI_CHECK(st.duplicates == 0);  /* dedup off in this run */

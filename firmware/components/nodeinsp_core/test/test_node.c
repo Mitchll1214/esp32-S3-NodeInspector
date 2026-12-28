@@ -175,16 +175,32 @@ static void test_hysteria2_cloud_only(void)
     /* hy2:// is the same scheme alias */
     NI_CHECK(parse("hy2://secret@hy.example:443", &n) == NI_NODE_UNSUPPORTED);
     NI_CHECK(n.protocol == NI_PROTO_HYSTERIA2);
+
+    /* D7 closed with "cloud only": the verdict is UNSUPPORTED, never INVALID
+     * and never CONFIG_ERROR, so the node is reported honestly and handed to
+     * the cloud worker instead of being dropped as dead. */
+    NI_CHECK(parse("hysteria2://secret@hy.example:443#HY", &n) == NI_NODE_UNSUPPORTED);
+    NI_CHECK(n.status != NI_NODE_CONFIG_ERROR);
+    NI_CHECK_STR_EQ(n.reason, "quic (cloud required)");
+    /* A missing password stays a config error: that node is unusable anywhere,
+     * cloud included, so it must not be shelved as merely "unsupported". */
+    NI_CHECK(parse("hysteria2://hy.example:443#HY", &n) == NI_NODE_CONFIG_ERROR);
+    /* obfs is carried through (the cloud worker needs it), not rejected. */
+    NI_CHECK(parse("hy2://pw@hy.example:443?obfs=salamander&sni=h.example#O", &n) ==
+             NI_NODE_UNSUPPORTED);
+    NI_CHECK_STR_EQ(n.alpn, "salamander");
+    NI_CHECK_STR_EQ(n.sni, "h.example");
 }
 
 static void test_other_schemes_not_target(void)
 {
     ni_node_t n;
-    NI_CHECK(parse("ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388#ss", &n) ==
-             NI_NODE_NOT_TARGET);
+    /* ss is no longer 'recognised but never checked': a supported AEAD method
+     * with an EVP_BytesToKey-derivable password parses as a normal node. */
+    NI_CHECK(parse("ss://aes-128-gcm:0123456789abcdef@1.2.3.4:8388#ss", &n) == NI_NODE_OK);
     NI_CHECK(n.protocol == NI_PROTO_SS);
     NI_CHECK_STR_EQ(n.server, "1.2.3.4");
-    NI_CHECK(n.port == 8388);
+    NI_CHECK_STR_EQ(n.ss_method, "aes-128-gcm");
     NI_CHECK(parse("socks://x@5.6.7.8:1080", &n) == NI_NODE_NOT_TARGET);
     NI_CHECK(n.protocol == NI_PROTO_OTHER);
 }

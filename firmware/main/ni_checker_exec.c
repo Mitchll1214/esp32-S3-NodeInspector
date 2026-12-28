@@ -18,6 +18,7 @@
 
 #include "ni_tls.h"
 #include "nodeinsp/l3.h"
+#include "nodeinsp/ss.h"
 #include "nodeinsp/trojan.h"
 #include "nodeinsp/vless.h"
 #include "nodeinsp/vmess.h"
@@ -66,8 +67,12 @@ static ni_result_t result_from_tls_err(const char *err)
     if (strcmp(err, "config") == 0) {
         return NI_RESULT_CONFIG_ERROR;
     }
-    if (strcmp(err, "tls_verify") == 0 || strcmp(err, "tls_handshake") == 0 ||
-        strcmp(err, "tls_config") == 0) {
+    if (strcmp(err, "tls_verify") == 0) {
+        /* The peer completed a TLS handshake but its chain is not trusted:
+         * the node is alive and carries TLS, so this is not a handshake error. */
+        return NI_RESULT_TLS_UNTRUSTED;
+    }
+    if (strcmp(err, "tls_handshake") == 0 || strcmp(err, "tls_config") == 0) {
         return NI_RESULT_TLS_ERROR;
     }
     return NI_RESULT_CONNECT_ERROR;
@@ -373,12 +378,17 @@ static ni_result_t l3_run(ni_tls_t *t, ws_rx_t *rx, const char *req_id,
     if (!sent) {
         return NI_RESULT_PROXY_ERROR;
     }
+    /* TTFB is measured from the moment the request is on the wire: DNS, TCP,
+     * TLS and the WS upgrade are already done, so this is the tunnel's own
+     * round trip and the number a user means by "node latency". */
+    const uint32_t sent_ms = now_ms();
 
     ni_l3_t verdict;
     ni_l3_init(&verdict);
     uint8_t buf[NI_EXEC_READ_CHUNK];
     bool peer_closed = false;
     bool settled = false;
+    bool first_byte = false;
     uint32_t total = 0;
 
     for (int i = 0; i < NI_EXEC_READS_MAX && !settled; i++) {
@@ -388,6 +398,10 @@ static ni_result_t l3_run(ni_tls_t *t, ws_rx_t *rx, const char *req_id,
              * Either way the peer is gone as far as this check is concerned. */
             peer_closed = true;
             break;
+        }
+        if (!first_byte) {
+            first_byte = true;
+            out->ttfb_ms = now_ms() - sent_ms;
         }
         total += (uint32_t)r;
         settled = ni_l3_feed(&verdict, buf, (size_t)r);
@@ -537,13 +551,14 @@ static ni_result_t check_trojan(const ni_node_t *n, ni_tls_t *t,
  * command_len(1) + command body. A server that did not accept the request
  * (wrong UUID, alterId mismatch, rejected request) closes instead of replying,
  * so a short read here is reported as an auth failure rather than a timeout. */
-static bool vmess_read_response(ni_tls_t *t, const ni_vmess_conn_t *conn,
+static bool vmess_read_response(ni_tls_t *t, ws_rx_t *wsrx,
+                                const ni_vmess_conn_t *conn,
                                 ni_vmess_stream_t *stream, const char **why)
 {
     uint8_t hdr[NI_VMESS_RESP_HDR_MIN + 255u];
     size_t got = 0;
     while (got < NI_VMESS_RESP_HDR_MIN) {
-        const int r = ni_tls_read(t, hdr + got, NI_VMESS_RESP_HDR_MIN - got);
+        const int r = ws_read(t, wsrx, hdr + got, NI_VMESS_RESP_HDR_MIN - got);
         if (r <= 0) {
             *why = "vmess reply";
             return false;
@@ -557,7 +572,7 @@ static bool vmess_read_response(ni_tls_t *t, const ni_vmess_conn_t *conn,
     }
     const size_t total = NI_VMESS_RESP_HDR_MIN + (size_t)hdr[3];
     while (got < total && got < sizeof(hdr)) {
-        const int r = ni_tls_read(t, hdr + got, total - got);
+        const int r = ws_read(t, wsrx, hdr + got, total - got);
         if (r <= 0) {
             *why = "vmess reply";
             return false;
@@ -573,13 +588,16 @@ static bool vmess_read_response(ni_tls_t *t, const ni_vmess_conn_t *conn,
 
 /* One tunnelled chunk, read and opened. `frame` must hold NI_VMESS_OVERHEAD +
  * NI_VMESS_CHUNK_MAX bytes; the caller owns it so nothing here is large on the
- * stack of the check task. */
-static int vmess_read_chunk(ni_tls_t *t, const ni_vmess_stream_t *s, uint16_t counter,
-                            uint8_t *frame, size_t frame_cap, uint8_t *plain, size_t plain_cap)
+ * stack of the check task. `wsrx` is NULL on a plain stream and carries the
+ * frame-unwrap state on a WS node: VMess bytes are tunnelled data like any
+ * other, so they must be reassembled before the AEAD frame is parsed. */
+static int vmess_read_chunk(ni_tls_t *t, ws_rx_t *wsrx, const ni_vmess_stream_t *s,
+                            uint16_t counter, uint8_t *frame, size_t frame_cap,
+                            uint8_t *plain, size_t plain_cap)
 {
     size_t got = 0;
     while (got < NI_VMESS_OVERHEAD) {
-        const int r = ni_tls_read(t, frame + got, NI_VMESS_OVERHEAD - got);
+        const int r = ws_read(t, wsrx, frame + got, NI_VMESS_OVERHEAD - got);
         if (r <= 0) {
             return r == 0 ? 0 : -1;
         }
@@ -590,7 +608,7 @@ static int vmess_read_chunk(ni_tls_t *t, const ni_vmess_stream_t *s, uint16_t co
         return -1; /* not a frame this device produced or understands */
     }
     while (got < len + NI_VMESS_OVERHEAD) {
-        const int r = ni_tls_read(t, frame + got, len + NI_VMESS_OVERHEAD - got);
+        const int r = ws_read(t, wsrx, frame + got, len + NI_VMESS_OVERHEAD - got);
         if (r <= 0) {
             return r == 0 ? 0 : -1;
         }
@@ -602,8 +620,8 @@ static int vmess_read_chunk(ni_tls_t *t, const ni_vmess_stream_t *s, uint16_t co
 /* The AES-128-GCM tables this module needs are ~1 KB of constants plus a 16-B
  * buffer for the whole frame; allocating them keeps the check task's stack the
  * same size it was before VMess existed. */
-static ni_result_t check_vmess(const ni_node_t *n, ni_tls_t *t, ni_exec_out_t *out,
-                               const char **why)
+static ni_result_t check_vmess(const ni_node_t *n, ni_tls_t *t, ws_rx_t *wsrx,
+                               ni_exec_out_t *out, const char **why)
 {
     ni_l3_target_t target;
     if (!ni_l3_default_target(&target)) {
@@ -647,7 +665,13 @@ static ni_result_t check_vmess(const ni_node_t *n, ni_tls_t *t, ni_exec_out_t *o
         res = NI_RESULT_CONFIG_ERROR;
         goto done;
     }
-    if (ni_tls_write_all(t, frame, frame_len) != (int)frame_len) {
+    if (wsrx != NULL) {
+        if (!ws_send(t, frame, frame_len)) {
+            *why = "vmess send";
+            res = NI_RESULT_PROXY_ERROR;
+            goto done;
+        }
+    } else if (ni_tls_write_all(t, frame, frame_len) != (int)frame_len) {
         *why = "vmess send";
         res = NI_RESULT_PROXY_ERROR;
         goto done;
@@ -655,7 +679,7 @@ static ni_result_t check_vmess(const ni_node_t *n, ni_tls_t *t, ni_exec_out_t *o
     out->reach = NI_REACH_AUTH;
 
     ni_vmess_stream_t stream;
-    if (!vmess_read_response(t, &conn, &stream, why)) {
+    if (!vmess_read_response(t, wsrx, &conn, &stream, why)) {
         /* No response header at all is the documented shape of "the server did
          * not accept this UUID", which is a node problem, not a network one. */
         res = NI_RESULT_AUTH_FAILED;
@@ -675,20 +699,27 @@ static ni_result_t check_vmess(const ni_node_t *n, ni_tls_t *t, ni_exec_out_t *o
         res = NI_RESULT_TOO_MANY;
         goto done;
     }
-    if (ni_tls_write_all(t, chunk, sealed) != (int)sealed) {
+    if (wsrx != NULL) {
+        if (!ws_send(t, chunk, sealed)) {
+            *why = "vmess send";
+            res = NI_RESULT_PROXY_ERROR;
+            goto done;
+        }
+    } else if (ni_tls_write_all(t, chunk, sealed) != (int)sealed) {
         *why = "vmess send";
         res = NI_RESULT_PROXY_ERROR;
         goto done;
     }
-
     ni_l3_t verdict;
     ni_l3_init(&verdict);
     bool settled = false;
     bool peer_closed = false;
+    bool first_byte = false;
     uint32_t total = 0;
     uint16_t counter = 0;
+    const uint32_t probe_sent_ms = now_ms();
     for (int i = 0; i < NI_EXEC_READS_MAX && !settled; i++) {
-        const int got = vmess_read_chunk(t, &stream, counter, chunk,
+        const int got = vmess_read_chunk(t, wsrx, &stream, counter, chunk,
                                          NI_VMESS_OVERHEAD + NI_VMESS_CHUNK_MAX, plain,
                                          NI_VMESS_CHUNK_MAX);
         if (got <= 0) {
@@ -696,6 +727,12 @@ static ni_result_t check_vmess(const ni_node_t *n, ni_tls_t *t, ni_exec_out_t *o
                 peer_closed = true;
             }
             break;
+        }
+        if (!first_byte) {
+            /* Same latency definition as the other protocols: the tunnel's own
+             * round trip, measured once the probe is on the wire. */
+            first_byte = true;
+            out->ttfb_ms = now_ms() - probe_sent_ms;
         }
         counter++;
         total += (uint32_t)got;
@@ -721,6 +758,206 @@ done:
     return res;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Shadowsocks AEAD                                                          */
+/* ------------------------------------------------------------------------- */
+
+/* Largest opening frame we can produce: salt + 2022 fixed-header chunk +
+ * address/payload chunk (the address block plus the L3 request). */
+#define NI_EXEC_SS_OPEN_MAX                                                    \
+    (NI_SS_SALT_MAX + (2u + 2u * NI_SS_TAG_LEN + NI_SS_FIXED_MAX) +            \
+     (2u + 2u * NI_SS_TAG_LEN + NI_SS_ADDR_MAX + NI_L3_REQ_MAX))
+
+/* Shadowsocks has no handshake: the first bytes on a fresh stream are the
+ * client salt plus the AEAD-framed request. Everything the server says back is
+ * salt + AEAD chunks, so the reply is unwrapped here and fed to the same L3
+ * verdict the other protocols use.
+ *
+ * Failure shapes:
+ *   connection closes before the server salt -> AUTH_FAILED (wrong PSK shape,
+ *     or the peer is not a Shadowsocks server: both are the node's problem)
+ *   salt arrives but a chunk tag does not verify -> PROTOCOL_ERROR (a peer
+ *     speaking something else, or a PSK mismatch caught mid-stream)
+ */
+static ni_result_t check_ss(const ni_node_t *n, ni_tls_t *t, ws_rx_t *wsrx,
+                            ni_exec_out_t *out, const char **why)
+{
+    const ni_ss_method_t method = ni_ss_method_from_name(n->ss_method, strlen(n->ss_method));
+    if (!ni_ss_method_supported(method)) {
+        *why = "ss method";
+        return NI_RESULT_UNSUPPORTED;
+    }
+    const size_t method_key_len = ni_ss_method_key_len(method);
+
+    ni_l3_target_t target;
+    if (!ni_l3_default_target(&target)) {
+        *why = "l3 target";
+        return NI_RESULT_TOO_MANY;
+    }
+
+    /* The chunk buffers are ~16 KB each and the check task's stack is only
+     * 6 KiB: they live on the heap (as in check_vmess), never as stack frames. */
+    uint8_t *open = malloc(NI_EXEC_SS_OPEN_MAX);
+    uint8_t *frame = malloc(NI_SS_CHUNK_RAW_MAX);
+    uint8_t *plain = malloc(NI_SS_CHUNK_MAX);
+    uint8_t *req = malloc(NI_L3_REQ_MAX);
+    if (open == NULL || frame == NULL || plain == NULL || req == NULL) {
+        free(open);
+        free(frame);
+        free(plain);
+        free(req);
+        *why = "ss oom";
+        return NI_RESULT_TOO_MANY;
+    }
+    ni_result_t res = NI_RESULT_PROTOCOL_ERROR;
+    uint8_t key[NI_SS_KEY_MAX];
+    uint8_t rnd[NI_SS_KEY_MAX];
+    uint8_t salt[NI_SS_SALT_MAX];
+    ni_ss_dir_t down;
+    uint32_t held = 0;
+    uint32_t total = 0;
+    ni_l3_t verdict;
+    ni_l3_init(&verdict);
+
+    const size_t req_len = ni_l3_build_request(NULL, req, (size_t)NI_L3_REQ_MAX);
+    if (req_len == 0) {
+        *why = "l3 request";
+        res = NI_RESULT_TOO_MANY;
+        goto done;
+    }
+    size_t key_len = 0;
+    if (!ni_ss_key_from_credential(method, n->credential, strlen(n->credential), key,
+                                   &key_len)) {
+        *why = "ss key";
+        res = NI_RESULT_CONFIG_ERROR;
+        goto done;
+    }
+    esp_fill_random(rnd, method_key_len);
+    size_t open_len = 0;
+    const uint64_t now_s = (uint64_t)(esp_timer_get_time() / 1000000);
+    const bool built = ni_ss_build_open(method, key, key_len, target.host, 80, req,
+                                        req_len, rnd, now_s, open,
+                                        NI_EXEC_SS_OPEN_MAX, &open_len);
+    memset(rnd, 0, sizeof(rnd));
+    if (!built) {
+        *why = "ss header";
+        res = NI_RESULT_CONFIG_ERROR;
+        goto done;
+    }
+    if (wsrx != NULL) {
+        if (!ws_send(t, open, open_len)) {
+            *why = "ws send";
+            res = NI_RESULT_PROXY_ERROR;
+            goto done;
+        }
+    } else if (ni_tls_write_all(t, open, open_len) != (int)open_len) {
+        *why = "ss send";
+        res = NI_RESULT_PROXY_ERROR;
+        goto done;
+    }
+    /* The request was accepted as far as we can tell: AEAD gave the server
+     * everything it needs to authenticate us, so the tunnel is authenticated
+     * once it answers with its own salt. */
+    out->reach = NI_REACH_AUTH;
+    const uint32_t sent_ms = now_ms();
+
+    /* Server direction: its own salt, then chunks under HKDF(key, salt). The
+     * PSK stays in scope until the direction is set up, then is wiped. */
+    if (!ws_read_exact(t, wsrx, salt, key_len)) {
+        *why = "ss close";
+        res = NI_RESULT_AUTH_FAILED;
+        goto done;
+    }
+    if (!ni_ss_dir_init(&down, method, key, key_len, salt, key_len)) {
+        *why = "ss subkey";
+        res = NI_RESULT_PROTOCOL_ERROR;
+        goto done;
+    }
+
+    bool settled = false;
+    bool peer_closed = false;
+    bool first_byte = false;
+    for (int i = 0; i < NI_EXEC_READS_MAX && !settled; i++) {
+        if (held == NI_SS_CHUNK_RAW_MAX) {
+            /* A chunk longer than the largest legal one: the stream is not
+             * Shadowsocks, or it is corrupt. */
+            *why = "ss overflow";
+            res = NI_RESULT_PROTOCOL_ERROR;
+            goto done;
+        }
+        const size_t room = NI_SS_CHUNK_RAW_MAX - held;
+        const int got = ws_read(t, wsrx, frame + held,
+                                room > NI_EXEC_READ_CHUNK ? NI_EXEC_READ_CHUNK : room);
+        if (got <= 0) {
+            if (got == 0) {
+                peer_closed = true;
+            }
+            break;
+        }
+        held += (uint32_t)got;
+        /* Open every whole chunk the buffer holds. ni_ss_open() authenticates
+         * the 2-byte length first (its own tag), so it can say "need more"
+         * without touching the payload counter until the length verified. */
+        for (;;) {
+            const int opened = ni_ss_open(method, &down, frame, held, plain,
+                                          NI_SS_CHUNK_MAX);
+            if (opened < 0) {
+                *why = "ss open";
+                res = NI_RESULT_PROTOCOL_ERROR;
+                goto done;
+            }
+            if (opened == 0) {
+                break; /* not a whole chunk yet */
+            }
+            if (!first_byte) {
+                first_byte = true;
+                out->ttfb_ms = now_ms() - sent_ms;
+            }
+            total += (uint32_t)opened;
+            const bool done = ni_l3_feed(&verdict, plain, (size_t)opened);
+            /* Consume exactly the chunk that opened: len(2) + len tag(16) +
+             * payload + payload tag(16). */
+            const uint32_t used = 2u + NI_SS_TAG_LEN + (uint32_t)opened + NI_SS_TAG_LEN;
+            if (used >= held) {
+                held = 0;
+            } else {
+                memmove(frame, frame + used, held - used);
+                held -= used;
+            }
+            if (done) {
+                settled = true;
+                break;
+            }
+        }
+    }
+
+    if (total > 0xFFFFu) {
+        total = 0xFFFFu;
+    }
+    out->l3_bytes = (uint16_t)total;
+    if (verdict.status > 0 && verdict.status < 600) {
+        out->http_status = (uint8_t)(verdict.status / 100);
+    }
+    out->reach = (settled || ni_l3_is_valid(&verdict, peer_closed)) ? NI_REACH_PROXY
+                                                                    : NI_REACH_AUTH;
+    res = ni_l3_verdict(&verdict, peer_closed, !settled && !peer_closed);
+    if (res == NI_RESULT_PROXY_ERROR || res == NI_RESULT_TIMEOUT) {
+        /* Closed before any HTTP byte: the documented "rejected" shape. */
+        if (out->http_status == 0) {
+            *why = "ss close";
+            res = NI_RESULT_AUTH_FAILED;
+        }
+    }
+
+done:
+    memset(key, 0, sizeof(key));
+    free(open);
+    free(frame);
+    free(plain);
+    free(req);
+    return res;
+}
+
 bool ni_exec_supported(const ni_node_t *n)
 {
     if (n == NULL) {
@@ -740,16 +977,24 @@ bool ni_exec_supported(const ni_node_t *n)
         }
         return n->transport == NI_TRANSPORT_NONE || n->transport == NI_TRANSPORT_WS;
     case NI_PROTO_VMESS:
-        /* AEAD (alterId 0) over plain TCP or TLS. WS and alterId > 0 are not
-         * implemented in the framer, and chacha20 has no implementation in a
-         * trimmed IDF build: all of those are UNSUPPORTED, never INVALID. */
+        /* AEAD (alterId 0) over plain TCP, TLS, and either of those inside a
+         * WS upgrade. alterId > 0 is not implemented in the framer, and
+         * chacha20 has no implementation in a trimmed IDF build: both are
+         * UNSUPPORTED, never INVALID. */
         if (n->security == NI_SECURITY_REALITY || n->alter_id != 0) {
             return false;
         }
         if (n->vmess_cipher == 2) { /* chacha20-poly1305 */
             return false;
         }
-        return n->transport == NI_TRANSPORT_NONE;
+        return n->transport == NI_TRANSPORT_NONE || n->transport == NI_TRANSPORT_WS;
+    case NI_PROTO_SS:
+        /* The parser only yields OK for the AEAD methods ss.c speaks
+         * (aes-128/256-gcm, 2022-blake3-aes-128/256-gcm) over plain TCP;
+         * everything else is already UNSUPPORTED at parse time. */
+        return n->transport == NI_TRANSPORT_NONE &&
+               ni_ss_method_supported(ni_ss_method_from_name(
+                   n->ss_method, strlen(n->ss_method)));
     default:
         return false;
     }
@@ -762,6 +1007,22 @@ static void fill_base(ni_exec_out_t *out)
     out->reach = NI_REACH_NONE;
     copy_str(out->checker_version, sizeof(out->checker_version), "none/0");
     copy_str(out->reason, sizeof(out->reason), "unsupported");
+}
+
+/*
+ * Close out the timing of one check.
+ *
+ * `latency_ms` is the number a user reads as "node latency": the tunnel's own
+ * round trip, i.e. request written -> first reply byte. When no reply byte ever
+ * arrived there is no tunnel RTT to report, so the whole attempt is the only
+ * honest number left. `total_ms` always carries the whole L1..L3 span so a
+ * diagnostic view can still see DNS+TCP+TLS+WS cost separately.
+ */
+static void settle_timing(ni_exec_out_t *out, uint32_t started_ms)
+{
+    const uint32_t total = now_ms() - started_ms;
+    out->total_ms = total;
+    out->latency_ms = out->ttfb_ms > 0 ? out->ttfb_ms : total;
 }
 
 void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
@@ -787,6 +1048,7 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
              node->protocol == NI_PROTO_VLESS      ? "vless/1"
              : node->protocol == NI_PROTO_TROJAN   ? "trojan/1"
              : node->protocol == NI_PROTO_VMESS    ? "vmess/1"
+             : node->protocol == NI_PROTO_SS       ? "ss/1"
                                                    : "none/0");
     if (!ni_exec_supported(node)) {
         out->result = NI_RESULT_UNSUPPORTED;
@@ -808,11 +1070,25 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
                                                                                  : node->server);
     const char *err = NULL;
 
-    ni_tls_t *t = ni_tls_open(node->server, node->port, sni, false, timeout_ms, &err);
+    /* Chain verification is on for every TLS node the URI did not explicitly
+     * mark as `allowInsecure`. A node whose chain does not check out is not
+     * reported as dead: ni_tls_open() returns "tls_verify", which maps to
+     * NI_RESULT_TLS_UNTRUSTED (handshake proven, chain untrusted). */
+    const bool verify = want_tls && !node->allow_insecure;
+
+    /* Plain (security=none) nodes carry the tunnel over raw TCP. Running a TLS
+     * handshake against them would fail with "tls_handshake" on a perfectly
+     * usable node, so the session is opened without a TLS layer and the
+     * protocol framing above is identical (ni_tls_read/write branch on it). */
+    ni_tls_t *t = want_tls
+                      ? ni_tls_open(node->server, node->port, sni, verify,
+                                    timeout_ms, &err)
+                      : ni_tls_open_plain(node->server, node->port, timeout_ms,
+                                          &err);
     if (t == NULL) {
         out->result = result_from_tls_err(err);
         copy_str(out->reason, sizeof(out->reason), err != NULL ? err : "connect");
-        out->latency_ms = now_ms() - started;
+        settle_timing(out, started);
         return;
     }
     out->tls = want_tls;
@@ -837,7 +1113,7 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
         if (!ws_upgrade(t, node, ws_resp, sizeof(ws_resp), &wsrx_storage)) {
             out->result = NI_RESULT_PROTOCOL_ERROR;
             copy_str(out->reason, sizeof(out->reason), "ws upgrade");
-            out->latency_ms = now_ms() - started;
+            settle_timing(out, started);
             ni_tls_close(t);
             return;
         }
@@ -848,7 +1124,9 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
     } else if (node->protocol == NI_PROTO_TROJAN) {
         r = check_trojan(node, t, wsrx, out, &why);
     } else if (node->protocol == NI_PROTO_VMESS) {
-        r = check_vmess(node, t, out, &why);
+        r = check_vmess(node, t, wsrx, out, &why);
+    } else if (node->protocol == NI_PROTO_SS) {
+        r = check_ss(node, t, wsrx, out, &why);
     } else {
         r = NI_RESULT_UNSUPPORTED;
         why = "protocol";
@@ -856,7 +1134,7 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
 
     out->result = r;
     copy_str(out->reason, sizeof(out->reason), why);
-    out->latency_ms = now_ms() - started;
+    settle_timing(out, started);
     if (r != NI_RESULT_OK && out->reach > NI_REACH_AUTH) {
         /* A failed L3 did not prove forwarding: report the level reached. */
         out->reach = NI_REACH_AUTH;
@@ -868,9 +1146,10 @@ void ni_exec_check(const ni_node_t *node, bool online, uint32_t timeout_ms,
 
     char masked[16];
     ni_mask_secret(node->credential, masked, sizeof(masked));
-    ESP_LOGD(TAG, "%s %s:%u -> %s (%s, %u ms, reach %s)", ni_protocol_name(node->protocol),
-             node->server, (unsigned)node->port, ni_result_name(r), out->reason,
-             (unsigned)out->latency_ms, ni_check_reach_name(out->reach));
+    ESP_LOGD(TAG, "%s %s:%u -> %s (%s, %u ms lat / %u ms total, reach %s)",
+             ni_protocol_name(node->protocol), node->server, (unsigned)node->port,
+             ni_result_name(r), out->reason, (unsigned)out->latency_ms,
+             (unsigned)out->total_ms, ni_check_reach_name(out->reach));
 }
 
 bool ni_exec_check_uri(const char *uri, size_t uri_len, bool online,
