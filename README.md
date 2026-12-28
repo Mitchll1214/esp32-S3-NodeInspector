@@ -1,48 +1,73 @@
 # ESP32-S3 Node Inspector
 
-在 ESP32-S3 开发板上长期运行的**代理节点采集与检测设备**。
+把代理节点体检这件事，交给一个常年插在桌上、用浏览器管理的小盒子。
 
-设备连上 Wi-Fi 后，从你配置的 GitHub / 订阅源采集公开节点，解析并按协议分类，
-做**真实连接**层面的检测（不是端口扫描），把检测结果和失败原因保存在本地
-8 MB 文件系统里，通过板载 Web 后台查看和管理，可选同步到你自己的云端 API。
+设备连上 Wi-Fi 后，从你配置的订阅源（GitHub Raw / TXT / Base64 / JSON / YAML）采集公开节点，
+解析并按协议分类，在**真实连接**层面做分层检测——DNS → TCP → TLS/协议认证 → **经该代理真的
+发出一次请求并校验响应**——把结论和失败原因写进板载 8 MB LittleFS，通过设备自带的 Web 后台
+查看和管理，可选同步到你自己的云端 API。
 
-> 一句话：**一个插在桌上、用浏览器管、自己会定期体检代理节点的盒子。**
+> 一句话：**一个自己会定期体检代理节点、结论留在本地、管理入口就在设备上的固件。**
 
 ---
 
 ## 目录
 
+- [它是什么 / 不是什么](#它是什么--不是什么)
 - [它解决什么问题](#它解决什么问题)
-- [能做什么 / 不能做什么](#能做什么--不能做什么)
+- [能力边界](#能力边界)
 - [硬件要求](#硬件要求)
-- [五分钟上手](#五分钟上手)
+- [快速开始](#快速开始)
 - [Web 后台](#web-后台)
-- [检测是怎么做的](#检测是怎么做的)
+- [检测模型](#检测模型)
 - [协议支持矩阵](#协议支持矩阵)
+- [数据源](#数据源)
+- [存储与分区](#存储与分区)
 - [云端同步（可选）](#云端同步可选)
 - [从源码构建](#从源码构建)
 - [主机单元测试](#主机单元测试)
 - [仓库结构](#仓库结构)
 - [文档索引](#文档索引)
 - [已知限制](#已知限制)
-- [设计决策：与需求原文的差异](#设计决策：与需求原文的差异)
+- [故障排查](#故障排查)
+- [安全说明](#安全说明)
+- [设计决策：与需求原文的差异](#设计决策与需求原文的差异)
+- [许可证](#许可证)
+
+---
+
+## 它是什么 / 不是什么
+
+| | |
+| --- | --- |
+| **是** | 运行在 ESP32-S3 上的节点采集 + 检测固件，含板载 Web 后台、本地持久化、可选云端同步 |
+| **是** | 一个可以被证明的判定系统：纯 C 核心零 ESP-IDF 依赖，判定规则在 PC 上逐条断言 |
+| **不是** | 代理软件。它不转发流量、不做分流、不提供可导出的订阅 |
+| **不是** | 云端图形后台。云端只保留 API 契约 + 建表 SQL + 一个 Workers/D1 参考实现 |
+| **不是** | 通用测速工具。它关心的是「这个节点现在能不能真的用」，不是带宽跑分 |
+
+和手机客户端里一个个点「延迟测试」相比，区别在于：**它常开、自动、分层、留证据**。
+一次超时不会让节点消失，一次握手成功也不会被当成节点有效。
 
 ---
 
 ## 它解决什么问题
 
-机场订阅动辄上千个节点，哪个还活着、哪个 TLS 握手就挂、哪个只是 DNS 不通，
-在手机客户端里只能一个个点。这个小设备做的事是把体检**放到一个常开的小盒子里**：
+一个订阅动辄几百上千个节点，哪个还活着、哪个 TLS 握手就挂、哪个只是 DNS 不通、
+哪个是客户端不支持的传输方式——在客户端里只能靠反复点点点，还得开着电脑。
 
-- 自己按间隔去抓订阅，不需要你开着电脑；
-- 对每个节点做分层检测（DNS → TCP → TLS/协议握手 → **经代理真的访问一次 HTTPS**）；
-- 把 `VALID` / `TIMEOUT` / `AUTH_FAILED` / `TLS_ERROR` / `UNSUPPORTED` 这些结论和原因留下来；
-- 失败节点不全删，进复检队列，后续成功可以恢复；
-- 全部配置、查询都在**板子自己的 Web 页面**上，不依赖任何第三方服务。
+这个固件把体检放到一个常开的设备里：
+
+- **自己按间隔去抓订阅**，不需要电脑在线；
+- **对每个节点分层检测**：解析 → TCP → TLS/认证 → 真实请求，逐级留证据；
+- **结论落到本地**：`VALID` / `TIMEOUT` / `AUTH_FAILED` / `TLS_ERROR` / `UNSUPPORTED` 等状态和失败原因，断电不丢；
+- **失败节点进复检队列**，不是一次超时就永久删除，后续成功可以恢复；
+- **配置和查询都在板子自己的 Web 页面**上，不依赖任何第三方面板；
+- **本机做不到的模式明确标 `UNSUPPORTED`**，不会把「我测不了」伪装成「节点已死」。
 
 ---
 
-## 能做什么 / 不能做什么
+## 能力边界
 
 **能做**
 
@@ -51,23 +76,23 @@
 | 多源采集 | 数据源全部在后台配置，固件不写死任何地址；支持 TXT / Base64 / JSON / YAML 订阅 |
 | 增量抓取 | 用 ETag、Last-Modified、内容哈希判断是否变化，单源失败不影响其他源 |
 | 指纹去重 | `protocol + server + port + credential + transport + security + path` 的 CRC32，跨源同一节点只留一份 |
-| 分层检测 | L1 连通性 → L2 协议握手/TLS/认证 → L3 真实代理访问，只有通过 L3 才算有效 |
-| 失败复检 | 失败节点按周期重回队列，不会一次超时就永久删除 |
+| 分层检测 | L1 连通性 → L2 协议握手/TLS/认证 → L3 经代理真实请求，**只有通过 L3 才是 `VALID`** |
+| 失败复检 | 失败节点按周期重回队列，连续失败达阈值才转 `INVALID` |
 | 本地持久化 | 节点表、检测历史、待同步队列落在 8 MB LittleFS，断电保留 |
-| 板载 Web 后台 | 概览 / 节点 / 检测历史 / 数据源 / 配置五页，含登录鉴权 |
-| 手动启停 | **默认 IDLE**，重启后也回到 IDLE，必须你点「开始」才会采集检测 |
-| 云端同步（可选） | 拉配置、批量上传结果、断网暂存补传；空 `api_base_url` 即完全关闭 |
+| 板载 Web 后台 | 概览 / 节点 / 检测历史 / 数据源 / 配置五页，登录鉴权，离线可用 |
+| 手动启停 | **默认 IDLE**，重启后仍回到 IDLE，必须手动点「开始」才采集检测 |
+| 数据源探测 | 每个远端数据源可单独测一次「能不能取到内容」，结论落盘、重启可见 |
+| 本地粘贴源 | 不想让它抓网络时，直接把节点文本贴进后台作为一个 `local` 源 |
+| 云端同步（可选） | **单向**上报节点状态、检测记录与心跳，断网暂存补传；留空 `api_base_url` 即完全关闭 |
+| 镜像自证身份 | 启动首行打印版本/编译时间/提交号，并提供免登录 `GET /api/version` |
 
-**不能做**
+**不做**
 
-- **不做代理**。它只检测节点，不提供翻墙/转发功能，也不保存可导出的完整订阅。
+- **不做代理**。只检测节点，不转发流量，不保存可导出的完整订阅。
 - **不支持 5 GHz Wi-Fi**（ESP32-S3 只有 2.4 GHz）。
-- **QUIC 系协议本机不检测**。Hysteria2 等 QUIC 节点在本机一律标 `UNSUPPORTED`，
-  交由云端检测后回填；自己并不会跑 QUIC 握手。
-- **没有 OTA 网页升级**。分区表预留了双 OTA 槽，但固件尚未接入上传接口，
-  升级需要 USB 重烧（见 [从源码构建](#从源码构建)）。
-- **不校验节点证书**（默认）：按 SNI 正常握手，证书状态作为独立字段记录，
-  后台可切严格模式。
+- **QUIC 系协议本机不检测**。Hysteria2 等 QUIC 节点一律标 `UNSUPPORTED`，本机不给结论。
+- **没有 Web OTA 升级**。分区表预留了双 OTA 槽，但固件尚未接入上传接口，升级需要 USB 重烧。
+- **默认不校验节点证书**：按 SNI 正常握手，证书状态作为独立字段记录，后台可切严格模式。
 
 ---
 
@@ -76,22 +101,23 @@
 | 项 | 规格 |
 | --- | --- |
 | 开发板 | **ESP32-S3-R8N16**（必须） |
-| Flash | 16 MB |
-| PSRAM | **8 MB Octal**（R8 是 Octal 模式，Quad 模式会识别不到，`sdkconfig.defaults` 已固定） |
-| 接口 | 板载 USB（原生 USB-Serial/JTAG 或 CH343/CP210x） |
-| 供电 | USB 5V，长期运行建议带散热 |
+| Flash | 16 MB，QIO 80 MHz |
+| PSRAM | **8 MB Octal**（R8 为 Octal 模式；Quad 模式会识别不到，`sdkconfig.defaults` 已固定） |
+| CPU | 240 MHz（显式固定，不依赖 Kconfig 默认值） |
+| 接口 | 板载 USB（原生 USB-Serial/JTAG 或 CH343 / CP210x） |
+| 供电 | USB 5V；长期运行建议加散热 |
 
-其他 S3 板子（N4R8、N8R2 等）**跑不了**：分区表按 16 MB 规划，8 MB PSRAM 是检测
-队列和解析缓存的前提。硬件细节与引脚见 [`docs/hardware/BOARD.md`](docs/hardware/BOARD.md)。
+其他 S3 板子（N4R8、N8R2 等）**跑不了**：分区表按 16 MB 规划，8 MB PSRAM 是检测队列
+和解析缓存的前提。引脚、首次上电与板载信息见 [`docs/hardware/BOARD.md`](docs/hardware/BOARD.md)。
 
 ---
 
-## 五分钟上手
+## 快速开始
 
 ### 1. 烧录
 
-从 [Releases](../../releases) 下载 `nodeinspector-factory-16MB.bin`（或按
-[从源码构建](#从源码构建) 自己生成）：
+从 [Releases](https://github.com/Mitchll1214/esp32-S3-NodeInspector/releases) 下载
+`nodeinspector-factory-16MB.bin`（或按[从源码构建](#从源码构建)自己生成）：
 
 ```sh
 pip install esptool
@@ -100,82 +126,153 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 ```
 
 `<PORT>`：Windows 如 `COM3`，macOS 如 `/dev/cu.usbserial-*`，Linux 如 `/dev/ttyUSB0`。
-进下载模式：按住 **BOOT** → 点一下 **RST** → 松开 **BOOT**。烧完按 **RST** 启动。
+
+进下载模式：按住 **BOOT** → 点一下 **RST** → 松开 **BOOT**；烧完按 **RST** 启动。
+
+> 这是从 `0x0` 起、按 16 MB 填满的合并镜像，已含 bootloader、分区表、otadata 与应用，
+> 一次写完整片即可。它也会**覆盖** `nvs` 与 `storage`，等于恢复出厂设置。
 
 ### 2. 配网
 
 1. 设备广播**开放热点**，SSID 形如 `NodeInspector-3F2A`（无密码）；
-2. 连上后打开 <http://192.168.4.1>，填 Wi-Fi 名称/密码与**后台管理密码**；
+2. 连上后打开 <http://192.168.4.1>，填 Wi-Fi 名称 / 密码与**后台管理密码**；
 3. 保存后设备**立即**切到 STA 连接，热点关闭，无需重启；
 4. 在同一网段访问 `http://<设备IP>/`，用刚设的密码登录。
 
+设备 IP 可在路由器列表里按 MAC 找，或在串口日志里看 DHCP 结果。
+
 ### 3. 添加数据源并开始
 
-1. 「数据源」页 → 添加订阅地址（GitHub Raw / TXT / Base64 / JSON / YAML 均可）；
-2. 点「立即抓取」拉一次，回到「节点」页看解析结果；
-3. 点「开始」，设备进入采集与检测循环。
+1. 「数据源」页 → 新增订阅地址（GitHub Raw / TXT / Base64 / JSON / YAML 均可），勾选启用、调整优先级；
+2. 点该行的「检测」确认地址能取到内容，再点「立即抓取」拉一次；
+3. 回「节点」页看解析结果与分类；
+4. 点「开始」，设备进入采集与检测循环。
 
-设备不会自己启动——上电永远是 IDLE。
+**上电永远是 IDLE**，不会自己开始。这是刻意的：无人值守的设备不应该在你不知情时开始发请求。
+
+### 4.（可选）接云端
+
+在「配置」页填 `api_base_url` 与 `api_token`，或先按
+[云端同步](#云端同步可选)部署一套参考后端。不配也能完整使用。
 
 ---
 
 ## Web 后台
 
-后端是编译进固件的单页应用（无外部 CDN 依赖，离线可用），默认端口 80，
-登录后持有会话 Cookie。
+前端是编译进固件的单页应用：无外部 CDN、无远程字体，断网也能打开。默认端口 80，
+登录后持有会话 Cookie（会话有有效期，长期不操作的旧标签页不会一直保留管理员权限）。
 
 | 页签 | 内容 |
 | --- | --- |
-| **概览** | 运行状态（IDLE/RUNNING）、IP、RSSI、固件版本、采集/检测统计、内存 |
-| **节点** | 节点表分页（状态、协议、地址、延迟、成功/失败次数）、筛选与手动重检 |
-| **检测历史** | 按时间的检测记录，含 `via`（`device` 本机 / `cloud` 云端回填）与失败原因 |
-| **数据源** | 增删改订阅、优先级、抓取间隔、上限，单源手动抓取与错误信息 |
+| **概览** | 运行状态（IDLE / RUNNING）、IP、RSSI、固件版本与提交、采集/检测统计、内存 |
+| **节点** | 节点表分页（状态、协议、地址、延迟、成功/失败次数），筛选与手动重检 |
+| **检测历史** | 按时间的检测记录，含 `via`（`device` 本机检测；`cloud` 为云端来源预留）与失败原因 |
+| **数据源** | 增删改订阅、类型、优先级、抓取间隔、上限；单源探测、手动抓取、错误信息、本地粘贴源 |
 | **配置** | Wi-Fi、后台密码、批次大小、并发、超时、复检周期、云端地址与令牌、协议开关 |
 
-主要 API（全部 JSON，除登录外需要会话）：
+### HTTP API
 
-```text
-POST /api/login          POST /api/logout
-GET  /api/state          POST /api/control/start   POST /api/control/stop
-GET  /api/config         POST /api/config
-GET  /api/sources        POST /api/sources         POST /api/sources/fetch
-GET  /api/collect
-GET  /api/nodes          POST /api/nodes
-GET  /api/checks         POST /api/checks/run
-GET  /api/cloud          POST /api/cloud/sync      POST /api/cloud/pull
-```
+全部返回 JSON。除 `POST /api/login` 与 `GET /api/version` 外都需要会话。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` | `/` | 内置管理页面 |
+| `POST` | `/api/login` | 登录，成功后种下会话 Cookie |
+| `POST` | `/api/logout` | 退出并作废会话 |
+| `GET` | `/api/version` | **免登录**：版本、提交、编译时间、运行槽位 |
+| `GET` | `/api/state` | 运行状态、统计、内存等概览数据 |
+| `POST` | `/api/control/start` | 进入 RUNNING，开始采集检测 |
+| `POST` | `/api/control/stop` | 回到 IDLE，停止后台循环 |
+| `GET` | `/api/config` | 读取配置（密码字段不明文回显） |
+| `POST` | `/api/config` | 保存配置，越界值会被夹取而不是静默接受 |
+| `GET` | `/api/sources` | 整张数据源表 + 存储状态 |
+| `POST` | `/api/sources` | 用 `{"sources":[...]}` 整体替换数据源表 |
+| `GET` | `/api/sources/probe` | 探测结果与统计 |
+| `POST` | `/api/sources/probe` | 排队探测指定数据源 |
+| `DELETE` | `/api/sources/probe` | 清空探测结果 |
+| `GET` | `/api/sources/local?id=<n>` | 读取某个本地粘贴源的内容 |
+| `POST` | `/api/sources/local?id=<n>` | 写入某个本地粘贴源的内容 |
+| `DELETE` | `/api/sources/local?id=<n>` | 清空某个本地粘贴源 |
+| `POST` | `/api/sources/local/ingest` | 把该粘贴源的内容重新走一遍解析并入节点表 |
+| `GET` | `/api/collect` | 下载器状态、解析计数、节点表规模 |
+| `GET` | `/api/nodes` | 节点表分页 |
+| `POST` | `/api/nodes` | 节点表操作（筛选、手动重检、清理等） |
+| `GET` | `/api/checks` | 调度状态、计数与最近检测历史 |
+| `POST` | `/api/checks/run` | 立即排队检测全部节点 |
+| `GET` | `/api/cloud` | 云端同步状态与统计 |
+| `POST` | `/api/cloud/sync` | 立即触发一次同步 |
+| `GET` | `/api/wifi/scan` | 扫描附近 2.4 GHz 热点 |
+
+> `id` 走查询串而不是路径段，是刻意的：早期版本用 `/api/sources/local/<id>` 需要通配路由，
+> 真机上被 IDF 的 URI 匹配器判成 404，导致粘贴功能整体不可用。精确 URI 不会被任何 IDF 版本误匹配。
+
+**注意**：运行中数据源表与配置表是只读的——避免在采集/检测跑到一半时换掉正在使用的表。
+需要修改请先在「概览」点停止。
 
 ---
 
-## 检测是怎么做的
+## 检测模型
 
 **分层，逐级加码；只有 L3 通过才进有效库。**
 
 ```text
 采集 ─→ 解析 ─→ 指纹去重 ─→ 待检测队列
                                  │
-                                 ├─ L1  DNS 解析 + TCP（UDP 用于 QUIC 类）
-                                 │      失败 → NETWORK_ERROR / DNS_ERROR
+                                 ├─ L1  DNS 解析 + TCP 连接（QUIC 类为 UDP）
+                                 │      失败 → NETWORK_ERROR
                                  ├─ L2  TLS 握手（带正确 SNI）+ 协议认证
-                                 │      失败 → TLS_ERROR / AUTH_FAILED / PROTOCOL_ERROR
-                                 └─ L3  经该代理真实请求 HTTPS 测试地址并校验响应
-                                        失败 → PROXY_ERROR / REMOTE_ERROR
+                                 │      失败 → TLS_ERROR / AUTH_FAILED
+                                 └─ L3  经该代理真实发一次请求并校验响应
+                                        失败 → REMOTE_ERROR / TIMEOUT 等
                                         通过 → VALID
 ```
 
 关键点：
 
-- **不是端口扫描**。L3 会真的建立代理隧道、发出 HTTP 请求、读回响应。
-- **`UNSUPPORTED ≠ INVALID`**。这台设备做不到的（REALITY、gRPC、XHTTP、KCP、QUIC）
-  标为不支持，不算节点失效，也不被删除。
-- **默认参数**：批次 100、并发 1、超时 12 s、失败复检 2 次、复检间隔 45 min，
-  全部可在后台调整。
-- **调度节拍**：采集与检测分离，检测器有独立任务循环，单个节点超时只影响自己。
-- **纯 C 核心**：判定逻辑在 `components/nodeinsp_core`，零 ESP-IDF 依赖，
-  能在 PC 上逐条断言（见[主机单元测试](#主机单元测试)）。
+- **不是端口扫描。** L3 会真的建立代理隧道（VLESS / VMess / Trojan / SS 各自的帧与认证）、
+  发出 HTTP/1.1 请求、读回状态行与响应头，并按判据校验结果。握手成功本身不算有效。
+- **默认目标是「204 + 空体」语义判据**：状态码必须是 204 且没有响应体。劫持式代理、
+  强制门户、只回一个 `200` 的错误页都过不了这一关。核心同时保留 nonce token 强判据接口，
+  用于需要「响应体必须是这一次请求的应答」的场合。
+- **`UNSUPPORTED ≠ INVALID`。** 本机做不到的模式（REALITY、gRPC、XHTTP、KCP、QUIC、
+  chacha20 系 SS、流加密 SS）标为不支持，不算节点失效，也不会被删除。
+- **设备侧的失败不算节点的错。** 设备自身断网 / 内存不足时，节点计数不动、状态不变，
+  绝不因为「设备掉线」把节点判死。
+- **TLS 证书状态是独立结论。** 握手完成但证书链不被信任，记 `TLS_ERROR` 状态但 `reach = TLS`——
+  它确实跑完了一次 TLS 会话，不能和「对端根本不是 TLS」混为一谈。
+- **分段计时。** 执行器分别记录首字节时间（TTFB）与总耗时，能区分「连不上」和「连上了很慢」。
+- **纯 C 核心。** 判定逻辑在 `components/nodeinsp_core`，零 ESP-IDF 依赖，能在 PC 上逐条断言；
+  设备层只做 I/O，然后把传输结果喂回核心。
 
-状态取值：`PENDING` `CHECKING` `VALID` `RETEST` `INVALID` `UNSUPPORTED`
-`CONFIG_ERROR` `NETWORK_ERROR` `AUTH_FAILED` `TIMEOUT` `TLS_ERROR` `REMOTE_ERROR`。
+### 状态取值
+
+| 状态 | 含义 |
+| --- | --- |
+| `PENDING` | 已入库，等待检测 |
+| `CHECKING` | 正在检测（生命周期状态，不落盘为结论） |
+| `VALID` | L3 通过 |
+| `RETEST` | 失败但未达阈值，等待复检 |
+| `INVALID` | 连续失败达阈值 |
+| `UNSUPPORTED` | 本机不支持该模式，不给结论 |
+| `CONFIG_ERROR` | 节点配置本身不可用 |
+| `NETWORK_ERROR` | DNS / 连接失败，或设备侧断网 |
+| `AUTH_FAILED` | 协议拒绝了凭据 |
+| `TIMEOUT` | 超时 |
+| `TLS_ERROR` | 握手失败，或证书链不被信任 |
+| `REMOTE_ERROR` | 隧道通了但请求没穿过去，或对端返回错误 |
+
+### 调度与默认参数
+
+| 参数 | 默认 | 可调范围 |
+| --- | --- | --- |
+| 每批节点数 | 100 | 50 – 500 |
+| 检测并发 | 1 | 1 – 2 |
+| 单节点超时 | 12 s | 3 – 30 s |
+| 失败复检间隔 | 45 min | 5 – 1440 min |
+| 连续失败阈值 | 3 | 判定核心固定 3 次 |
+| 上传批量 | 按配置 | 1 – 100 条 / 批 |
+
+采集与检测是分离的：检测器有独立任务循环，单个节点超时只影响它自己，不拖住整批。
 
 ---
 
@@ -183,122 +280,219 @@ GET  /api/cloud          POST /api/cloud/sync      POST /api/cloud/pull
 
 | 协议 | 解析 | 本机检测 | 说明 |
 | --- | --- | --- | --- |
-| **VLESS** | ✅ | ✅ TCP / TLS / WS / WS+TLS | UUID 认证、SNI、WS Path、真实 L3 访问 |
-| **Trojan** | ✅ | ✅ TLS | 密码认证、SNI、TCP 代理转发、区分密码错/TLS 错/超时 |
-| **VMess** | ✅ | ✅ AEAD / TCP / WS / TLS | AEAD 帧层自实现，含响应流校验 |
-| **Hysteria2** | ✅ | ⛔ 转云端 | QUIC 本机不做，标 `UNSUPPORTED`，结果由云端回填后写回本地 |
+| **VLESS** | ✅ | ✅ TCP / TLS / WS / WS+TLS | UUID 认证、SNI、WS Path / Host，走完整 L3 |
+| **Trojan** | ✅ | ✅ TLS | 密码认证、SNI、TCP 转发；区分密码错 / TLS 错 / 超时 |
+| **VMess** | ✅ | ✅ AEAD / TCP / WS / TLS | AEAD 帧层自实现，含响应流校验；仅 `alterId=0` |
+| **Shadowsocks** | ✅ | ✅ TCP（含 TLS 承载） | AEAD：`2022-blake3-aes-128/256-gcm`、`aes-128/256-gcm` |
+| **Hysteria2** | ✅ | ⛔ 本机不检测 | QUIC 栈未实现，一律标 `UNSUPPORTED`；解析信息仍保存 |
 
-被明确判为 `UNSUPPORTED`（不是失效）的模式：**REALITY**、**gRPC**、**XHTTP /
-SplitHTTP**、**KCP/mKCP**、任何 QUIC 传输。这些节点的解析信息仍会保存，
-只是本机不给结论。
+**明确判为 `UNSUPPORTED`（不是失效）的模式**：REALITY、gRPC、XHTTP / SplitHTTP、KCP / mKCP、
+任何 QUIC 传输、`chacha20-ietf-poly1305` / `xchacha20`、SS 的所有流加密（`rc4-md5`、`aes-*-cfb` 等，
+它们根本没有认证）、非 AEAD 的 VMess。
+
+这些节点的**解析信息仍会保存**，只是本机不给结论——你可以从「节点」页看到它们，
+并知道它们需要别的手段去验证。
+
+---
+
+## 数据源
+
+### 类型
+
+| 类型 | 用途 |
+| --- | --- |
+| `raw` | 直接给一个能取到订阅正文的 URL |
+| `repo` | GitHub 仓库 / Raw 链接（私有仓库可带 token） |
+| `api` | 走接口返回订阅内容 |
+| `http` | 通用 HTTP 源 |
+| `local` | **不联网**：把节点文本直接贴在后台，作为一个源参与解析 |
+
+### 正文格式（自动识别，也可显式指定）
+
+| 格式 | 识别方式 |
+| --- | --- |
+| `TXT` / `LIST` | 一行一个节点 URI；以 `#` 开头的配置行被忽略；代码围栏内的内容照常解析 |
+| `BASE64` | 整个正文是 TXT 正文的 base64（容忍空白与缺失填充） |
+| `JSON` | URI 数组、`{"nodes":[...]}`、或 Clash 风格的 `{"outbounds":[{...}]}` |
+| `YAML` | `proxies:` / `proxy:` 列表，或裸列表，每项以 `-` 起始 |
+
+单行解析失败不会中断整个源：坏行计入 `ignored`，其余照常入库。JSON / YAML 的正文有独立上限，
+命中上限会被记录（`body_capped`），不会静默截断成假结果。
+
+### 探测与增量
+
+- 每个远端源可单独「检测」，结论为 `OK` / `EMPTY` / `HTTP_ERROR` / `NETWORK` / `TLS` / `SKIPPED`，
+  `SKIPPED` 表示该源是本地或已禁用、本来就不该发请求。
+- 抓取用 ETag / Last-Modified / 内容哈希判断是否变化；单源失败只影响该源。
+- 最多 16 个数据源，按优先级顺序拉取。
+
+---
+
+## 存储与分区
+
+Flash 布局见 [`firmware/partitions.csv`](firmware/partitions.csv)：
+
+| 分区 | 偏移 | 大小 | 用途 |
+| --- | --- | --- | --- |
+| `nvs` | 0x9000 | 24 KB | Wi-Fi、后台密码、数据源表、协议开关、云端设置 |
+| `otadata` | 0xF000 | 8 KB | OTA 选择器 |
+| `phy_init` | 0x11000 | 4 KB | RF 校准 |
+| `ota_0` | 0x20000 | 3.5 MB | 应用槽 A（固件 + 内嵌前端） |
+| `ota_1` | 0x3A0000 | 3.5 MB | 应用槽 B |
+| `storage` | 0x720000 | 8.81 MB | LittleFS：节点表、检测历史、同步队列 |
+
+`storage` 里放的是「能被重建、但重建很贵」的东西：节点原始 URI、每个节点的统计记录
+（首次/最近出现、最近检测、成功与连续失败次数、延迟、状态、来源）、检测历史环、
+抓取断点与待上传队列。整片重烧会清掉它们。
+
+NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密会让 IDF 的
+`nvs_sec_provider.c` 直接编译失败（`HMAC_EFUSE_KEY_ID out of range`）。
 
 ---
 
 ## 云端同步（可选）
 
-不配也能完整使用。配上之后，设备经 HTTPS 与你的服务端交互，统一前缀
-`/api/v1/device`：
+不配也能完整使用。配上之后，设备经 HTTPS 向你的服务端**单向写入**，统一前缀 `/api/v1/device`：
 
-| 接口 | 用途 |
-| --- | --- |
-| `GET config` | 拉系统配置、数据源表、待执行任务 |
-| `POST nodes` | 上传节点统计（按 `(device, seq)` 幂等） |
-| `POST checks` | 上传检测结果（幂等） |
-| `POST heartbeat` | 上报运行状态 |
-| `GET checks` | 拉云端检测结果（Hysteria2 等 QUIC 节点），合并进本地表 |
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `POST` | `nodes` | 上传节点最新状态（每节点一行，按 `(device, seq)` 幂等覆盖） |
+| `POST` | `checks` | 上传检测记录（历史追加，幂等） |
+| `POST` | `heartbeat` | 上报运行状态与节点计数 |
 
-约定：`Authorization: Bearer <token>`，服务端只存 `sha256(token)`；请求体上限
-64 KB、单批上限 100 条；`2xx` 成功、`408/429/5xx`/断网指数退避重试（15 s 起，
-上限 900 s，最多 5 次）、其余 `4xx` 永久丢弃，避免毒化行堵住队列。
+**同步是单向的，设备不拉取任何东西。** 配置与数据源表只由设备自己的 Web 后台持有，
+云端无法静默改写它们，设备发出的每个请求都由运维者在后台配置。核心层保留了合并
+`via=cloud` 结果的解析接口，但当前设备层没有拉取链路——这是刻意的边界，详见
+[`docs/api/CLOUD_API.md`](docs/api/CLOUD_API.md)。
 
-仓库里带了一套可直接部署的参考后端：**Cloudflare Workers + D1**，零依赖无框架。
+约定：
+
+- `Authorization: Bearer <token>`，服务端只存 `sha256(token)`，不存明文；
+- 请求体上限 64 KB、单批上限 100 条；
+- `2xx` 成功；`408 / 429 / 5xx` 与断网按指数退避重试（15 s 起，上限 900 s，最多 5 次）；
+- 其余 `4xx` 永久丢弃——坏行不能把队列堵死；
+- 未授权的调用者拿不到任何细节（不区分「令牌错」与「设备未启用」）。
+
+### 部署参考后端（Cloudflare Workers + D1）
+
+仓库带了一套零依赖、无框架的参考实现：
 
 ```sh
 cd cloud/worker
 npm install
-npx wrangler d1 create nodeinspector         # 把 database_id 填进 wrangler.toml
+npx wrangler d1 create nodeinspector      # 把 database_id 填进 wrangler.toml
 npx wrangler d1 execute nodeinspector --file=../schema.sql --remote
 npx wrangler deploy
 ```
 
-然后在「配置」页填 `api_base_url` 与 `api_token`。完整契约见
-[`docs/api/CLOUD_API.md`](docs/api/CLOUD_API.md)，部署步骤与令牌登记见
-[`docs/cloud/DEPLOY.md`](docs/cloud/DEPLOY.md)。**固件只认 HTTP 契约**，
-换 Supabase / 自建服务同样可用。
+然后在设备「配置」页填 `api_base_url` 与 `api_token`。设备令牌登记见
+[`cloud/worker/scripts/enroll.sh`](cloud/worker/scripts/enroll.sh)。
+
+**固件只认 HTTP 契约**：换 Supabase、自建服务、任何能实现上表的东西都可以，
+不要求 Cloudflare。完整契约见 [`docs/api/CLOUD_API.md`](docs/api/CLOUD_API.md)，
+部署与排障见 [`docs/cloud/DEPLOY.md`](docs/cloud/DEPLOY.md)。
 
 ---
 
 ## 从源码构建
 
-### 方式一：GitHub Actions（推荐，不用装工具链）
+### 方式一：GitHub Actions（推荐，本机不用装工具链）
 
-在 Actions 页面选「固件构建与发布」→ **Run workflow**，**不需要填版本号**：
-版本号自动取 **`v1.0-<7 位提交短 SHA>`**（如 `v1.0-0754e1c`），同时作为
-Release tag 与固件内的版本号（真机 `/api/version` 可见）。同一提交重复构建会
-覆盖同名 Release，不同提交各留一个，历史全部保留。
+Actions 页面 → **固件构建与发布** → **Run workflow**，**不需要填版本号**。
 
-构建只手动触发：push / PR / 打 tag 都不会自动跑固件构建，避免未经确认就发出固件。
+版本号自动取 **`v1.0-<7 位提交短 SHA>`**（如 `v1.0-0754e1c`），同时作为 Release tag、
+Release 标题与固件内的版本标识（真机 `GET /api/version` 可直接看到）。同一提交重复构建会覆盖
+同名 Release，不同提交各留一个，历史全部保留。
 
-产物说明：
+构建**只手动触发**：push / PR / 打 tag 都不会自动跑固件构建——未经确认不应该发出固件。
+
+流水线先跑主机单元测试（纯 C 核心，编译快、失败原因精确），通过后才进入固件构建，
+避免逻辑回归被编译产物掩盖。
+
+产物：
 
 | 文件 | 用途 |
 | --- | --- |
-| `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：0x0 起、填满 16 MB 的合并镜像 |
-| `nodeinspector-ota.bin` | 仅应用分区，为后续 Web OTA 在线升级预留（当前固件还没有上传接口） |
+| `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：`0x0` 起、按 16 MB 填满的合并镜像 |
+| `nodeinspector-ota.bin` | 仅应用分区，为后续 Web OTA 预留（当前固件还没有上传接口） |
 | `nodeinspector.elf` / `nodeinspector.map` | 崩溃 backtrace 地址反解 |
 | `build-info.txt` | 版本、提交、IDF 版本、构建序号 |
 
-不再产出分片 `bootloader.bin` 等单体 bin 与 `flasher_args.json`：内容已全部
-包含在 factory 镜像里。
+不再产出分片 `bootloader.bin` 等单体 bin 与 `flasher_args.json`：内容已全部包含在 factory 镜像里。
 
 ### 方式二：本地 ESP-IDF
 
-需要 **ESP-IDF v5.5.x**（LTS）。
+需要 **ESP-IDF v5.5.x**（LTS，CI 默认容器 `v5.5.1`）。
 
 ```sh
 cd firmware
-rm -f sdkconfig sdkconfig.old      # 从 sdkconfig.defaults 重新生成
+rm -f sdkconfig sdkconfig.old        # 从 sdkconfig.defaults 重新生成
 idf.py set-target esp32s3
-# 版本号与 CI 规则一致：v1.0-<7 位短 SHA>；不传时会落到默认值 "1"。
+# 版本号与 CI 规则一致：v1.0-<7 位短 SHA>；不传时落到默认值 "1"
 export NI_GIT_COMMIT="$(git rev-parse --short=7 HEAD)"
 idf.py -DPROJECT_VER="v1.0-$NI_GIT_COMMIT" build
 idf.py -p <PORT> flash monitor
 ```
 
-> 重烧 factory 合并镜像会覆盖 `nvs`（Wi-Fi 凭据、后台密码、数据源、云端设置）
-> 和 `storage`（节点表、检测历史、同步队列），等于恢复出厂。
+> 重烧 factory 合并镜像会覆盖 `nvs`（Wi-Fi、后台密码、数据源、云端设置）与
+> `storage`（节点表、检测历史、同步队列），等于恢复出厂。
 
-Flash 布局（`firmware/partitions.csv`）：
+### 关键 sdkconfig 选择（`firmware/sdkconfig.defaults`）
 
-| 分区 | 偏移 | 大小 | 用途 |
-| --- | --- | --- | --- |
-| `nvs` | 0x9000 | 24 KB | Wi-Fi、后台密码、数据源、协议开关、云端设置 |
-| `otadata` | 0xf000 | 8 KB | OTA 选择器 |
-| `phy_init` | 0x11000 | 4 KB | RF 校准 |
-| `ota_0` / `ota_1` | 0x20000 / 0x3a0000 | 各 3.5 MB | 双应用槽（固件 + 内嵌前端） |
-| `storage` | 0x720000 | 8.81 MB | LittleFS：节点表、检测历史、同步队列 |
+| 配置 | 值 | 原因 |
+| --- | --- | --- |
+| `CONFIG_ESPTOOLPY_FLASHSIZE_16MB` | 开 | 分区表按 16 MB 规划 |
+| `CONFIG_SPIRAM_MODE_OCT` | 开 | R8 是 Octal PSRAM，Quad 会识别不到 |
+| `CONFIG_SPIRAM_SPEED_120M` | 120 MHz | 订阅解析要跨 PSRAM 总线扫多 MB 正文 |
+| `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` | 开 | 检测队列与节点表暂存必须落在 PSRAM，否则链接时 `dram0_0_seg` 溢出 |
+| `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` | 4 KB | 网络栈与 TLS 缓冲不能跨 PSRAM 总线 |
+| `CONFIG_LWIP_MAX_SOCKETS` | 16 | 后台 + 下载器 + 检测器 + 云上传 + DNS 并发 |
+| `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240` | 240 | 显式固定，不依赖 Kconfig 默认值 |
+| `CONFIG_MBEDTLS_SSL_IN/OUT_CONTENT_LEN` | 16 KB | 与 `ni_tls.c` 的缓冲上限一致 |
+| `CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE` | 关 | 每个连接省下数 KB 内部 RAM |
+| `CONFIG_HEAP_POISONING_COMPREHENSIVE` | 开 | 临时：用于定位一次写悬垂指针的崩溃，问题确认后可关 |
 
 ---
 
 ## 主机单元测试
 
-纯 C 核心不依赖 ESP-IDF，任何 C11 编译器都能跑整套回归——这是本项目
-"检测判定必须能被证明"的落地方式。
+纯 C 核心不依赖 ESP-IDF，任何 C11 编译器都能跑整套回归。这是「检测判定必须能被证明」
+的落地方式：判定表、状态机、帧格式都在 PC 上逐条断言，而不是靠真机上看日志猜。
 
 ```sh
-sh tools/host_test.sh              # 自动找 cc / gcc / clang
-CC=/path/to/gcc sh tools/host_test.sh
+sh tools/host_test.sh                 # 自动找 cc / gcc / clang
+CC=/path/to/gcc sh tools/host_test.sh # 指定编译器
 ```
 
-- 编译选项：`-std=c11 -O1 -Wall -Wextra -Werror`
+- 编译选项：`-std=c11 -O1 -g -Wall -Wextra -Werror`
 - 目标文件写入 `$TMPDIR`，不污染仓库
-- 当前结果：**17 个套件 / 1829 个断言 / 0 失败**（测试源文件 15 个，均由 `tools/host_test.sh` 逐个编译运行）
+- 当前结果：**17 个套件 / 0 失败**。其中 16 个套件报告运行时断言数，合计 **2096** 条；
+  `test_ss` 使用独立断言宏，只报告 `ok` 与失败数，不计入该合计
 
-覆盖：JSON 解析、订阅解析（TXT/Base64/JSON/YAML）、节点模型与指纹、状态机、
-调度、缓存、检测判定、L3、VLESS 帧、Trojan 帧、VMess AEAD 帧、云端契约、
-以及 `tests/corpus/` 下的真实订阅语料对照。
+| 套件 | 断言 | 覆盖 |
+| --- | ---: | --- |
+| `test_cloud` | 500 | 云端契约、幂等、退避、毒行丢弃 |
+| `test_l3` | 270 | L3 判据：204 空体、非 204、token、截断与溢出 |
+| `test_trojan` | 191 | Trojan 帧与认证 |
+| `test_vmess` | 136 | VMess AEAD 帧、响应流校验 |
+| `test_check` | 129 | 结果映射、reach、node-fault 判定、复检与阈值 |
+| `test_subparse` | 126 | TXT / Base64 / JSON / YAML 解析 |
+| `test_cache` | 116 | 节点/统计/断点的编码与解码 |
+| `test_corpus` | 109 | `tests/corpus/` 真实语料对照 |
+| `test_node` | 103 | URI 解析、指纹、UUID、base64 |
+| `test_ss` | — | Shadowsocks AEAD 请求封装（自带断言宏，运行只报 ok） |
+| `test_state_machine` | 90 | 采集/检测状态机 |
+| `test_vless` | 79 | VLESS 帧与 WS 封装 |
+| `test_fetch` | 73 | 增量抓取判定（ETag / 时间 / 哈希） |
+| `test_sched` | 62 | 调度、批次、复检排序 |
+| `test_collect` | 47 | 采集计数与限额 |
+| `test_probe` | 36 | 数据源探测分类 |
+| `test_json` | 29 | 最小 JSON 解析器 |
 
-逐阶段记录见 [`docs/testing/`](docs/testing/)。
+语料对照当前结果：`30 entries / 30 candidates / 30 ignored / ok=9 unsup=8 cfg_err=8 not_target=5`。
+
+逐阶段记录见 [`docs/testing/`](docs/testing/)，一次完整的真机接口核查见
+[`docs/testing/full-api-report.md`](docs/testing/full-api-report.md)。
 
 ---
 
@@ -306,36 +500,42 @@ CC=/path/to/gcc sh tools/host_test.sh
 
 ```text
 firmware/
-├── CMakeLists.txt              # ESP-IDF 工程入口
-├── partitions.csv              # 16 MB 分区表（双 OTA + 8 MB LittleFS）
-├── sdkconfig.defaults          # R8N16 默认配置（Octal PSRAM、16 MB flash）
-├── components/nodeinsp_core/   # ★ 纯 C 核心：零 IDF 依赖，可主机测试
-│   ├── include/nodeinsp/       #   json / subparse / node / check / l3 / sched
-│   │                           #   vless / trojan / vmess / cloud / cache ...
+├── CMakeLists.txt                  # ESP-IDF 工程入口
+├── partitions.csv                  # 16 MB 分区表（双 OTA + 8.81 MB LittleFS）
+├── sdkconfig.defaults              # R8N16 默认配置（Octal PSRAM、16 MB flash）
+├── components/nodeinsp_core/       # ★ 纯 C 核心：零 IDF 依赖，可主机测试
+│   ├── include/nodeinsp/           #   json subparse node check l3 sched fetch
+│   │                               #   vless trojan vmess ss collect cache
+│   │                               #   probe cloud state_machine
 │   ├── src/
-│   └── test/                   #   15 个主机测试套件
-└── main/                       # 设备层：Wi-Fi、TLS、HTTP、存储、Web、云端、检测器
+│   └── test/                       #   17 个主机测试套件
+└── main/                           # 设备层（C/C++）：只做 I/O 与调度
     ├── app_main.c
     ├── ni_wifi.cpp  ni_tls.c  ni_http_client.cpp  ni_fetch.c
-    ├── ni_store.cpp  ni_config.c  ni_state.c
-    ├── ni_collector.c  ni_checker.c  ni_checker_exec.c  ni_cloud.c
-    └── ni_web.cpp              # 内置 SPA + JSON API
+    ├── ni_store.cpp  ni_config.c  ni_state.c  ni_hwinfo.c  ni_diag.c
+    ├── ni_collector.c  ni_checker.c  ni_checker_exec.c
+    ├── ni_probe.c  ni_sources_api.c  ni_cloud.c
+    └── ni_web.cpp                  # 内置 SPA + JSON API
 cloud/
-├── worker/src/index.js         # 参考后端（Cloudflare Workers + D1）
+├── worker/src/index.js             # 参考后端（Cloudflare Workers + D1，零依赖）
 ├── worker/wrangler.toml
-├── worker/scripts/enroll.sh    # 设备令牌登记
-└── schema.sql                  # 建表 + 协议初始行
-tests/corpus/                   # 真实订阅语料与期望结果
-tools/host_test.sh              # 主机测试入口
+├── worker/scripts/enroll.sh        # 设备令牌登记
+├── worker/package.json
+└── schema.sql                      # 建表 + 协议初始行
+tests/corpus/                       # 真实订阅语料与期望结果对照
+tools/host_test.sh                  # 主机测试入口
 docs/
-├── requirements/               # PRD 归档 + 决策记录（差异以此为准）
-├── architecture/               # 设计与可行性
-├── hardware/                   # 板子与分区
-├── api/                        # 云端 API 契约
-├── cloud/                      # 后端部署
-└── testing/                    # 各阶段测试记录 + CI 构建/烧录说明
-.github/workflows/firmware.yml  # 主机测试 + 固件构建 + Release
+├── requirements/                   # PRD 归档 + 决策记录（差异以此为准）
+├── architecture/                   # 总体设计与可行性
+├── hardware/                       # 板子、分区、首次上电
+├── api/                            # 云端 API 契约
+├── cloud/                          # 后端部署
+└── testing/                        # 各阶段测试记录 + CI 构建/烧录说明
+.github/workflows/firmware.yml      # 主机测试 + 固件构建 + Release
 ```
+
+**分层原则**：`nodeinsp_core` 里不出现任何 `esp_*` 符号；`main/` 里不出现判定规则。
+判定改了，主机测试必须跟着改；传输改了，判定不该动。这条边界是这套代码能被验证的前提。
 
 ---
 
@@ -346,25 +546,64 @@ docs/
 | [`docs/requirements/PRD.md`](docs/requirements/PRD.md) | 需求原文归档（开发依据） |
 | [`docs/requirements/DECISIONS.md`](docs/requirements/DECISIONS.md) | **与 PRD 的差异及确认来源**，冲突时以此为准 |
 | [`docs/architecture/DESIGN.md`](docs/architecture/DESIGN.md) | 总体架构、状态机、数据流、存储、安全 |
-| [`docs/architecture/FEASIBILITY.md`](docs/architecture/FEASIBILITY.md) | 可行性分析 |
+| [`docs/architecture/FEASIBILITY.md`](docs/architecture/FEASIBILITY.md) | 可行性分析与技术选型 |
 | [`docs/hardware/BOARD.md`](docs/hardware/BOARD.md) | 开发板规格、分区、首次上电 |
-| [`docs/api/CLOUD_API.md`](docs/api/CLOUD_API.md) | 云端 API 契约（含设备侧合并规则） |
+| [`docs/api/CLOUD_API.md`](docs/api/CLOUD_API.md) | 云端 API 契约（含设备侧合并与幂等规则） |
 | [`docs/cloud/DEPLOY.md`](docs/cloud/DEPLOY.md) | Workers + D1 部署、令牌登记 |
 | [`docs/testing/gha-build.md`](docs/testing/gha-build.md) | CI 构建、烧录、常见失败排查 |
+| [`docs/testing/full-api-report.md`](docs/testing/full-api-report.md) | 真机 17 条路由实测与缺陷修复记录 |
 | [`docs/testing/phase-*.md`](docs/testing/) | 各阶段测试记录与真机验证项 |
 
 ---
 
 ## 已知限制
 
-- **只支持 2.4 GHz Wi-Fi**。
-- **QUIC 未在本机实现**：Hysteria2 等只能标 `UNSUPPORTED` 走云端检测；
-  不配云端时这类节点永远没有结论（这是设计选择，不是 bug）。
-- **REALITY / gRPC / XHTTP / KCP 不检测**：解析会保留，检测标 `UNSUPPORTED`。
-- **无 OTA 网页升级**，只能 USB 重烧；双 OTA 槽已预留。
-- **节点证书默认不校验**（按 SNI 正确握手即可），可切严格模式。
-- **真机端到端验收依赖真实活跃节点与联网环境**：离线环境只能证明机制正确，
-  不能证明节点有效。真机检查清单见 [`docs/testing/phase-5-tests.md`](docs/testing/phase-5-tests.md)。
+- **只支持 2.4 GHz Wi-Fi**（硬件限制）。
+- **QUIC 未在本机实现**：Hysteria2 等一律标 `UNSUPPORTED`。固件是单向上报，没有云端拉取
+  链路，所以这类节点在本机上不会出现 `VALID`——这是设计选择，不是 bug。
+- **REALITY / gRPC / XHTTP / KCP / chacha20 系 SS 不检测**：解析保留，检测标 `UNSUPPORTED`。
+- **无 Web OTA 升级**：只能 USB 重烧；双 OTA 槽已预留。
+- **节点证书默认不校验**：按 SNI 正确握手即可，证书状态单独记录，可切严格模式。
+- **L3 的请求是 HTTP over tunnel**，不是 HTTPS-over-CONNECT。这样同一条判据能覆盖 TCP / TLS / WS
+  全部分支，且不需要在一次检测预算里再套一层握手。隧道本身若带 TLS，流量仍在该层内加密。
+- **真机端到端验收依赖真实活跃节点与联网环境**：离线环境只能证明「机制正确」，
+  不能证明「节点有效」。真机检查清单见 [`docs/testing/phase-5-tests.md`](docs/testing/phase-5-tests.md)。
+- **检测并发最大 2**：受内存与射频时间片限制，不是可任意调大的参数。
+
+---
+
+## 故障排查
+
+| 现象 | 先看什么 |
+| --- | --- |
+| 烧完连不上热点 | 是否按 RST 启动；串口是否有启动日志；板子是否 R8N16（Quad PSRAM 会认不到） |
+| 分不清跑的是不是新固件 | `curl http://<IP>/api/version`，对比提交号与编译时间 |
+| 配网后找不到设备 | 路由器 DHCP 列表按 MAC 找；串口日志里有 IP |
+| 数据源一直抓不到 | 「数据源」页点该行「检测」，看是 `NETWORK` / `TLS` 还是 `HTTP_ERROR` |
+| 节点全是 `UNSUPPORTED` | 该订阅多为 REALITY / gRPC / QUIC / chacha20 节点，本机按设计不给结论 |
+| Hysteria2 永远没结论 | 设计如此：QUIC 本机不检测，设备也没有云端结果拉取链路 |
+| 节点全是 `TIMEOUT` | 先确认设备自己能上网，再看 L3 目标是否可达 |
+| 后台某页 404 或空 | 运行中数据源/配置为只读，先停止 |
+| CI 构建失败 | [`docs/testing/gha-build.md`](docs/testing/gha-build.md) |
+| 崩溃需要反解地址 | 用同一版本的 `nodeinspector.elf` / `.map` |
+
+---
+
+## 安全说明
+
+这套固件处理的是节点凭据，因此边界要说清楚：
+
+- **配网热点是开放的、无密码**，仅在未配置 Wi-Fi 时存在，配网成功即关闭。首次配网请在可信环境完成。
+- **管理后台只有密码，没有 HTTPS**（明文 HTTP + 会话 Cookie），默认只应在内网使用；
+  不要把管理端口映射到公网。
+- **`nvs` 不加密**：Wi-Fi 密码、后台密码、云端令牌以明文形式存放于 Flash。能物理接触设备的人
+  可以读出它们。这是当前布局的取舍，不是疏忽。
+- **日志与失败原因里不写凭据**：`reason` 字段是日志安全的短字符串，节点 URI 的敏感部分不进日志；
+  云端参考实现也不把 token 或请求体写进日志。
+- **服务端只存 `sha256(token)`**：数据库泄露不等于设备令牌泄露。
+- **节点证书默认不校验**：这是被测节点的属性，不代表对你的云端 API 的连接也不校验——
+  出站 API / 传输 TLS 始终校验。
+- **仓库与文档中不含真实节点凭据**：`tests/corpus/` 里是脱敏语料。
 
 ---
 
@@ -375,12 +614,15 @@ docs/
 
 | # | 调整 |
 | --- | --- |
-| D1 | 管理后台从"云端 Web 后台"改为**设备本地 Web 后台**（访问设备 IP） |
+| D1 | 管理后台从「云端 Web 后台」改为**设备本地 Web 后台**（访问设备 IP） |
 | D2 | 云端只交付 **API 契约 + 建表 SQL + Workers/D1 参考实现**，不做独立图形后台 |
 | D4 | 节点 TLS 证书**默认不校验**，证书状态单独记录，可切严格 |
 | D5 | **纯 C 核心 + ESP-IDF 设备层**两层结构，核心可主机测试 |
-| D7 | Hysteria2 的 QUIC 评估后不本机实现，改标 `UNSUPPORTED` 转云端 |
+| D7 | Hysteria2 的 QUIC 评估后不本机实现，改标 `UNSUPPORTED`，本机不给结论 |
 | D8 | 增加阶段 5.5 端到端验证与质量闸门 |
+| D9 | 不强制安装 ESP-IDF / 主机编译器；构建与测试在需要时自行执行 |
+| D10 | 设备层 `main/` 改为 C/C++，`nodeinsp_core` 保留纯 C 由 C++ 调用 |
+| D11 | 固件自报构建身份（启动首行 + 免登录 `GET /api/version`），用于区分「旧 bin 重烧」与「新代码真有问题」 |
 
 完整表格（含用户确认来源）见该文件。
 
@@ -388,5 +630,5 @@ docs/
 
 ## 许可证
 
-本仓库尚未附带 LICENSE 文件。在它被添加之前，默认保留所有权利；
+本仓库尚未附带 `LICENSE` 文件。在它被添加之前，默认保留所有权利；
 如需开源复用，请先补一个许可证（如 MIT / Apache-2.0）。
