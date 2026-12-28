@@ -195,7 +195,9 @@ const char *ni_transport_name(ni_transport_t t)
     case NI_TRANSPORT_KCP: return "kcp";
     case NI_TRANSPORT_HTTP_UPGRADE: return "httpupgrade";
     case NI_TRANSPORT_QUIC: return "quic";
-    default: return "tcp";
+    case NI_TRANSPORT_NONE: return "tcp";
+    case NI_TRANSPORT_UNKNOWN:
+    default: return "unknown";
     }
 }
 
@@ -204,7 +206,9 @@ const char *ni_security_name(ni_security_t s)
     switch (s) {
     case NI_SECURITY_TLS: return "tls";
     case NI_SECURITY_REALITY: return "reality";
-    default: return "none";
+    case NI_SECURITY_NONE: return "none";
+    case NI_SECURITY_UNKNOWN:
+    default: return "unknown";
     }
 }
 
@@ -461,23 +465,36 @@ static bool parse_port(const uri_t *u, uint16_t def, uint16_t *out)
 /* transport / security                                                       */
 /* ------------------------------------------------------------------------- */
 
-static ni_transport_t parse_transport(const char *s)
+/* Compare a NUL-terminated field with a keyword, ASCII case-insensitively:
+ * publishers write "WS" and "Tcp" as often as "ws". */
+static bool ieq(const char *s, const char *kw)
 {
-    if (!strcmp(s, "ws")) return NI_TRANSPORT_WS;
-    if (!strcmp(s, "tcp") || !strcmp(s, "raw")) return NI_TRANSPORT_NONE;
-    if (!strcmp(s, "grpc") || !strcmp(s, "gun")) return NI_TRANSPORT_GRPC;
-    if (!strcmp(s, "xhttp") || !strcmp(s, "splithttp")) return NI_TRANSPORT_XHTTP;
-    if (!strcmp(s, "kcp") || !strcmp(s, "mkcp")) return NI_TRANSPORT_KCP;
-    if (!strcmp(s, "httpupgrade")) return NI_TRANSPORT_HTTP_UPGRADE;
-    if (!strcmp(s, "quic")) return NI_TRANSPORT_QUIC;
-    return NI_TRANSPORT_NONE;
+    return ieq_n(s, strlen(s), kw);
 }
 
+/* A transport name this build does not speak maps to NI_TRANSPORT_UNKNOWN and
+ * is classified UNSUPPORTED. Folding it into NONE (plain TCP) made a node the
+ * device cannot speak look checkable, and it was then checked as raw TCP. */
+static ni_transport_t parse_transport(const char *s)
+{
+    if (ieq(s, "ws")) return NI_TRANSPORT_WS;
+    if (ieq(s, "tcp") || ieq(s, "raw")) return NI_TRANSPORT_NONE;
+    if (ieq(s, "grpc") || ieq(s, "gun")) return NI_TRANSPORT_GRPC;
+    if (ieq(s, "xhttp") || ieq(s, "splithttp")) return NI_TRANSPORT_XHTTP;
+    if (ieq(s, "kcp") || ieq(s, "mkcp")) return NI_TRANSPORT_KCP;
+    if (ieq(s, "httpupgrade")) return NI_TRANSPORT_HTTP_UPGRADE;
+    if (ieq(s, "quic")) return NI_TRANSPORT_QUIC;
+    return NI_TRANSPORT_UNKNOWN;
+}
+
+/* Same rule for the security layer: an unreadable value is UNKNOWN, never a
+ * silent downgrade to NONE (which would check a wrapped node as plaintext). */
 static ni_security_t parse_security(const char *s)
 {
-    if (!strcmp(s, "tls")) return NI_SECURITY_TLS;
-    if (!strcmp(s, "reality")) return NI_SECURITY_REALITY;
-    return NI_SECURITY_NONE;
+    if (s[0] == '\0' || ieq(s, "none")) return NI_SECURITY_NONE;
+    if (ieq(s, "tls")) return NI_SECURITY_TLS;
+    if (ieq(s, "reality")) return NI_SECURITY_REALITY;
+    return NI_SECURITY_UNKNOWN;
 }
 
 /* Default port, resolved by protocol. */
@@ -512,6 +529,13 @@ static ni_node_status_t classify(ni_node_t *n)
         set_reason(n, "reality");
         return n->status;
     }
+    if (n->security == NI_SECURITY_UNKNOWN) {
+        /* A layer we cannot name is a layer we cannot speak: checking it as
+         * plaintext would report a false verdict. */
+        n->status = NI_NODE_UNSUPPORTED;
+        set_reason(n, "security unknown");
+        return n->status;
+    }
     if (n->transport == NI_TRANSPORT_GRPC || n->transport == NI_TRANSPORT_XHTTP ||
         n->transport == NI_TRANSPORT_KCP) {
         n->status = NI_NODE_UNSUPPORTED;
@@ -521,6 +545,11 @@ static ni_node_status_t classify(ni_node_t *n)
     if (n->transport == NI_TRANSPORT_QUIC) {
         n->status = NI_NODE_UNSUPPORTED;
         set_reason(n, "transport quic");
+        return n->status;
+    }
+    if (n->transport == NI_TRANSPORT_UNKNOWN) {
+        n->status = NI_NODE_UNSUPPORTED;
+        set_reason(n, "transport unknown");
         return n->status;
     }
     if (n->protocol == NI_PROTO_VLESS && n->vless_flow != 0) {
@@ -558,6 +587,13 @@ static ni_node_status_t classify(ni_node_t *n)
 
 static void finalize(ni_node_t *n)
 {
+    /* Hash every field that changes what goes on the wire, not only the
+     * identity subset the v1 layout used. Two nodes that differ just in SNI,
+     * Host, ALPN, certificate policy, flow or cipher connect differently, so
+     * sharing a fingerprint let one inherit the other's verdict (BUG-01).
+     * Adding fields changes the value versus a file written by an older build;
+     * the seen table then re-parses those nodes once, the intended cost. */
+    const uint8_t insecure = (uint8_t)(n->allow_insecure ? 1u : 0u);
     n->endpoint = ni_crc32(n->server, strlen(n->server));
     n->endpoint = ni_crc32(&n->port, sizeof(n->port)) ^ n->endpoint;
     uint32_t fp = ni_crc32(n->server, strlen(n->server));
@@ -567,6 +603,15 @@ static void finalize(ni_node_t *n)
     fp = ni_crc32(&n->port, sizeof(n->port)) ^ fp;
     fp = ni_crc32(n->credential, strlen(n->credential)) ^ fp;
     fp = ni_crc32(n->ws_path, strlen(n->ws_path)) ^ fp;
+    fp = ni_crc32(n->ws_host, strlen(n->ws_host)) ^ fp;
+    fp = ni_crc32(n->sni, strlen(n->sni)) ^ fp;
+    fp = ni_crc32(n->alpn, strlen(n->alpn)) ^ fp;
+    fp = ni_crc32(&insecure, sizeof(insecure)) ^ fp;
+    fp = ni_crc32(&n->vless_flow, sizeof(n->vless_flow)) ^ fp;
+    fp = ni_crc32(n->vless_encryption, strlen(n->vless_encryption)) ^ fp;
+    fp = ni_crc32(&n->alter_id, sizeof(n->alter_id)) ^ fp;
+    fp = ni_crc32(&n->vmess_cipher, sizeof(n->vmess_cipher)) ^ fp;
+    fp = ni_crc32(n->ss_method, strlen(n->ss_method)) ^ fp;
     n->fingerprint = fp ? fp : 1u;
 }
 
@@ -627,12 +672,6 @@ static ni_node_status_t parse_vless_like(const char *line, size_t len, ni_node_t
     }
     n->security = parse_security(sec);
     n->transport = type[0] ? parse_transport(type) : NI_TRANSPORT_NONE;
-    if (type[0] && n->transport == NI_TRANSPORT_NONE && strcmp(type, "tcp") != 0 &&
-        strcmp(type, "raw") != 0) {
-        n->status = NI_NODE_UNSUPPORTED;
-        set_reason(n, "unknown transport");
-        return n->status;
-    }
     q_str(&u, "sni", n->sni, sizeof(n->sni));
     if (n->sni[0] == '\0') {
         q_str(&u, "serverName", n->sni, sizeof(n->sni));
@@ -749,15 +788,14 @@ ni_node_status_t ni_node_parse_vmess(const char *b64, size_t b64_len, ni_node_t 
     n->alter_id = aid < 0 ? 0 : aid > 65535 ? 65535 : (uint16_t)aid;
     set_cstr(n->vmess_security, sizeof(n->vmess_security), vals[10]);
 
+    /* `net` empty means plain TCP; every other value goes through the same
+     * case-insensitive table the URI parser uses, so "WS"/"Tcp" are accepted
+     * and an unknown name becomes NI_TRANSPORT_UNKNOWN (UNSUPPORTED), not TCP. */
     const char *net = vals[5];
-    if (net[0] == '\0' || strcmp(net, "tcp") == 0) {
-        n->transport = NI_TRANSPORT_NONE;
-    } else {
-        n->transport = parse_transport(net);
-    }
-    const char *tls = vals[8];
-    n->security = (tls[0] != '\0' && strcmp(tls, "none") != 0) ? NI_SECURITY_TLS
-                                                               : NI_SECURITY_NONE;
+    n->transport = net[0] == '\0' ? NI_TRANSPORT_NONE : parse_transport(net);
+    /* VMess `tls` is "", "tls" or "none"; an unknown value is a wrapper this
+     * build does not speak and must not be read as a plaintext node. */
+    n->security = parse_security(vals[8]);
     set_cstr(n->sni, sizeof(n->sni), vals[9]);
     if (n->transport == NI_TRANSPORT_WS) {
         set_cstr(n->ws_path, sizeof(n->ws_path), vals[6]);

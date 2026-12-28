@@ -78,6 +78,9 @@ pub enum Transport {
     Kcp = 4,
     HttpUpgrade = 5,
     Quic = 6,
+    /// A transport name this build does not speak. Never parsed as TCP: it is
+    /// classified UNSUPPORTED so an unsupported node is never "checked" as one.
+    Unknown = 7,
 }
 
 impl Transport {
@@ -90,19 +93,33 @@ impl Transport {
             Transport::HttpUpgrade => "httpupgrade",
             Transport::Quic => "quic",
             Transport::Tcp => "tcp",
+            Transport::Unknown => "unknown",
         }
     }
 
+    /// Map a publisher's `type`/`net` value to a transport. Unknown names map
+    /// to `Unknown`, never silently to TCP: a node whose transport we cannot
+    /// speak must be classified UNSUPPORTED, not checked as a plain TCP node.
+    /// Comparison is ASCII case-insensitive so `WS`, `Tcp` etc. are accepted.
     fn parse(s: &str) -> Transport {
-        match s {
-            "ws" => Transport::Ws,
-            "tcp" | "raw" => Transport::Tcp,
-            "grpc" | "gun" => Transport::Grpc,
-            "xhttp" | "splithttp" => Transport::Xhttp,
-            "kcp" | "mkcp" => Transport::Kcp,
-            "httpupgrade" => Transport::HttpUpgrade,
-            "quic" => Transport::Quic,
-            _ => Transport::Tcp,
+        if eq_ascii_ci(s.as_bytes(), b"ws") {
+            Transport::Ws
+        } else if eq_ascii_ci(s.as_bytes(), b"tcp") || eq_ascii_ci(s.as_bytes(), b"raw") {
+            Transport::Tcp
+        } else if eq_ascii_ci(s.as_bytes(), b"grpc") || eq_ascii_ci(s.as_bytes(), b"gun") {
+            Transport::Grpc
+        } else if eq_ascii_ci(s.as_bytes(), b"xhttp")
+            || eq_ascii_ci(s.as_bytes(), b"splithttp")
+        {
+            Transport::Xhttp
+        } else if eq_ascii_ci(s.as_bytes(), b"kcp") || eq_ascii_ci(s.as_bytes(), b"mkcp") {
+            Transport::Kcp
+        } else if eq_ascii_ci(s.as_bytes(), b"httpupgrade") {
+            Transport::HttpUpgrade
+        } else if eq_ascii_ci(s.as_bytes(), b"quic") {
+            Transport::Quic
+        } else {
+            Transport::Unknown
         }
     }
 }
@@ -115,6 +132,10 @@ pub enum Security {
     None = 0,
     Tls = 1,
     Reality = 2,
+    /// A `security=` value this build does not understand (e.g. a future
+    /// wrapper). Never silently downgraded to `None`: an unknown layer means we
+    /// cannot check the node, so it is classified UNSUPPORTED.
+    Unknown = 3,
 }
 
 impl Security {
@@ -123,14 +144,19 @@ impl Security {
             Security::Tls => "tls",
             Security::Reality => "reality",
             Security::None => "none",
+            Security::Unknown => "unknown",
         }
     }
 
     fn parse(s: &str) -> Security {
-        match s {
-            "tls" => Security::Tls,
-            "reality" => Security::Reality,
-            _ => Security::None,
+        if eq_ascii_ci(s.as_bytes(), b"tls") {
+            Security::Tls
+        } else if eq_ascii_ci(s.as_bytes(), b"reality") {
+            Security::Reality
+        } else if eq_ascii_ci(s.as_bytes(), b"none") || s.is_empty() {
+            Security::None
+        } else {
+            Security::Unknown
         }
     }
 }
@@ -196,6 +222,7 @@ impl Credential {
 
 /// VLESS `flow`. Only `None` is checkable on device; Vision needs XTLS.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
 pub enum VlessFlow {
     #[default]
     None,
@@ -359,9 +386,34 @@ impl Node {
         Self { protocol, ..Self::default() }
     }
 
-    /// Stamp identity. The field order and the crc32 combination are exactly
-    /// the v1 layout, so fingerprints written by an older device keep matching
-    /// after the upgrade (the seen-table would otherwise re-ingest everything).
+    /// Contribution of the protocol-specific parameters to the fingerprint.
+    /// `flow`, VMess `alter_id`/cipher, Hysteria2 `obfs` and the SS method all
+    /// change what goes on the wire, so two nodes that differ only here are
+    /// different nodes and must not share a verdict.
+    fn params_tag(&self) -> u32 {
+        match self.params {
+            ProtocolParams::None => 0,
+            ProtocolParams::Vless { flow, encryption } => {
+                crc32(encryption.as_bytes()) ^ crc32(&[flow as u8])
+            }
+            ProtocolParams::Vmess { alter_id, cipher, .. } => {
+                crc32(&alter_id.to_le_bytes()) ^ crc32(&[cipher as u8])
+            }
+            ProtocolParams::Hysteria2 { obfs } => crc32(obfs.as_bytes()),
+            ProtocolParams::Shadowsocks { method } => crc32(&[method as u8]),
+        }
+    }
+
+    /// Stamp identity.
+    ///
+    /// Every field that changes what the device puts on the wire is hashed:
+    /// identity (protocol/transport/security/server/port/credential) *and*
+    /// behaviour (sni, WebSocket Host, ALPN, certificate policy, protocol
+    /// params). Hashing the v1 subset alone let two nodes that connect
+    /// differently share a fingerprint, so one inherited the other's verdict.
+    /// Adding fields changes values relative to files written by an older
+    /// build; the seen table only re-parses those nodes once, which is the
+    /// intended cost of correct identity.
     fn finalize(&mut self) {
         let port = self.port.to_le_bytes();
         self.endpoint = crc32(self.server.as_bytes()) ^ crc32(&port);
@@ -369,6 +421,11 @@ impl Node {
         let mut fp = crc32(self.server.as_bytes()) ^ crc32(&tag) ^ crc32(&port);
         fp ^= crc32(self.credential.text().as_bytes());
         fp ^= crc32(self.ws_path.as_bytes());
+        fp ^= crc32(self.ws_host.as_bytes());
+        fp ^= crc32(self.sni.as_bytes());
+        fp ^= crc32(self.alpn.as_bytes());
+        fp ^= crc32(&[u8::from(self.allow_insecure)]);
+        fp ^= self.params_tag();
         self.fingerprint = if fp != 0 { fp } else { 1 };
     }
 
@@ -639,11 +696,15 @@ fn classify(n: Node) -> Node {
     if n.security == Security::Reality {
         return n.reject(NodeStatus::Unsupported, "reality");
     }
+    if n.security == Security::Unknown {
+        return n.reject(NodeStatus::Unsupported, "security unknown");
+    }
     match n.transport {
         Transport::Grpc | Transport::Xhttp | Transport::Kcp => {
             return n.reject(NodeStatus::Unsupported, "transport")
         }
         Transport::Quic => return n.reject(NodeStatus::Unsupported, "transport quic"),
+        Transport::Unknown => return n.reject(NodeStatus::Unsupported, "transport unknown"),
         _ => {}
     }
     match n.params {
@@ -765,13 +826,6 @@ fn parse_vless_like(rest: &[u8], is_trojan: bool) -> Node {
     } else {
         Transport::parse(kind.as_str())
     };
-    if !kind.is_empty()
-        && n.transport == Transport::Tcp
-        && kind.as_str() != "tcp"
-        && kind.as_str() != "raw"
-    {
-        return n.reject(NodeStatus::Unsupported, "unknown transport");
-    }
 
     u.str_param("sni", &mut n.sni);
     if n.sni.is_empty() {
@@ -865,17 +919,11 @@ fn parse_vmess(payload: &[u8]) -> Node {
     let alter_id = v.get("aid").and_then(|x| x.as_i64()).unwrap_or(0).clamp(0, 65535) as u16;
 
     let net = v.get("net").and_then(|x| x.as_text()).unwrap_or("");
-    n.transport = if net.is_empty() || net == "tcp" {
-        Transport::Tcp
-    } else {
-        Transport::parse(net)
-    };
+    n.transport = if net.is_empty() { Transport::Tcp } else { Transport::parse(net) };
+    // `tls` is either empty, "tls" or "none"; anything else is a wrapper this
+    // build does not speak and must not be read as plain TCP.
     let tls = v.get("tls").and_then(|x| x.as_text()).unwrap_or("");
-    n.security = if !tls.is_empty() && tls != "none" {
-        Security::Tls
-    } else {
-        Security::None
-    };
+    n.security = Security::parse(tls);
     if let Some(sni) = v.get("sni").and_then(|x| x.as_text()) {
         n.sni.set(sni);
     }
@@ -1329,13 +1377,34 @@ mod tests {
     #[test]
     fn fingerprint_is_stable_and_identity_sensitive() {
         let a = alloc::format!("vless://{UUID}@h.example:443?security=tls");
-        let b = alloc::format!("vless://{UUID}@h.example:443?security=tls&sni=x");
         let fa = parse_line(a.as_bytes()).fingerprint;
-        let fb = parse_line(b.as_bytes()).fingerprint;
-        assert_eq!(fa, parse_line(a.as_bytes()).fingerprint);
-        assert_eq!(fa, fb, "sni is not part of the fingerprint");
+        assert_eq!(fa, parse_line(a.as_bytes()).fingerprint, "parsing twice must agree");
+        // Port, server and credential are identity.
         let other = alloc::format!("vless://{UUID}@h.example:8443?security=tls");
         assert_ne!(fa, parse_line(other.as_bytes()).fingerprint);
+        let other_host = alloc::format!("vless://{UUID}@g.example:443?security=tls");
+        assert_ne!(fa, parse_line(other_host.as_bytes()).fingerprint);
+        let other_uuid = b"vless://12345678-1234-1234-1234-1234567890ac@h.example:443?security=tls";
+        assert_ne!(fa, parse_line(other_uuid).fingerprint);
+    }
+
+    #[test]
+    fn fingerprint_covers_every_connection_parameter() {
+        // Two nodes that differ only in a field the device puts on the wire must
+        // not share a fingerprint: sharing one let a node inherit another's
+        // verdict (BUG-01).
+        let base = alloc::format!("vless://{UUID}@h.example:443?security=tls&type=ws&path=%2Fa");
+        let fp = |q: &str| {
+            let line = alloc::format!("vless://{UUID}@h.example:443?security=tls&type=ws&path=%2Fa{q}");
+            parse_line(line.as_bytes()).fingerprint
+        };
+        let fa = parse_line(base.as_bytes()).fingerprint;
+        for q in ["&sni=x", "&host=cdn", "&alpn=h2", "&allowInsecure=1"] {
+            assert_ne!(fa, fp(q), "{q} must change the fingerprint");
+        }
+        // A transport change is already covered by the tag byte.
+        let tcp = alloc::format!("vless://{UUID}@h.example:443?security=tls");
+        assert_ne!(fa, parse_line(tcp.as_bytes()).fingerprint);
     }
 
     #[test]

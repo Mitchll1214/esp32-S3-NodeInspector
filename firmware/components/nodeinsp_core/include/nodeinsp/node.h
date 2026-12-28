@@ -41,12 +41,18 @@ typedef enum {
     NI_TRANSPORT_KCP,
     NI_TRANSPORT_HTTP_UPGRADE,
     NI_TRANSPORT_QUIC,
+    /* A transport name this build does not speak. Never folded into NONE: a
+     * node we cannot speak must classify UNSUPPORTED, not be checked as TCP. */
+    NI_TRANSPORT_UNKNOWN,
 } ni_transport_t;
 
 typedef enum {
     NI_SECURITY_NONE = 0,
     NI_SECURITY_TLS,
     NI_SECURITY_REALITY,
+    /* A `security=` value this build does not understand. Never silently
+     * downgraded to NONE: an unknown layer means we cannot check the node. */
+    NI_SECURITY_UNKNOWN,
 } ni_security_t;
 
 /* Parse/classification status. Values are stable: the web UI and the sync

@@ -258,6 +258,83 @@ static void test_fingerprint_semantics(void)
     NI_CHECK(a.endpoint == b.endpoint);
 }
 
+static void test_fingerprint_covers_connection_parameters(void)
+{
+    /* Two nodes that differ only in a field the device puts on the wire must
+     * not share a fingerprint: sharing one let a node inherit another's
+     * verdict (BUG-01). */
+    ni_node_t base, other;
+    const char *uri = "vless://" UUID1 "@h.example:443?security=tls"
+                      "&type=ws&path=/a";
+    NI_CHECK(parse(uri, &base) == NI_NODE_OK);
+
+    const char *extra[] = {"&sni=s.example", "&host=cdn.example", "&alpn=h2",
+                           "&allowInsecure=1"};
+    for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++) {
+        char with[192];
+        snprintf(with, sizeof(with), "%s%s", uri, extra[i]);
+        NI_CHECK(parse(with, &other) == NI_NODE_OK);
+        NI_CHECK(base.fingerprint != other.fingerprint);
+        /* Same server and port: endpoint grouping is unchanged. */
+        NI_CHECK(base.endpoint == other.endpoint);
+    }
+}
+
+static void test_unknown_transport_and_security_are_unsupported(void)
+{
+    ni_node_t n;
+    /* A transport this build cannot speak is UNSUPPORTED, never checked as
+     * plain TCP: folding it into TCP let an h2 node be "checked" as TCP. */
+    NI_CHECK(parse("vless://" UUID1 "@h:443?security=tls&type=h2", &n) ==
+             NI_NODE_UNSUPPORTED);
+    NI_CHECK(n.transport == NI_TRANSPORT_UNKNOWN);
+    NI_CHECK_STR_EQ(n.reason, "transport unknown");
+
+    /* An unreadable security layer is UNSUPPORTED too, never a silent
+     * downgrade to none (which would check a wrapped node as plaintext). */
+    NI_CHECK(parse("vless://" UUID1 "@h:443?security=xtls&type=tcp", &n) ==
+             NI_NODE_UNSUPPORTED);
+    NI_CHECK(n.security == NI_SECURITY_UNKNOWN);
+    NI_CHECK_STR_EQ(n.reason, "security unknown");
+
+    /* Legal case variants still parse as the layer they name. */
+    NI_CHECK(parse("vless://" UUID1 "@h:443?security=TLS&type=WS&path=/w&host=c",
+                   &n) == NI_NODE_OK);
+    NI_CHECK(n.transport == NI_TRANSPORT_WS);
+    NI_CHECK(n.security == NI_SECURITY_TLS);
+}
+
+static void test_vmess_unknown_transport_and_security(void)
+{
+    char uri[256];
+    ni_node_t n;
+    /* net=h2: BUG-03 in the VMess path, which had no fallback check at all. */
+    snprintf(uri, sizeof(uri), "vmess://%s",
+             "eyJhZGQiOiJ2LmV4YW1wbGUiLCJwb3J0Ijo0NDMsImlkIjoiYjgzMTM4MWQt"
+             "NjMyNC00ZDUzLWFkNGYtOGNkYTQ4YjMwODExIiwibmV0IjoiaDIifQ==");
+    NI_CHECK(parse(uri, &n) == NI_NODE_UNSUPPORTED);
+    NI_CHECK(n.transport == NI_TRANSPORT_UNKNOWN);
+    NI_CHECK_STR_EQ(n.reason, "transport unknown");
+
+    /* tls=xtls: an unknown wrapper is UNSUPPORTED, not read as plaintext. */
+    snprintf(uri, sizeof(uri), "vmess://%s",
+             "eyJhZGQiOiJ2LmV4YW1wbGUiLCJwb3J0Ijo0NDMsImlkIjoiYjgzMTM4MWQt"
+             "NjMyNC00ZDUzLWFkNGYtOGNkYTQ4YjMwODExIiwibmV0IjoidGNwIiwidGxz"
+             "IjoieHRscyJ9");
+    NI_CHECK(parse(uri, &n) == NI_NODE_UNSUPPORTED);
+    NI_CHECK(n.security == NI_SECURITY_UNKNOWN);
+    NI_CHECK_STR_EQ(n.reason, "security unknown");
+
+    /* "WS" is the same transport as "ws". */
+    snprintf(uri, sizeof(uri), "vmess://%s",
+             "eyJhZGQiOiJ2LmV4YW1wbGUiLCJwb3J0Ijo0NDMsImlkIjoiYjgzMTM4MWQt"
+             "NjMyNC00ZDUzLWFkNGYtOGNkYTQ4YjMwODExIiwibmV0IjoiV1MiLCJwYXRo"
+             "IjoiL3ciLCJob3N0IjoiaC5leGFtcGxlIn0=");
+    NI_CHECK(parse(uri, &n) == NI_NODE_OK);
+    NI_CHECK(n.transport == NI_TRANSPORT_WS);
+    NI_CHECK_STR_EQ(n.ws_path, "/w");
+}
+
 static void test_mask_secret(void)
 {
     char out[32];
@@ -295,6 +372,9 @@ int main(void)
     test_garbage_and_blank_lines();
     test_b64_and_uuid();
     test_fingerprint_semantics();
+    test_fingerprint_covers_connection_parameters();
+    test_unknown_transport_and_security_are_unsupported();
+    test_vmess_unknown_transport_and_security();
     test_mask_secret();
     test_uri_never_logs_secret_in_reason();
     return ni_test_summary("node");
