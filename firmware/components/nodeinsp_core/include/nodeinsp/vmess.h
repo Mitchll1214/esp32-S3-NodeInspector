@@ -162,14 +162,26 @@ bool ni_aes_cfb128_fields(const uint8_t *hdr_key, const uint8_t hdr_iv[16],
                           uint8_t *head, size_t head_len, uint8_t *body, size_t body_len,
                           bool encrypt);
 
-/* AES-128-GCM. Encrypt writes ciphertext and tag; decrypt verifies the tag and
- * refuses on mismatch. The nonce is 12 bytes, as VMess uses. */
+/* AES-GCM, 128-bit key (the only size VMess uses). Encrypt writes ciphertext
+ * and tag; decrypt verifies the tag and refuses on mismatch. The nonce is 12
+ * bytes, as VMess and Shadowsocks AEAD use. */
 bool ni_aes_gcm_encrypt(const uint8_t key[16], const uint8_t nonce[12],
                         const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t len,
                         uint8_t *out, uint8_t tag[16]);
 bool ni_aes_gcm_decrypt(const uint8_t key[16], const uint8_t nonce[12],
                         const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t len,
                         const uint8_t tag[16], uint8_t *out);
+
+/* The same construction over an explicit key length: 16 (AES-128-GCM, what
+ * the two above are) or 32 (AES-256-GCM, which Shadowsocks AEAD's
+ * aes-256-gcm / 2022-blake3-aes-256-gcm methods need). One implementation, so a
+ * tag bug cannot exist for one key size and not the other. */
+bool ni_aes_gcm_encrypt_k(const uint8_t *key, size_t key_len, const uint8_t nonce[12],
+                          const uint8_t *aad, size_t aad_len, const uint8_t *in,
+                          size_t len, uint8_t *out, uint8_t tag[16]);
+bool ni_aes_gcm_decrypt_k(const uint8_t *key, size_t key_len, const uint8_t nonce[12],
+                          const uint8_t *aad, size_t aad_len, const uint8_t *in,
+                          size_t len, const uint8_t tag[16], uint8_t *out);
 
 /* GHASH's GF(2^128) multiply: x = x * y in the GCM bit order. Exposed so a host
  * test can pin it against the published vector: a wrong reduction constant or

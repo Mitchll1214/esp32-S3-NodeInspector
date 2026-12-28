@@ -484,10 +484,15 @@ static void ghash(const uint8_t h[16], const uint8_t *aad, size_t aad_len,
     uint8_t y[16];
     uint8_t blk[16];
     memset(y, 0, sizeof(y));
-    /* Every block is XORed into a freshly zeroed buffer: a short tail block must
-     * not leave the previous block's bytes in place, or the result is only
-     * correct when all lengths are multiples of 16 (which they never are for the
-     * VMess length field). */
+    /* Each input block is XORed into y and then multiplied: the multiply is the
+     * "absorb one block" step, and y carries over between blocks, so calling it
+     * once per block is the whole of GHASH's per-block rule. (Zero-padding of a
+     * short tail comes from memcpy into a zeroed buffer.)
+     *
+     * The two loops are written out rather than shared through a helper only
+     * because AAD and ciphertext have their own lengths; a zero-length AAD
+     * therefore contributes no block at all — it must not be absorbed as a
+     * zero block, which would need the same multiply an empty input never has. */
     for (size_t i = 0; i < aad_len; i += 16) {
         const size_t n = (aad_len - i) < 16u ? (aad_len - i) : 16u;
         memset(blk, 0, sizeof(blk));
@@ -505,7 +510,8 @@ static void ghash(const uint8_t h[16], const uint8_t *aad, size_t aad_len,
             y[j] ^= blk[j];
         }
         ni_vmess_gf_mul(y, h);
-    }    /* Length block: 64-bit bit lengths of A and C, big endian. */
+    }
+    /* Length block: 64-bit bit lengths of A and C, big endian. */
     uint8_t lenblk[16];
     const uint64_t abits = (uint64_t)aad_len * 8u;
     const uint64_t cbits = (uint64_t)ct_len * 8u;
@@ -538,24 +544,45 @@ static void gcm_j0(const uint8_t nonce[12], uint8_t j0[16])
     j0[15] = 1;
 }
 
-bool ni_aes_gcm_encrypt(const uint8_t key[16], const uint8_t nonce[12],
-                        const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t len,
-                        uint8_t *out, uint8_t tag[16])
+/* GCM core over an explicit key length (16 = AES-128, 32 = AES-256). Both
+ * VMess (128) and Shadowsocks AEAD (128 and 256) go through here, so the tag
+ * construction has exactly one implementation on this device. */
+static bool gcm_crypt(const uint8_t *key, size_t key_len, const uint8_t nonce[12],
+                      const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t len,
+                      uint8_t *out, uint8_t tag[16], bool encrypt, const uint8_t *want)
 {
-    if (key == NULL || nonce == NULL || tag == NULL ||
-        (len > 0 && (in == NULL || out == NULL))) {
+    /* `tag` receives the computed tag when encrypting and is the caller's tag
+     * when decrypting; `want` is only set in the decrypt case. */
+    const uint8_t *expect_tag = encrypt ? tag : want;
+    if (key == NULL || nonce == NULL || expect_tag == NULL ||
+        (key_len != 16u && key_len != 32u) || (len > 0 && in == NULL) ||
+        (len > 0 && out == NULL && encrypt) || (len > 0 && out == NULL && !encrypt)) {
         return false;
     }
     aes_ctx c;
-    aes_key_expand(&c, key, 16);
+    aes_key_expand(&c, key, key_len);
     uint8_t h[16];
     memset(h, 0, sizeof(h));
     aes_encrypt_block(&c, h, h);
 
     uint8_t j0[16];
     gcm_j0(nonce, j0);
-    uint8_t cb[16];
     uint8_t stream[16];
+    if (!encrypt) {
+        /* Verify first: an authentication failure must write nothing. */
+        uint8_t expect[16];
+        ghash(h, aad, aad_len, in, len, expect);
+        aes_encrypt_block(&c, j0, stream);
+        uint8_t diff = 0;
+        for (int i = 0; i < 16; i++) {
+            diff |= (uint8_t)((expect[i] ^ stream[i]) ^ expect_tag[i]);
+        }
+        if (diff != 0) {
+            return false;
+        }
+    }
+
+    uint8_t cb[16];
     memcpy(cb, j0, 16);
     for (size_t i = 0; i < len; i += 16) {
         gcm_inc32(cb);
@@ -565,53 +592,42 @@ bool ni_aes_gcm_encrypt(const uint8_t key[16], const uint8_t nonce[12],
             out[i + j] = (uint8_t)(in[i + j] ^ stream[j]);
         }
     }
-    ghash(h, aad, aad_len, out, len, tag);
-    aes_encrypt_block(&c, j0, stream);
-    for (int i = 0; i < 16; i++) {
-        tag[i] ^= stream[i];
+    if (encrypt) {
+        ghash(h, aad, aad_len, out, len, tag);
+        aes_encrypt_block(&c, j0, stream);
+        for (int i = 0; i < 16; i++) {
+            tag[i] ^= stream[i];
+        }
     }
     return true;
+}
+
+bool ni_aes_gcm_encrypt_k(const uint8_t *key, size_t key_len, const uint8_t nonce[12],
+                          const uint8_t *aad, size_t aad_len, const uint8_t *in,
+                          size_t len, uint8_t *out, uint8_t tag[16])
+{
+    return gcm_crypt(key, key_len, nonce, aad, aad_len, in, len, out, tag, true, NULL);
+}
+
+bool ni_aes_gcm_decrypt_k(const uint8_t *key, size_t key_len, const uint8_t nonce[12],
+                          const uint8_t *aad, size_t aad_len, const uint8_t *in,
+                          size_t len, const uint8_t tag[16], uint8_t *out)
+{
+    return gcm_crypt(key, key_len, nonce, aad, aad_len, in, len, out, NULL, false, tag);
+}
+
+bool ni_aes_gcm_encrypt(const uint8_t key[16], const uint8_t nonce[12],
+                        const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t len,
+                        uint8_t *out, uint8_t tag[16])
+{
+    return gcm_crypt(key, 16u, nonce, aad, aad_len, in, len, out, tag, true, NULL);
 }
 
 bool ni_aes_gcm_decrypt(const uint8_t key[16], const uint8_t nonce[12],
                         const uint8_t *aad, size_t aad_len, const uint8_t *in, size_t len,
                         const uint8_t tag[16], uint8_t *out)
 {
-    if (key == NULL || nonce == NULL || tag == NULL ||
-        (len > 0 && (in == NULL || out == NULL))) {
-        return false;
-    }
-    aes_ctx c;
-    aes_key_expand(&c, key, 16);
-    uint8_t h[16];
-    memset(h, 0, sizeof(h));
-    aes_encrypt_block(&c, h, h);
-
-    uint8_t j0[16];
-    gcm_j0(nonce, j0);
-    uint8_t expect[16];
-    ghash(h, aad, aad_len, in, len, expect);
-    uint8_t stream[16];
-    aes_encrypt_block(&c, j0, stream);
-    uint8_t diff = 0;
-    for (int i = 0; i < 16; i++) {
-        diff |= (uint8_t)((expect[i] ^ stream[i]) ^ tag[i]);
-    }
-    if (diff != 0) {
-        return false; /* authentication failure: nothing is written */
-    }
-
-    uint8_t cb[16];
-    memcpy(cb, j0, 16);
-    for (size_t i = 0; i < len; i += 16) {
-        gcm_inc32(cb);
-        aes_encrypt_block(&c, cb, stream);
-        const size_t n = (len - i) < 16u ? (len - i) : 16u;
-        for (size_t j = 0; j < n; j++) {
-            out[i + j] = (uint8_t)(in[i + j] ^ stream[j]);
-        }
-    }
-    return true;
+    return gcm_crypt(key, 16u, nonce, aad, aad_len, in, len, out, NULL, false, tag);
 }
 
 /* ------------------------------------------------------------------------- */

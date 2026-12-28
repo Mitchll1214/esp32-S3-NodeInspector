@@ -16,6 +16,7 @@ idf_component_register(
         "src/trojan.c"
         "src/cloud.c"
         "src/vmess.c"
+        "src/ss.c"
         "src/cache.c"
         "src/collect.c"
         "src/fetch.c"
