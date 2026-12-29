@@ -431,7 +431,7 @@ impl Node {
 
     /// Finish a rejected parse: set the status and reason, then stamp identity
     /// anyway so the dedup table remembers the broken line.
-    fn reject(mut self, status: NodeStatus, why: &'static str) -> Self {
+    pub(crate) fn reject(mut self, status: NodeStatus, why: &'static str) -> Self {
         self.status = status;
         if !why.is_empty() {
             self.reason.set(why);
@@ -528,10 +528,19 @@ fn pct_decode_into(s: &[u8], out: &mut [u8]) -> usize {
     w
 }
 
-fn fixed<const N: usize>(bytes: &[u8]) -> FixedStr<N> {
+/// All-or-nothing copy of `bytes` into a [`FixedStr`].
+///
+/// Returns `None` when the text does not fit or is not valid UTF-8. A cut
+/// server, credential or connection parameter would describe a node the
+/// publisher never wrote, so callers turn the failure into CONFIG_ERROR
+/// rather than connecting with a silently shortened value (BUG-02).
+fn checked<const N: usize>(bytes: &[u8]) -> Option<FixedStr<N>> {
     let mut s = FixedStr::new();
-    s.set_bytes(bytes);
-    s
+    if s.try_set_bytes(bytes) {
+        Some(s)
+    } else {
+        None
+    }
 }
 
 fn trim_bytes(mut s: &[u8]) -> &[u8] {
@@ -624,13 +633,23 @@ impl<'a> Uri<'a> {
     }
 
     /// Read a string parameter into `dst`, percent-decoded. Absent clears `dst`.
-    fn str_param<const N: usize>(&self, key: &str, dst: &mut FixedStr<N>) {
+    ///
+    /// Returns false when the value does not fit in `dst`. A cut SNI, path,
+    /// Host or ALPN would make the device present a different handshake than
+    /// the publisher described, so the caller reports CONFIG_ERROR instead of
+    /// connecting with a silent prefix (BUG-02).
+    fn str_param<const N: usize>(&self, key: &str, dst: &mut FixedStr<N>) -> bool {
         dst.clear();
-        if let Some(v) = self.param(key) {
-            let mut buf = [0u8; 256];
-            let n = pct_decode_into(v, &mut buf);
-            dst.set_bytes(&buf[..n]);
+        let Some(v) = self.param(key) else {
+            return true;
+        };
+        let mut buf = [0u8; 256];
+        if v.len() > buf.len() {
+            // Decoding never grows the text, so this cannot fit either.
+            return false;
         }
+        let n = pct_decode_into(v, &mut buf);
+        dst.try_set_bytes(&buf[..n])
     }
 
     fn bool_param(&self, key: &str, fallback: bool) -> bool {
@@ -786,7 +805,11 @@ fn parse_vless_like(rest: &[u8], is_trojan: bool) -> Node {
         n.reason.set("uri");
         return n;
     };
-    n.server.set_bytes(u.host);
+    let Some(server) = checked::<80>(u.host) else {
+        n.reason.set("server too long");
+        return n;
+    };
+    n.server = server;
 
     let userinfo = u.userinfo.unwrap_or(&[]);
     if userinfo.is_empty() {
@@ -797,14 +820,18 @@ fn parse_vless_like(rest: &[u8], is_trojan: bool) -> Node {
     // and '/', encoded as %40 %3A %2F.
     let mut cred = [0u8; 256];
     let cred_len = pct_decode_into(userinfo, &mut cred);
+    let Some(secret) = checked::<64>(&cred[..cred_len]) else {
+        n.reason.set("credential too long");
+        return n;
+    };
     if is_trojan {
-        n.credential = Credential::Password(fixed(&cred[..cred_len]));
+        n.credential = Credential::Password(secret);
     } else {
         if !uuid_valid(&cred[..cred_len]) {
             n.reason.set("bad uuid");
             return n;
         }
-        n.credential = Credential::Uuid(fixed(&cred[..cred_len]));
+        n.credential = Credential::Uuid(secret);
     }
     if let Some(frag) = u.frag {
         let mut name = [0u8; 256];
@@ -814,43 +841,66 @@ fn parse_vless_like(rest: &[u8], is_trojan: bool) -> Node {
 
     let mut sec = FixedStr::<16>::new();
     let mut kind = FixedStr::<16>::new();
-    u.str_param("security", &mut sec);
-    u.str_param("type", &mut kind);
-    if sec.is_empty() {
+    // A value too long to be any name this build knows is not the default: it
+    // stays an unknown layer/transport and classifies UNSUPPORTED instead of
+    // being read as plaintext TCP (BUG-02/03/05).
+    n.security = if !u.str_param("security", &mut sec) {
+        Security::Unknown
+    } else if sec.is_empty() {
         // Trojan is TLS unless the URI says otherwise; VLESS defaults to none.
-        sec.set(if is_trojan { "tls" } else { "none" });
-    }
-    n.security = Security::parse(sec.as_str());
-    n.transport = if kind.is_empty() {
+        Security::parse(if is_trojan { "tls" } else { "none" })
+    } else {
+        Security::parse(sec.as_str())
+    };
+    n.transport = if !u.str_param("type", &mut kind) {
+        Transport::Unknown
+    } else if kind.is_empty() {
         Transport::Tcp
     } else {
         Transport::parse(kind.as_str())
     };
 
-    u.str_param("sni", &mut n.sni);
-    if n.sni.is_empty() {
-        u.str_param("serverName", &mut n.sni);
+    // Connection parameters must arrive whole: a cut SNI, path, Host or ALPN
+    // makes the device present a handshake the publisher never described, so
+    // an over-long value is CONFIG_ERROR rather than a silent prefix (BUG-02).
+    if !u.str_param("sni", &mut n.sni) {
+        return n.reject(NodeStatus::ConfigError, "sni too long");
+    }
+    if n.sni.is_empty() && !u.str_param("serverName", &mut n.sni) {
+        return n.reject(NodeStatus::ConfigError, "sni too long");
     }
     if n.transport == Transport::Ws {
-        u.str_param("path", &mut n.ws_path);
-        if n.ws_path.is_empty() {
-            u.str_param("wspath", &mut n.ws_path);
+        if !u.str_param("path", &mut n.ws_path) {
+            return n.reject(NodeStatus::ConfigError, "ws path too long");
         }
-        u.str_param("host", &mut n.ws_host);
+        if n.ws_path.is_empty() && !u.str_param("wspath", &mut n.ws_path) {
+            return n.reject(NodeStatus::ConfigError, "ws path too long");
+        }
+        if !u.str_param("host", &mut n.ws_host) {
+            return n.reject(NodeStatus::ConfigError, "ws host too long");
+        }
     }
-    u.str_param("alpn", &mut n.alpn);
+    if !u.str_param("alpn", &mut n.alpn) {
+        return n.reject(NodeStatus::ConfigError, "alpn too long");
+    }
     n.allow_insecure = u.bool_param("allowInsecure", false) || u.bool_param("insecure", false);
 
     if !is_trojan {
         let mut enc = FixedStr::<8>::new();
-        u.str_param("encryption", &mut enc);
+        // A value too long to be a name we know must not fall through to the
+        // "absent -> none" default and be checked as plain VLESS (BUG-02/05).
+        if !u.str_param("encryption", &mut enc) {
+            return n.reject(NodeStatus::Unsupported, "vless encryption");
+        }
         if enc.is_empty() {
             enc.set("none");
         } else if enc.as_str() != "none" {
             return n.reject(NodeStatus::Unsupported, "vless encryption");
         }
         let mut flow = FixedStr::<24>::new();
-        u.str_param("flow", &mut flow);
+        if !u.str_param("flow", &mut flow) {
+            return n.reject(NodeStatus::Unsupported, "vless flow");
+        }
         let flow = match flow.as_str() {
             "" | "none" => VlessFlow::None,
             f if f.contains("vision") => VlessFlow::Vision,
@@ -897,7 +947,11 @@ fn parse_vmess(payload: &[u8]) -> Node {
         n.reason.set("vmess no add");
         return n;
     };
-    n.server.set(add);
+    let Some(server) = checked::<80>(add.as_bytes()) else {
+        n.reason.set("vmess server too long");
+        return n;
+    };
+    n.server = server;
 
     let Some(id) = v.get("id").and_then(|x| x.as_text()) else {
         n.reason.set("vmess bad uuid");
@@ -907,7 +961,11 @@ fn parse_vmess(payload: &[u8]) -> Node {
         n.reason.set("vmess bad uuid");
         return n;
     }
-    n.credential = Credential::Uuid(fixed(id.as_bytes()));
+    let Some(uuid) = checked::<64>(id.as_bytes()) else {
+        n.reason.set("vmess bad uuid");
+        return n;
+    };
+    n.credential = Credential::Uuid(uuid);
 
     let port = v.get("port").and_then(|x| x.as_i64()).unwrap_or(0);
     if !(1..=65535).contains(&port) {
@@ -916,7 +974,20 @@ fn parse_vmess(payload: &[u8]) -> Node {
     }
     n.port = port as u16;
 
-    let alter_id = v.get("aid").and_then(|x| x.as_i64()).unwrap_or(0).clamp(0, 65535) as u16;
+    // `aid` may arrive as a number or a string. An absent or empty value means
+    // 0; anything present but out of range or not an integer is a broken
+    // config, not a silent 0 (BUG-04).
+    let alter_id = match v.get("aid").and_then(|x| x.as_text()) {
+        None => 0,
+        Some(t) if t.trim().is_empty() => 0,
+        Some(t) => match t.trim().parse::<i64>() {
+            Ok(n) if (0..=65535).contains(&n) => n as u16,
+            _ => {
+                n.reason.set("vmess bad aid");
+                return n;
+            }
+        },
+    };
 
     let net = v.get("net").and_then(|x| x.as_text()).unwrap_or("");
     n.transport = if net.is_empty() { Transport::Tcp } else { Transport::parse(net) };
@@ -924,15 +995,23 @@ fn parse_vmess(payload: &[u8]) -> Node {
     // build does not speak and must not be read as plain TCP.
     let tls = v.get("tls").and_then(|x| x.as_text()).unwrap_or("");
     n.security = Security::parse(tls);
+    // Same rule as the URI path: a connection parameter that does not fit is a
+    // broken config, never a silently shortened handshake (BUG-02).
     if let Some(sni) = v.get("sni").and_then(|x| x.as_text()) {
-        n.sni.set(sni);
+        if !n.sni.try_set(sni) {
+            return n.reject(NodeStatus::ConfigError, "sni too long");
+        }
     }
     if n.transport == Transport::Ws {
         if let Some(p) = v.get("path").and_then(|x| x.as_text()) {
-            n.ws_path.set(p);
+            if !n.ws_path.try_set(p) {
+                return n.reject(NodeStatus::ConfigError, "ws path too long");
+            }
         }
         if let Some(h) = v.get("host").and_then(|x| x.as_text()) {
-            n.ws_host.set(h);
+            if !n.ws_host.try_set(h) {
+                return n.reject(NodeStatus::ConfigError, "ws host too long");
+            }
         }
     }
     let scy = v.get("scy").and_then(|x| x.as_text()).unwrap_or("");
@@ -959,25 +1038,37 @@ fn parse_hysteria2(rest: &[u8]) -> Node {
         n.reason.set("uri");
         return n;
     };
-    n.server.set_bytes(u.host);
+    let Some(server) = checked::<80>(u.host) else {
+        n.reason.set("server too long");
+        return n;
+    };
+    n.server = server;
     let userinfo = u.userinfo.unwrap_or(&[]);
     if !userinfo.is_empty() {
         let mut cred = [0u8; 256];
         let len = pct_decode_into(userinfo, &mut cred);
-        n.credential = Credential::Password(fixed(&cred[..len]));
+        let Some(secret) = checked::<64>(&cred[..len]) else {
+            n.reason.set("credential too long");
+            return n;
+        };
+        n.credential = Credential::Password(secret);
     }
     if let Some(frag) = u.frag {
         let mut name = [0u8; 256];
         let nl = pct_decode_into(frag, &mut name);
         n.name.set_bytes(&name[..nl]);
     }
-    u.str_param("sni", &mut n.sni);
-    if n.sni.is_empty() {
+    if !u.str_param("sni", &mut n.sni) {
+        return n.reject(NodeStatus::ConfigError, "sni too long");
+    }
+    if n.sni.is_empty() && !u.str_param("peer", &mut n.sni) {
         // `peer` is Hysteria2's alternative spelling of `sni`.
-        u.str_param("peer", &mut n.sni);
+        return n.reject(NodeStatus::ConfigError, "sni too long");
     }
     let mut obfs = FixedStr::<16>::new();
-    u.str_param("obfs", &mut obfs);
+    if !u.str_param("obfs", &mut obfs) {
+        return n.reject(NodeStatus::ConfigError, "obfs too long");
+    }
     n.params = ProtocolParams::Hysteria2 { obfs };
     n.security = Security::Tls;
     n.transport = Transport::Quic;
@@ -1097,7 +1188,11 @@ fn parse_ss(rest: &[u8]) -> Node {
             None => (hostport, None),
         }
     };
-    n.server.set_bytes(host);
+    let Some(server) = checked::<80>(host) else {
+        n.reason.set("server too long");
+        return n;
+    };
+    n.server = server;
     let Some(port) = parse_port(port_raw, 0) else {
         n.reason.set("bad port");
         return n;
@@ -1110,7 +1205,11 @@ fn parse_ss(rest: &[u8]) -> Node {
 
     let mut cred_txt = [0u8; 192];
     let cred_len = pct_decode_into(cred, &mut cred_txt);
-    n.credential = Credential::Password(fixed(&cred_txt[..cred_len]));
+    let Some(password) = checked::<64>(&cred_txt[..cred_len]) else {
+        n.reason.set("credential too long");
+        return n;
+    };
+    n.credential = Credential::Password(password);
     n.params = ProtocolParams::Shadowsocks { method: method_enum };
 
     // Shadowsocks runs over plain TCP; the stream itself is already AEAD.
@@ -1161,7 +1260,11 @@ fn parse_other(scheme: &[u8], rest: &[u8]) -> Node {
     // statistics are useful even for nodes we never check.
     if let Some(body) = after_scheme(rest) {
         if let Some(u) = parse_uri(body) {
-            n.server.set_bytes(u.host);
+            // A NOT_TARGET row is never connected, but a cut host would still
+            // corrupt the endpoint statistics, so an over-long one is dropped.
+            if let Some(host) = checked::<80>(u.host) {
+                n.server = host;
+            }
             if let Some(p) = parse_port(u.port, 0) {
                 n.port = p;
             }
@@ -1453,5 +1556,65 @@ mod tests {
         let n = parse_line(line.as_bytes());
         let _ = String::new();
         assert!(!n.reason.as_str().contains(UUID));
+    }
+
+    #[test]
+    fn over_long_connection_parameter_is_a_config_error() {
+        // BUG-02: a cut SNI, path, Host or ALPN describes a handshake the
+        // publisher never wrote, so the value is refused outright instead of
+        // being stored as a silent prefix.
+        let long_sni = "a".repeat(81);
+        let line = alloc::format!("vless://{UUID}@h.example:443?security=tls&sni={long_sni}");
+        let n = parse_line(line.as_bytes());
+        assert_eq!(n.status, NodeStatus::ConfigError);
+        assert_eq!(n.reason.as_str(), "sni too long");
+        assert!(n.sni.is_empty(), "no prefix may be stored");
+
+        let long_path = "p".repeat(65);
+        let line = alloc::format!(
+            "vless://{UUID}@h.example:443?security=tls&type=ws&path={long_path}"
+        );
+        let n = parse_line(line.as_bytes());
+        assert_eq!(n.status, NodeStatus::ConfigError);
+        assert_eq!(n.reason.as_str(), "ws path too long");
+        assert!(n.ws_path.is_empty(), "no prefix may be stored");
+    }
+
+    #[test]
+    fn value_exactly_at_capacity_is_accepted() {
+        // The bound is the real capacity, not one byte short of it.
+        let sni = "a".repeat(80);
+        let line = alloc::format!("vless://{UUID}@h.example:443?security=tls&sni={sni}");
+        let n = parse_line(line.as_bytes());
+        assert_eq!(n.status, NodeStatus::Ok, "reason={}", n.reason.as_str());
+        assert_eq!(n.sni.len(), 80);
+    }
+
+    #[test]
+    fn over_long_server_and_credential_are_config_errors() {
+        let host = "h".repeat(81);
+        let line = alloc::format!("vless://{UUID}@{host}:443?security=tls");
+        let n = parse_line(line.as_bytes());
+        assert_eq!(n.status, NodeStatus::ConfigError);
+        assert_eq!(n.reason.as_str(), "server too long");
+
+        let pw = "p".repeat(65);
+        let line = alloc::format!("trojan://{pw}@h.example:443");
+        let n = parse_line(line.as_bytes());
+        assert_eq!(n.status, NodeStatus::ConfigError);
+        assert_eq!(n.reason.as_str(), "credential too long");
+    }
+
+    #[test]
+    fn vmess_over_long_sni_is_rejected_not_truncated() {
+        let sni = "a".repeat(81);
+        let payload = alloc::format!(
+            "{{\"add\":\"1.2.3.4\",\"port\":443,\"id\":\"{UUID}\",\"tls\":\"tls\",\"sni\":\"{sni}\"}}"
+        );
+        let line = alloc::format!("vmess://{}", base64::encode(payload.as_bytes()));
+        let n = parse_line(line.as_bytes());
+        assert_eq!(n.status, NodeStatus::ConfigError);
+        assert_eq!(n.reason.as_str(), "sni too long");
+        assert!(n.sni.is_empty());
     }
 }

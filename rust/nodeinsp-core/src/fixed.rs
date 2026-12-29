@@ -10,6 +10,12 @@
 //! on a split code point even when a hostile subscription sends an absurdly
 //! long name. Invalid UTF-8 is truncated at the first bad byte: a node name is
 //! display text, and keeping a broken tail would only produce mojibake.
+//!
+//! Truncation is only acceptable for display text. A connection parameter
+//! (SNI, path, Host, ALPN) or a credential that is cut would make the device
+//! present a different handshake than the publisher described, so those
+//! callers use [`try_set`], which refuses the value instead of storing a
+//! prefix.
 
 use core::fmt;
 use core::ops::Deref;
@@ -64,6 +70,37 @@ impl<const N: usize> FixedStr<N> {
                 let valid = e.valid_up_to();
                 self.set(core::str::from_utf8(&bytes[..valid]).unwrap_or(""))
             }
+        }
+    }
+
+    /// Byte capacity actually usable (`len` is a `u8`, so 255 is the ceiling).
+    pub const fn capacity(&self) -> usize {
+        if N < 255 {
+            N
+        } else {
+            255
+        }
+    }
+
+    /// Replace the contents with `s` only when it fits, reporting overflow
+    /// instead of storing a truncated prefix. Use this for configuration that
+    /// must reach the wire intact (SNI, path, Host, credential): a cut value
+    /// describes a different node than the publisher's.
+    pub fn try_set(&mut self, s: &str) -> bool {
+        if s.len() > self.capacity() {
+            return false;
+        }
+        self.buf[..s.len()].copy_from_slice(s.as_bytes());
+        self.len = s.len() as u8;
+        true
+    }
+
+    /// All-or-nothing raw-byte form of [`try_set`]. Invalid UTF-8 is a failure
+    /// too, not a cut: the caller must decide what a non-text field means.
+    pub fn try_set_bytes(&mut self, bytes: &[u8]) -> bool {
+        match core::str::from_utf8(bytes) {
+            Ok(s) => self.try_set(s),
+            Err(_) => false,
         }
     }
 
@@ -154,6 +191,16 @@ mod tests {
         assert_eq!(s.as_str(), "abc");
         assert_eq!(s.len(), 3);
         assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn try_set_refuses_to_truncate() {
+        let mut s = FixedStr::<4>::new();
+        assert!(s.try_set("abcd"));
+        assert!(!s.try_set("abcde"), "overflow must be reported");
+        assert_eq!(s.as_str(), "abcd", "a refused try_set keeps the old value");
+        assert!(!s.try_set_bytes(&[b'a', b'b', 0xFF]), "invalid utf8 fails too");
+        assert_eq!(s.as_str(), "abcd");
     }
 
     #[test]

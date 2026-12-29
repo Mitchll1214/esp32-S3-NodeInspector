@@ -55,8 +55,17 @@ impl Value {
         }
     }
 
+    /// Integer value, read from the literal text rather than through `f64`.
+    ///
+    /// Going via the float lost precision on ids above 2^53 and silently
+    /// truncated fractions (`1.9` became `1`), so a value that is not an
+    /// integer in the JSON text is not an integer here either.
     pub fn as_i64(&self) -> Option<i64> {
-        self.as_f64().map(|v| v as i64)
+        match self {
+            Value::Num { text, .. } => text.parse::<i64>().ok(),
+            Value::Str(s) => s.trim().parse::<i64>().ok(),
+            _ => None,
+        }
     }
 
     pub fn as_u32(&self) -> Option<u32> {
@@ -277,6 +286,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 _ => {
+                    // A raw control character must have been escaped; JSON
+                    // forbids it inside a string literal.
+                    if c < 0x20 {
+                        return Err(self.err("control character in string"));
+                    }
                     // Copy the raw UTF-8 bytes through unchanged.
                     let start = self.pos - 1;
                     let len = utf8_len(c);
@@ -312,16 +326,51 @@ impl<'a> Parser<'a> {
         Ok(v)
     }
 
+    /// Strict JSON number: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+    ///
+    /// The old scanner swallowed every digit-ish byte and handed the run to
+    /// `f64`, which accepted `01`, `1.`, `1e` and `-` — inputs a real JSON
+    /// document may not contain. Subscription bodies are untrusted, so the
+    /// grammar is enforced byte by byte here.
     fn number(&mut self) -> Result<Value, Error> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() || c == b'.' || c == b'e' || c == b'E' || c == b'+' || c == b'-' {
+        match self.peek() {
+            Some(b'0') => {
                 self.pos += 1;
-            } else {
-                break;
+                // A leading zero may not be followed by another digit.
+                if matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    return Err(self.err("leading zero"));
+                }
+            }
+            Some(c) if c.is_ascii_digit() => {
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err("bad number")),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                return Err(self.err("bad number"));
+            }
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                return Err(self.err("bad number"));
+            }
+            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
+                self.pos += 1;
             }
         }
         let text = core::str::from_utf8(&self.bytes[start..self.pos])
@@ -402,5 +451,38 @@ mod tests {
         assert_eq!(escape("a\"b"), "a\\\"b");
         assert_eq!(escape("\u{1}"), "\\u0001");
         assert_eq!(escape("a\"b"), "a\\\"b");
+    }
+
+    #[test]
+    fn rejects_malformed_numbers() {
+        // JSON forbids every one of these; a lenient scanner accepted them and
+        // turned them into numbers through `f64` (BUG-04).
+        for bad in ["01", "-01", "1.", ".5", "1e", "1e+", "-", "+1", "00", "1.2.3"] {
+            assert!(parse(bad).is_err(), "{bad} must not parse");
+        }
+        for ok in ["0", "-0", "10", "-7", "1.5", "1e3", "1E+3", "2e-2"] {
+            assert!(parse(ok).is_ok(), "{ok} must parse");
+        }
+    }
+
+    #[test]
+    fn as_i64_reads_the_literal_text() {
+        // Above 2^53 an f64 round trip loses the low bits.
+        let v = parse("9007199254740993").unwrap();
+        assert_eq!(v.as_i64(), Some(9007199254740993));
+        // A factional or exponent form is not an integer, even though `1.9 as
+        // i64` was 1 before.
+        assert_eq!(parse("1.9").unwrap().as_i64(), None);
+        assert_eq!(parse("1e3").unwrap().as_i64(), None);
+        assert_eq!(parse("\"443\"").unwrap().as_i64(), Some(443));
+        assert_eq!(parse("true").unwrap().as_i64(), None);
+    }
+
+    #[test]
+    fn rejects_raw_control_characters_in_strings() {
+        assert!(parse("\"a\u{1}b\"").is_err());
+        assert!(parse("\"a\nb\"").is_err(), "a raw newline must be escaped");
+        // The escaped forms stay legal.
+        assert_eq!(parse("\"a\\u0001b\"").unwrap().as_str(), Some("a\u{1}b"));
     }
 }

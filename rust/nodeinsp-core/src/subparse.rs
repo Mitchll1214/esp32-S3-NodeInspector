@@ -480,9 +480,17 @@ pub struct ClashEntry {
     pub ws_host: FixedStr<56>,
     pub sni: FixedStr<80>,
     pub alpn: FixedStr<32>,
+    /// `security=` verbatim. Kept as text, not folded into `tls`: a Clash
+    /// `security: reality` must reach the URI parser as `reality` and classify
+    /// UNSUPPORTED, not be silently downgraded to TLS (BUG-05).
+    pub security: FixedStr<16>,
     pub tls: bool,
     pub skip_cert: bool,
     pub alter_id: u16,
+    /// A field did not fit its fixed slot. The entry is still reported, but a
+    /// target protocol with this set is CONFIG_ERROR: storing a prefix would
+    /// describe a node the publisher never wrote (BUG-02).
+    pub overflow: bool,
 }
 
 impl ClashEntry {
@@ -586,15 +594,27 @@ fn clash_field(e: &mut ClashEntry, line: &[u8]) {
         Err(_) => return,
     };
     let set_flag = |v: &[u8]| matches!(v, b"true" | b"True" | b"1");
+    // Everything except the display name must arrive whole: a cut server,
+    // credential or connection parameter describes a node the publisher never
+    // wrote, so the entry records the overflow and `clash_to_node` reports
+    // CONFIG_ERROR instead of connecting with a prefix (BUG-02).
+    macro_rules! put {
+        ($dst:expr, $val:expr) => {
+            if !$dst.try_set_bytes($val) {
+                e.overflow = true;
+            }
+        };
+    }
     match key {
         "name" => {
+            // A display name may be truncated; it never reaches the wire.
             e.name.set_bytes(val);
         }
         "type" => {
-            e.kind.set_bytes(val);
+            put!(e.kind, val);
         }
         "server" => {
-            e.server.set_bytes(val);
+            put!(e.server, val);
         }
         "port" | "alterId" | "alterid" => {
             if let Some(p) = parse_u16(val) {
@@ -606,31 +626,36 @@ fn clash_field(e: &mut ClashEntry, line: &[u8]) {
             }
         }
         "uuid" => {
-            e.uuid.set_bytes(val);
+            put!(e.uuid, val);
         }
         "password" => {
-            e.password.set_bytes(val);
+            put!(e.password, val);
         }
         "cipher" => {
-            e.cipher.set_bytes(val);
+            put!(e.cipher, val);
         }
         "network" => {
-            e.network.set_bytes(val);
+            put!(e.network, val);
         }
         "sni" | "servername" => {
-            e.sni.set_bytes(val);
+            put!(e.sni, val);
         }
         "alpn" => {
-            e.alpn.set_bytes(val);
+            put!(e.alpn, val);
+        }
+        "security" => {
+            // Keep the layer verbatim so `reality` (and any future value) is not
+            // flattened into a boolean TLS flag (BUG-05).
+            put!(e.security, val);
         }
         "tls" => e.tls = set_flag(val),
         "skip-cert-verify" => e.skip_cert = set_flag(val),
         "ws-opts" | "ws-opt" => {} // handled by nested keys below
         "path" => {
-            e.ws_path.set_bytes(val);
+            put!(e.ws_path, val);
         }
         "Host" | "host" => {
-            e.ws_host.set_bytes(val);
+            put!(e.ws_host, val);
         }
         _ => {}
     }
