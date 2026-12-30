@@ -313,7 +313,7 @@ static void fetch_source(int idx)
             .data = buf,
             .len = resp.bytes,
             .hash = upd.content_hash,
-            .format_hint = src.parser,
+            .format_hint = 0, /* container format is always auto-detected */
         };
         ni_fetch_collect(&body);
         snprintf(s_last_state, sizeof(s_last_state), "ok");

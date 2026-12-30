@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -71,9 +72,15 @@ static ni_probe_stats_t s_stats;
 static volatile uint16_t s_last_id;
 static volatile uint32_t s_last_seq;
 
+/* Wall-clock seconds, 0 when the clock is not set yet. `probe_at` is shown to
+ * the operator as an absolute time and formatted with `ago()` in the page, so
+ * an uptime stamp would read as 1970-era on every boot. SNTP sets the clock
+ * once Wi-Fi associates; before that 0 means "unknown", which the UI hides.
+ * Same rule as ni_collector.c's stamp(). */
 static uint32_t now_s(void)
 {
-    return (uint32_t)(esp_timer_get_time() / 1000000LL);
+    const time_t t = time(NULL);
+    return t > 1600000000 ? (uint32_t)t : 0;
 }
 
 static uint32_t clamp_timeout(uint32_t ms)

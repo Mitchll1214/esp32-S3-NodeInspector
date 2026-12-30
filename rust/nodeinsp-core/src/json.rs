@@ -1,8 +1,13 @@
 //! Minimal JSON reader for untrusted input (subscription bodies, web forms).
 //!
-//! Deliberately small and allocation-light: one pass, a depth cap, and no
-//! recursion beyond `MAX_DEPTH`. Numbers keep their textual form as well as an
-//! `f64`, because an id or a port must not go through a float round trip.
+//! Deliberately small, but **not** allocation-free: it builds owned values —
+//! every string is a fresh `String`, every object field and array slot a `Vec`
+//! entry, and a number keeps its literal text as well as an `f64` (an id or a
+//! port must not go through a float round trip). So a parse of an N-byte body
+//! costs O(N) heap on top of the input, bounded only by [`MAX_DEPTH`] for
+//! recursion: call it on a body whose size the caller already caps, and drop
+//! the value as soon as the fields are read. (The on-device reader is the
+//! separate no-alloc pool implementation in `nodeinsp/json.h`.)
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

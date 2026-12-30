@@ -224,8 +224,10 @@ static int parse_row(const ni_json_value_t *obj, ni_source_t *s, int row_index)
         s->enabled = en->number != 0;
     }
     s->priority = (uint8_t)parse_long(obj, "priority", row_index);
-    s->type = ni_src_type_parse(ni_json_get_str(obj, "type", "raw"));
-    s->parser = ni_src_parser_parse(ni_json_get_str(obj, "parser", "auto"));
+    s->type = ni_src_type_parse(ni_json_get_str(obj, "type", "online"));
+    /* The container format is always sniffed; any posted parser hint is
+     * ignored so only the two source kinds remain user-visible. */
+    s->parser = 0;
     const char *name = ni_json_get_str(obj, "name", "");
     const char *url = ni_json_get_str(obj, "url", "");
     snprintf(s->name, sizeof(s->name), "%s", name);

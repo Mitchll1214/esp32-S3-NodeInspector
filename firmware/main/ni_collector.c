@@ -205,9 +205,20 @@ int ni_collector_ingest_local(uint16_t skip_id)
         }
         /* The body stays owned here; the pipeline walks it in place and does
          * not keep a pointer past the call. */
-        ni_collector_ingest(rows[i].source_id, rows[i].parser, body, len,
-                            ni_crc32(body, len));
+        const uint32_t crc = ni_crc32(body, len);
+        ni_collector_ingest(rows[i].source_id, rows[i].parser, body, len, crc);
         free(body);
+        /* A local row has no fetch path, so this is the only place its
+         * "nodes parsed" count can come from. Without it the page would show
+         * a pasted source as having produced nothing. The CRC is taken before
+         * the buffer is released. */
+        ni_source_t upd = rows[i];
+        upd.content_hash = crc;
+        upd.nodes_last = s_stats.last_entries;
+        upd.last_fetch = stamp();
+        upd.status = NI_SRC_STATUS_OK;
+        upd.error[0] = '\0';
+        ni_store_source_update(upd.source_id, &upd);
         fed++;
     }
     if (fed > 0) {

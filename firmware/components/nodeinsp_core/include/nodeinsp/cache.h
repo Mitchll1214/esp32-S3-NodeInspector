@@ -35,6 +35,14 @@ extern "C" {
 #define NI_CACHE_TAG_SEEN "niseen"
 #define NI_CACHE_TAG_PROGRESS "niprg"
 #define NI_CACHE_VERSION 1u
+/* nodes.dat / seen.dat store node fingerprints. The v2 fingerprint layout
+ * hashes every wire-affecting field (BUG-01), so a row written by a v1 build
+ * carries a value this build never computes again: keeping it would fill the
+ * node table with rows no lookup can hit and no eviction can clear. Those two
+ * files therefore carry their own version and are discarded (then rebuilt) on
+ * upgrade. sources.dat / progress.dat hold no fingerprint and stay on v1, so
+ * the operator's configuration survives. */
+#define NI_CACHE_VERSION_FP 2u
 
 /* Worst-case encoded line: nodes carry names, hosts and paths. 512 is enough
  * for two escaped 96-byte fields plus the numeric tail. */
@@ -55,15 +63,18 @@ extern "C" {
 /* ------------------------------------------------------------------------- */
 
 typedef enum {
-    NI_SRC_TYPE_RAW = 0,    /* GitHub raw / any plain HTTPS file */
-    NI_SRC_TYPE_REPO,       /* github.com blob URL */
-    NI_SRC_TYPE_API,        /* api.github.com contents endpoint */
-    NI_SRC_TYPE_HTTP,       /* generic subscription URL */
+    /* Online sources cover every remote form the device can fetch (plain
+     * HTTPS file, GitHub raw/blob/API URL, generic subscription URL). The
+     * format of the body is always sniffed automatically, so the old
+     * raw/repo/api/http split no longer exists as a user choice. */
+    NI_SRC_TYPE_ONLINE = 0,
     /* Node list pasted into the web UI by the operator. There is no address
-     * to fetch, so `url` carries a synthetic marker (ni_source_is_local()):
-     * the collector ingests the pasted body, the scheduler skips it, and the
-     * connectivity probe reports LOCAL rather than dialing anything. */
-    NI_SRC_TYPE_LOCAL,
+     * to fetch, so the collector ingests the pasted body, the scheduler skips
+     * it, and the connectivity probe reports LOCAL rather than dialing
+     * anything. The stored code stays 4 so sources.dat written by an older
+     * build still decodes as local; codes 1..3 are legacy online variants and
+     * are read back as ONLINE. */
+    NI_SRC_TYPE_LOCAL = 4,
 } ni_src_type_t;
 
 /* Synthetic `url` prefix for a local source. Never a valid http(s) URL, so a
@@ -82,7 +93,8 @@ typedef enum {
     NI_SRC_STATUS_EMPTY,
 } ni_src_status_t;
 
-/* `parser` values: "auto", "txt", "base64", "json", "yaml" (ni_sub_format_t). */
+/* `parser` values are kept in the struct for on-flash compatibility, but the
+ * format is always auto-detected: sanitize/decode force it to 0 (auto). */
 typedef struct {
     uint16_t source_id;          /* 1..65535, unique per device */
     bool enabled;
@@ -125,7 +137,8 @@ const char *ni_src_type_name(uint8_t t);
 const char *ni_src_status_name(uint8_t s);
 const char *ni_src_parser_name(uint8_t p);
 
-/* Parse "raw"/"repo"/"api"/"http"; unknown -> NI_SRC_TYPE_RAW. */
+/* Parse "online"/"local" (legacy "raw"/"repo"/"api"/"http" map to online);
+ * unknown -> NI_SRC_TYPE_ONLINE. */
 uint8_t ni_src_type_parse(const char *s);
 /* Parse "auto"/"txt"/"base64"/"json"/"yaml"; unknown -> 0 (auto). */
 uint8_t ni_src_parser_parse(const char *s);

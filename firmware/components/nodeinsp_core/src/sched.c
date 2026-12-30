@@ -63,17 +63,19 @@ static bool at_or_before(uint32_t a, uint32_t b)
     return (int32_t)(a - b) <= 0;
 }
 
-/* Claimable right now: not in flight and its due time has arrived. */
+/* Claimable right now: not in flight, not terminal, and its due time has
+ * arrived. The DONE_FAR check is required: wrap-safe comparison treats a far
+ * future stamp as "before now", which would report a terminal entry as due. */
 static bool claimable(const ni_sched_entry_t *e, uint32_t now)
 {
-    return e != NULL && !e->in_flight && at_or_before(e->next_due, now);
+    return e != NULL && !e->in_flight && e->next_due != NI_SCHED_DONE_FAR &&
+           at_or_before(e->next_due, now);
 }
 
 ni_sched_status_t ni_sched_status(const ni_sched_entry_t *q, int n,
                                   const ni_sched_cfg_t *cfg, bool online,
                                   uint32_t now)
 {
-    (void)now;
     if (q == NULL || n <= 0) {
         return NI_SCHED_EMPTY;
     }
@@ -86,7 +88,15 @@ ni_sched_status_t ni_sched_status(const ni_sched_entry_t *q, int n,
     if (ni_sched_in_flight(q, n) >= conc) {
         return NI_SCHED_BUSY;
     }
-    return NI_SCHED_READY;
+    for (int i = 0; i < n; i++) {
+        if (claimable(&q[i], now)) {
+            return NI_SCHED_READY;
+        }
+    }
+    /* Nothing due yet: a queue waiting on a retest or backoff is idle, not
+     * ready. Reporting READY here made the device claim an entry the picker
+     * then refused, spinning the worker until the due time arrived. */
+    return NI_SCHED_IDLE;
 }
 
 /* Ordering: priority desc, next_due asc, queued_at asc, fingerprint asc. */

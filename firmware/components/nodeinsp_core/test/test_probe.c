@@ -8,7 +8,7 @@ static ni_source_t make_remote(uint16_t id)
     ni_source_t s;
     ni_source_defaults(&s, id);
     s.enabled = true;
-    s.type = NI_SRC_TYPE_RAW;
+    s.type = NI_SRC_TYPE_ONLINE;
     snprintf(s.url, sizeof(s.url), "https://example.com/sub.txt");
     return s;
 }

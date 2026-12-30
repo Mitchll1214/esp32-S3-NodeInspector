@@ -403,7 +403,8 @@ static void test_parse_sources(void)
     NI_CHECK_STR_EQ(rows[0].name, "a");
     NI_CHECK(rows[1].source_id == 5);
     NI_CHECK(rows[1].enabled == false);
-    NI_CHECK(rows[1].parser != 0); /* "base64" resolved to a real parser */
+    /* A posted parser hint is ignored: the format is always auto-detected. */
+    NI_CHECK(rows[1].parser == 0);
 
     /* `max` bounds the table: extra rows are dropped, not overflowed. */
     NI_CHECK(ni_cloud_parse_sources(body, rows, 1) == 1);

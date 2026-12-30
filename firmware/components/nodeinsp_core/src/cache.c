@@ -27,12 +27,9 @@ static size_t ni_strnlen(const char *s, size_t cap)
 const char *ni_src_type_name(uint8_t t)
 {
     switch (t) {
-    case NI_SRC_TYPE_REPO: return "repo";
-    case NI_SRC_TYPE_API: return "api";
-    case NI_SRC_TYPE_HTTP: return "http";
     case NI_SRC_TYPE_LOCAL: return "local";
-    case NI_SRC_TYPE_RAW:
-    default: return "raw";
+    case NI_SRC_TYPE_ONLINE:
+    default: return "online";
     }
 }
 
@@ -61,13 +58,12 @@ const char *ni_src_parser_name(uint8_t p)
 uint8_t ni_src_type_parse(const char *s)
 {
     if (s == NULL) {
-        return NI_SRC_TYPE_RAW;
+        return NI_SRC_TYPE_ONLINE;
     }
-    if (strcmp(s, "repo") == 0) return NI_SRC_TYPE_REPO;
-    if (strcmp(s, "api") == 0) return NI_SRC_TYPE_API;
-    if (strcmp(s, "http") == 0) return NI_SRC_TYPE_HTTP;
     if (strcmp(s, "local") == 0 || strcmp(s, "paste") == 0) return NI_SRC_TYPE_LOCAL;
-    return NI_SRC_TYPE_RAW;
+    /* "online" and the legacy "raw"/"repo"/"api"/"http" all name a remote
+     * source: the body format is sniffed, so the old split carries no meaning. */
+    return NI_SRC_TYPE_ONLINE;
 }
 
 uint8_t ni_src_parser_parse(const char *s)
@@ -88,7 +84,7 @@ void ni_source_defaults(ni_source_t *s, uint16_t id)
     s->source_id = id;
     s->enabled = true;
     s->priority = 100;
-    s->type = NI_SRC_TYPE_RAW;
+    s->type = NI_SRC_TYPE_ONLINE;
     s->parser = 0;
     s->fetch_interval_s = 3600;
     s->max_download = 512u * 1024u;
@@ -121,11 +117,14 @@ bool ni_source_sanitize(ni_source_t *s)
             changed = true;
         }
     }
-    if (s->type > NI_SRC_TYPE_LOCAL) {
-        s->type = NI_SRC_TYPE_RAW;
+    /* Legacy rows may carry 1..3 (the old raw/repo/api/http split): fold them
+     * into ONLINE so only the two supported kinds remain. */
+    if (s->type != NI_SRC_TYPE_ONLINE && s->type != NI_SRC_TYPE_LOCAL) {
+        s->type = NI_SRC_TYPE_ONLINE;
         changed = true;
     }
-    if (s->parser > NI_SUB_FMT_YAML + 1) {
+    /* The container format is always sniffed; any stored hint is cleared. */
+    if (s->parser != 0) {
         s->parser = 0;
         changed = true;
     }
@@ -258,16 +257,28 @@ int ni_cache_unescape(const char *in, size_t in_len, char *out, size_t cap)
 /* header                                                                     */
 /* ------------------------------------------------------------------------- */
 
+/* Files that persist a node fingerprint use the v2 layout; the fingerprint-free
+ * files keep v1. See NI_CACHE_VERSION_FP in cache.h for why. */
+static unsigned cache_version_of(const char *tag)
+{
+    if (strcmp(tag, NI_CACHE_TAG_NODES) == 0 ||
+        strcmp(tag, NI_CACHE_TAG_SEEN) == 0) {
+        return NI_CACHE_VERSION_FP;
+    }
+    return NI_CACHE_VERSION;
+}
+
 int ni_cache_header(char *out, size_t cap, const char *tag, const char *extra)
 {
     if (out == NULL || cap == 0 || tag == NULL) {
         return -1;
     }
+    const unsigned ver = cache_version_of(tag);
     int n;
     if (extra != NULL && extra[0] != '\0') {
-        n = snprintf(out, cap, "%s %u %s", tag, NI_CACHE_VERSION, extra);
+        n = snprintf(out, cap, "%s %u %s", tag, ver, extra);
     } else {
-        n = snprintf(out, cap, "%s %u", tag, NI_CACHE_VERSION);
+        n = snprintf(out, cap, "%s %u", tag, ver);
     }
     if (n < 0 || (size_t)n >= cap) {
         return -1;
@@ -299,7 +310,7 @@ bool ni_cache_header_ok(const char *line, size_t len, const char *tag)
     if (digits == 0 || (i < len && line[i] != ' ')) {
         return false;
     }
-    return v == NI_CACHE_VERSION;
+    return v == cache_version_of(tag);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -493,7 +504,12 @@ bool ni_source_decode(const char *line, size_t len, ni_source_t *out)
     if (!cur_bool(&c, &s.enabled)) return false;
     if (!cur_u8(&c, &s.priority)) return false;
     if (!cur_u8(&c, &s.type) || s.type > NI_SRC_TYPE_LOCAL) return false;
+    /* Codes 0..3 are the legacy online variants; only 4 means local. */
+    if (s.type != NI_SRC_TYPE_LOCAL) {
+        s.type = NI_SRC_TYPE_ONLINE;
+    }
     if (!cur_u8(&c, &s.parser) || s.parser > NI_SUB_FMT_YAML + 1) return false;
+    s.parser = 0; /* format is always auto-detected now */
     if (!cur_str(&c, s.name, sizeof(s.name))) return false;
     if (!cur_str(&c, s.url, sizeof(s.url))) return false;
     if (!cur_u32(&c, &interval)) return false;

@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS github_sources (
     source_id      INTEGER NOT NULL,          -- 1..65535, unique per device
     name           TEXT NOT NULL DEFAULT '',
     url            TEXT NOT NULL,
-    type           TEXT NOT NULL DEFAULT 'raw',
+    type           TEXT NOT NULL DEFAULT 'online',   -- 'online' | 'local'
     parser         TEXT NOT NULL DEFAULT 'auto',
     priority       INTEGER NOT NULL DEFAULT 0,
     enabled        INTEGER NOT NULL DEFAULT 1,

@@ -82,8 +82,8 @@ ON CONFLICT(device) DO UPDATE SET
 INSERT INTO github_sources
   (device, source_id, name, url, type, parser, priority, enabled, fetch_interval_s, max_download, updated_at)
 VALUES
-  ('ni-one', 1, 'list-a', 'https://raw.githubusercontent.com/<user>/<repo>/main/list.txt', 'raw', 'auto', 0, 1, 3600, 262144, unixepoch()),
-  ('ni-one', 2, 'sub-b',  'https://example.com/sub/base64.txt', 'http', 'base64', 1, 1, 7200, 262144, unixepoch());
+  ('ni-one', 1, 'list-a', 'https://raw.githubusercontent.com/<user>/<repo>/main/list.txt', 'online', 'auto', 0, 1, 3600, 262144, unixepoch()),
+  ('ni-one', 2, 'sub-b',  'https://example.com/sub/base64.txt', 'online', 'auto', 1, 1, 7200, 262144, unixepoch());
 ```
 
 > 每次修改 `system_configs` 记得 `version = version + 1`，方便在设备 `/api/cloud` 里核对。

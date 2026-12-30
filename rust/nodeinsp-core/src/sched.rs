@@ -131,7 +131,12 @@ fn claimable(e: &Entry, now: u32) -> bool {
 
 /// Current status. `online` is the device's view of its own connectivity: when
 /// false the queue is not examined and nothing is claimed (§6.3).
-pub fn status(q: &[Entry], cfg: &Config, online: bool) -> Status {
+///
+/// `now` must be the same clock [`pick`] uses. Comparing `next_due` against
+/// `u32::MAX` instead reported every future retest as due (the wrap-safe
+/// comparison treats `MAX` as "before every due time"), so a queue waiting on
+/// backoff answered `Ready` and the device claimed nothing.
+pub fn status(q: &[Entry], cfg: &Config, online: bool, now: u32) -> Status {
     if q.is_empty() {
         return Status::Empty;
     }
@@ -142,7 +147,7 @@ pub fn status(q: &[Entry], cfg: &Config, online: bool) -> Status {
         return Status::Busy;
     }
     for e in q {
-        if claimable(e, u32::MAX) {
+        if claimable(e, now) {
             return Status::Ready;
         }
     }
@@ -323,7 +328,7 @@ mod tests {
     #[test]
     fn offline_blocks_everything() {
         let q = [entry(1, 0)];
-        assert_eq!(status(&q, &cfg(), false), Status::BlockedOffline);
+        assert_eq!(status(&q, &cfg(), false, 100), Status::BlockedOffline);
         assert_eq!(pick(&q, &cfg(), false, 100), None);
         assert_eq!(wait_s(&q, &cfg(), false, 100), u32::MAX);
         let mut q = q;
@@ -332,7 +337,7 @@ mod tests {
 
     #[test]
     fn empty_queue_is_empty() {
-        assert_eq!(status(&[], &cfg(), true), Status::Empty);
+        assert_eq!(status(&[], &cfg(), true, 0), Status::Empty);
         assert_eq!(pick(&[], &cfg(), true, 0), None);
         assert_eq!(wait_s(&[], &cfg(), true, 0), u32::MAX);
     }
@@ -363,7 +368,7 @@ mod tests {
         let mut q = vec![entry(1, 0), entry(2, 0)];
         let cfg = cfg();
         assert!(claim(&mut q, 0, &cfg, true, 10));
-        assert_eq!(status(&q, &cfg, true), Status::Busy);
+        assert_eq!(status(&q, &cfg, true, 10), Status::Busy);
         assert_eq!(pick(&q, &cfg, true, 10), None);
         // A second slot opens when the config allows it.
         let wide = Config::from_raw(2, 12_000, RETEST_DEFAULT_S);

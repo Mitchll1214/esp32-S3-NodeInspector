@@ -830,10 +830,9 @@ int ni_cloud_parse_sources(const char *body, ni_source_t *out, size_t max)
                  ni_json_get_str(it, "name", "cloud"));
         snprintf(s.url, sizeof(s.url), "%s", url);
         s.enabled = ni_json_get_bool(it, "enabled", true);
-        const char *type = ni_json_get_str(it, "type", "raw");
+        const char *type = ni_json_get_str(it, "type", "online");
         s.type = ni_src_type_parse(type);
-        const char *parser = ni_json_get_str(it, "parser", "auto");
-        s.parser = ni_src_parser_parse(parser);
+        s.parser = 0; /* format is always auto-detected */
         const long prio = ni_json_get_int(it, "priority", 0);
         s.priority = (uint8_t)(prio < 0 ? 0 : (prio > 255 ? 255 : prio));
         const long fi = ni_json_get_int(it, "fetch_interval_s", 0);

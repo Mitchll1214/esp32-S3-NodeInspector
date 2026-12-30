@@ -28,9 +28,28 @@ pub const TAG_NODES: &str = "ninod";
 pub const TAG_SEEN: &str = "niseen";
 pub const TAG_PROGRESS: &str = "niprg";
 
-/// On-flash format version. A row from a different version is discarded, never
+/// On-flash format version for files that hold no fingerprint (`sources.dat`,
+/// `progress.dat`). A row from a different version is discarded, never
 /// reinterpreted: an old file must not be read as if it were this one.
 pub const FORMAT_VERSION: u32 = 1;
+
+/// On-flash format version for files that persist a node fingerprint
+/// (`nodes.dat`, `seen.dat`). The v2 fingerprint layout hashes every
+/// wire-affecting field (BUG-01), so a row written by a v1 build carries a
+/// value this build never computes again: keeping it would fill the node table
+/// with rows no lookup can hit and no eviction can clear. Those two files are
+/// discarded (and rebuilt) on upgrade; the fingerprint-free files stay on
+/// [`FORMAT_VERSION`] so the operator's configuration survives.
+pub const FORMAT_VERSION_FP: u32 = 2;
+
+/// The on-flash version a given file tag carries.
+fn version_of(tag: &str) -> u32 {
+    if tag == TAG_NODES || tag == TAG_SEEN {
+        FORMAT_VERSION_FP
+    } else {
+        FORMAT_VERSION
+    }
+}
 
 /// Worst-case encoded line the device budgets for. Encoding accepts any buffer
 /// length; this is the size the filesystem layer allocates per row.
@@ -58,54 +77,54 @@ pub const SEEN_CAP_MAX: u32 = 65_536;
 /* ------------------------------------------------------------------------- */
 
 /// Where a source's body comes from.
+///
+/// Two forms only, matching `ni_src_type_t` in `nodeinsp/cache.h`: every
+/// remote shape (plain HTTPS file, GitHub raw/blob/API URL, generic
+/// subscription URL) is one `Online` kind because the body format is always
+/// sniffed, and a pasted list is `Local`. The codes are the on-flash values
+/// older builds wrote: 0 was "raw" and 4 was "local", while 1..3 were the
+/// retired repo/api/http variants, so any code in 1..=4 that is not local
+/// reads back as online.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
 pub enum SrcType {
-    /// GitHub raw / any plain HTTPS file.
+    /// Anything fetched over http(s).
     #[default]
-    Raw = 0,
-    /// github.com blob URL.
-    Repo = 1,
-    /// api.github.com contents endpoint.
-    Api = 2,
-    /// Generic subscription URL.
-    Http = 3,
+    Online = 0,
     /// Node list pasted into the web UI. There is no address to fetch, so the
     /// collector ingests the pasted body and the scheduler skips it.
     Local = 4,
 }
 
 impl SrcType {
-    pub fn name(self) -> &'static str {
-        match self {
-            SrcType::Repo => "repo",
-            SrcType::Api => "api",
-            SrcType::Http => "http",
-            SrcType::Local => "local",
-            SrcType::Raw => "raw",
+    /// Any non-local code is an online source: 0 is today's value, 1..3 are
+    /// the retired raw/repo/api/http split, which sanitizing folds into online.
+    pub fn from_raw(code: u8) -> SrcType {
+        if code == SrcType::Local as u8 {
+            SrcType::Local
+        } else {
+            SrcType::Online
         }
     }
 
-    /// Parse "raw"/"repo"/"api"/"http"/"local"; unknown -> `Raw`.
+    pub fn name(self) -> &'static str {
+        match self {
+            SrcType::Local => "local",
+            SrcType::Online => "online",
+        }
+    }
+
+    /// Parse "online"/"local"; the legacy "raw"/"repo"/"api"/"http" names all
+    /// describe a remote source and map to online. Unknown -> `Online`.
     pub fn parse(s: &str) -> SrcType {
         match s {
-            "repo" => SrcType::Repo,
-            "api" => SrcType::Api,
-            "http" => SrcType::Http,
             "local" | "paste" => SrcType::Local,
-            _ => SrcType::Raw,
+            _ => SrcType::Online,
         }
     }
 
     pub fn from_code(code: u8) -> Option<SrcType> {
-        match code {
-            0 => Some(SrcType::Raw),
-            1 => Some(SrcType::Repo),
-            2 => Some(SrcType::Api),
-            3 => Some(SrcType::Http),
-            4 => Some(SrcType::Local),
-            _ => None,
-        }
+        (code <= SrcType::Local as u8).then(|| SrcType::from_raw(code))
     }
 }
 
@@ -208,7 +227,7 @@ impl Source {
             priority: 100,
             name: FixedStr::new(),
             url: FixedStr::new(),
-            kind: SrcType::Raw,
+            kind: SrcType::Online,
             parser: 0,
             fetch_interval_s: 3600,
             max_download: 512 * 1024,
@@ -413,7 +432,7 @@ pub fn header(out: &mut [u8], tag: &str, extra: &str) -> Option<usize> {
     let mut w = Writer::new(out);
     w.raw(tag.as_bytes())?;
     w.raw(b" ")?;
-    w.num(FORMAT_VERSION)?;
+    w.num(version_of(tag))?;
     if !extra.is_empty() {
         w.raw(b" ")?;
         w.raw(extra.as_bytes())?;
@@ -443,7 +462,7 @@ pub fn header_ok(line: &[u8], tag: &str) -> bool {
     if digits == 0 || (i < line.len() && line[i] != b' ') {
         return false;
     }
-    v == FORMAT_VERSION
+    v == version_of(tag)
 }
 
 /* ------------------------------------------------------------------------- */
@@ -886,6 +905,25 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_files_use_their_own_version() {
+        // nodes.dat / seen.dat persist fingerprints whose layout changed in v2
+        // (BUG-01): a v1 row would name a node this build never computes again,
+        // so it must be rejected rather than loaded into the node table.
+        let mut buf = [0u8; 64];
+        for tag in [TAG_NODES, TAG_SEEN] {
+            let n = header(&mut buf, tag, "").unwrap();
+            assert!(buf[..n].ends_with(b" 2"), "{tag} must be v2");
+            assert!(header_ok(&buf[..n], tag));
+            assert!(!header_ok(&[tag.as_bytes(), b" 1"].concat(), tag));
+        }
+        // A fingerprint-free file keeps v1 so an upgrade keeps the operator's
+        // configured sources.
+        let n = header(&mut buf, TAG_PROGRESS, "").unwrap();
+        assert_eq!(&buf[..n], b"niprg 1");
+        assert!(header_ok(&buf[..n], TAG_PROGRESS));
+    }
+
+    #[test]
     fn source_round_trips_with_hostile_text() {
         let mut s = Source::defaults(7);
         s.name.set("测试\tsource");
@@ -917,7 +955,7 @@ mod tests {
         let line = b"3\t1\t50\t0\t0\tname\thttps://a.example/x\t3600\t4096\t0\t1\t0\t0\t0\t200\t4\t\t";
         let s = decode_source(line).unwrap();
         assert_eq!(s.source_id, 3);
-        assert_eq!(s.kind, SrcType::Raw);
+        assert_eq!(s.kind, SrcType::Online);
         assert_eq!(s.probe_at, 0);
         assert_eq!(s.probe_verdict, 0);
     }
@@ -1013,19 +1051,59 @@ mod tests {
     }
 
     #[test]
+    fn decode_source_accepts_legacy_type_codes() {
+        // A row written before the kind was collapsed carries 0 (raw) or 3
+        // (http). Both must decode as online instead of dropping the source.
+        for code in [0u8, 1, 2, 3] {
+            let line = format!(
+                "3\t1\t50\t{code}\t0\tname\thttps://a.example/x\t3600\t4096\t0\t1\t0\t0\t0\t200\t4\t\t"
+            );
+            let s = decode_source(line.as_bytes()).expect("legacy row must decode");
+            assert_eq!(s.kind, SrcType::Online, "code {code}");
+        }
+        // 4 stays local, and an unknown code is still refused.
+        let local =
+            b"3\t1\t50\t4\t0\tpaste\t\t3600\t4096\t0\t1\t0\t0\t0\t200\t4\t\t";
+        assert_eq!(decode_source(local).unwrap().kind, SrcType::Local);
+        assert!(decode_source(b"3\t1\t50\t5\t0\tx\thttps://a.example/x\t3600\t4096\t0\t1\t0\t0\t0\t200\t4\t\t").is_none());
+    }
+
+    #[test]
     fn local_source_needs_no_url_but_online_one_does() {
         let mut s = Source::defaults(1);
         assert_eq!(s.validate(), Some("url empty"));
         s.kind = SrcType::Local;
         assert_eq!(s.validate(), None);
 
-        s.kind = SrcType::Raw;
+        s.kind = SrcType::Online;
         s.url.set("ftp://example.com/x");
         assert_eq!(s.validate(), Some("url must be http(s)"));
         s.url.set("https://example.com/a b");
         assert_eq!(s.validate(), Some("url has control chars"));
         s.url.set("https://example.com/x");
         assert_eq!(s.validate(), None);
+    }
+
+    #[test]
+    fn source_type_collapses_legacy_codes_into_online() {
+        // Only "local" survives as its own kind. Codes 0..3 were the retired
+        // raw/repo/api/http split: the body format is sniffed now, so reading
+        // an old row back must say "online" rather than fail to decode.
+        for code in 0u8..=3 {
+            assert_eq!(SrcType::from_raw(code), SrcType::Online, "code {code}");
+            assert_eq!(SrcType::from_code(code), Some(SrcType::Online), "code {code}");
+        }
+        assert_eq!(SrcType::from_raw(4), SrcType::Local);
+        assert_eq!(SrcType::from_code(4), Some(SrcType::Local));
+        assert_eq!(SrcType::from_code(5), None);
+        // Names: the UI and the cloud payload only ever see these two.
+        assert_eq!(SrcType::Online.name(), "online");
+        assert_eq!(SrcType::Local.name(), "local");
+        for legacy in ["raw", "repo", "api", "http", "online"] {
+            assert_eq!(SrcType::parse(legacy), SrcType::Online, "{legacy}");
+        }
+        assert_eq!(SrcType::parse("local"), SrcType::Local);
+        assert_eq!(SrcType::parse("paste"), SrcType::Local);
     }
 
     #[test]

@@ -214,7 +214,7 @@ const char *ni_cloud_send_name(ni_cloud_send_t r);
  *              "retest_interval_min":30,"batch_upload_size":20,
  *              "sync_interval_s":300,"max_retry":3,"retest_on_fail":true},
  *    "sources":[{"source_id":1,"name":"list-a","url":"https://...",
- *                "type":"raw","parser":"auto","priority":0,"enabled":true,
+ *                "type":"online","priority":0,"enabled":true,
  *                "fetch_interval_s":3600,"max_download":262144,
  *                "batch_size":0}],
  *    "version":17}

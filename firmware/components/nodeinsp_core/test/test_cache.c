@@ -35,15 +35,25 @@ static void test_header(void)
 {
     char h[64];
     const int n = ni_cache_header(h, sizeof(h), NI_CACHE_TAG_NODES, NULL);
-    NI_CHECK(n == (int)strlen("ninod 1"));
+    /* nodes.dat stores fingerprints, which changed layout in v2 (BUG-01): a
+     * v1 row would hold a value this build never computes again. */
+    NI_CHECK(n == (int)strlen("ninod 2"));
     NI_CHECK(ni_cache_header_ok(h, (size_t)n, NI_CACHE_TAG_NODES));
     /* A different tag, a different version, or a short/garbage line is refused:
      * a foreign file must never be parsed as nodes. */
     NI_CHECK(!ni_cache_header_ok(h, (size_t)n, NI_CACHE_TAG_SOURCES));
-    NI_CHECK(!ni_cache_header_ok("ninod 2", 7, NI_CACHE_TAG_NODES));
+    NI_CHECK(!ni_cache_header_ok("ninod 1", 7, NI_CACHE_TAG_NODES));
+    NI_CHECK(!ni_cache_header_ok("niseen 1", 8, NI_CACHE_TAG_SEEN));
     NI_CHECK(!ni_cache_header_ok("ninod", 5, NI_CACHE_TAG_NODES));
-    NI_CHECK(!ni_cache_header_ok("ninod 1x", 8, NI_CACHE_TAG_NODES));
+    NI_CHECK(!ni_cache_header_ok("ninod 2x", 8, NI_CACHE_TAG_NODES));
     NI_CHECK(!ni_cache_header_ok("", 0, NI_CACHE_TAG_NODES));
+
+    /* sources.dat carries no fingerprint: it stays on v1 so an upgrade keeps
+     * the operator's configured sources. */
+    char hs[64];
+    const int ns = ni_cache_header(hs, sizeof(hs), NI_CACHE_TAG_SOURCES, NULL);
+    NI_CHECK(ns == (int)strlen("nisrc 1"));
+    NI_CHECK(ni_cache_header_ok(hs, (size_t)ns, NI_CACHE_TAG_SOURCES));
 
     /* An optional trailer (e.g. a timestamp) is accepted. */
     char h2[64];
@@ -58,7 +68,7 @@ static void test_source_roundtrip(void)
     ni_source_defaults(&s, 3);
     strcpy(s.name, "My\tsource");
     strcpy(s.url, "https://raw.githubusercontent.com/u/r/main/list.txt");
-    s.type = NI_SRC_TYPE_API;
+    s.type = NI_SRC_TYPE_ONLINE;
     s.parser = NI_SUB_FMT_BASE64 + 1;
     s.priority = 7;
     s.fetch_interval_s = 1800;
@@ -91,8 +101,10 @@ static void test_source_roundtrip(void)
         NI_CHECK(back.source_id == 3);
         NI_CHECK(back.enabled == true);
         NI_CHECK(back.priority == 7);
-        NI_CHECK(back.type == NI_SRC_TYPE_API);
-        NI_CHECK(back.parser == NI_SUB_FMT_BASE64 + 1);
+        NI_CHECK(back.type == NI_SRC_TYPE_ONLINE);
+        /* The container format is always auto-detected now, so a stored
+         * parser hint is dropped on decode. */
+        NI_CHECK(back.parser == 0);
         NI_CHECK_STR_EQ(back.name, "My\tsource");
         NI_CHECK_STR_EQ(back.url, s.url);
         NI_CHECK(back.fetch_interval_s == 1800);
@@ -151,7 +163,7 @@ static void test_source_local_validate(void)
     s.max_download = 4096;
     NI_CHECK(ni_source_validate(&s) == NULL);
     /* A remote source with the same empty url is still refused. */
-    s.type = NI_SRC_TYPE_RAW;
+    s.type = NI_SRC_TYPE_ONLINE;
     NI_CHECK(ni_source_validate(&s) != NULL);
 }
 
@@ -174,10 +186,10 @@ static void test_source_local_codec(void)
     /* The local type must survive sanitize unchanged (no clamp to RAW). */
     NI_CHECK(ni_source_sanitize(&back) == false);
     NI_CHECK(back.type == NI_SRC_TYPE_LOCAL);
-    /* One past the last type is still clamped to RAW. */
+    /* One past the last type is folded back to ONLINE. */
     s.type = NI_SRC_TYPE_LOCAL + 1;
     NI_CHECK(ni_source_sanitize(&s) == true);
-    NI_CHECK(s.type == NI_SRC_TYPE_RAW);
+    NI_CHECK(s.type == NI_SRC_TYPE_ONLINE);
 }
 
 static void test_source_sanitize(void)
@@ -193,7 +205,7 @@ static void test_source_sanitize(void)
     NI_CHECK(s.fetch_interval_s == 60);
     NI_CHECK(s.max_download == 4096);
     NI_CHECK(s.batch_size == 0); /* reset to "use the device default" */
-    NI_CHECK(s.type == NI_SRC_TYPE_RAW);
+    NI_CHECK(s.type == NI_SRC_TYPE_ONLINE);
     NI_CHECK(s.parser == 0);
     /* Already valid: reports "unchanged". */
     NI_CHECK(ni_source_sanitize(&s) == false);
@@ -201,15 +213,19 @@ static void test_source_sanitize(void)
 
 static void test_names(void)
 {
-    NI_CHECK_STR_EQ(ni_src_type_name(NI_SRC_TYPE_RAW), "raw");
-    NI_CHECK_STR_EQ(ni_src_type_name(NI_SRC_TYPE_API), "api");
+    NI_CHECK_STR_EQ(ni_src_type_name(NI_SRC_TYPE_ONLINE), "online");
+    NI_CHECK_STR_EQ(ni_src_type_name(NI_SRC_TYPE_LOCAL), "local");
     NI_CHECK_STR_EQ(ni_src_status_name(NI_SRC_STATUS_NOT_MODIFIED), "not_modified");
     NI_CHECK_STR_EQ(ni_src_parser_name(0), "auto");
     NI_CHECK_STR_EQ(ni_src_parser_name(NI_SUB_FMT_YAML + 1), "yaml");
-    NI_CHECK(ni_src_type_parse("repo") == NI_SRC_TYPE_REPO);
-    NI_CHECK(ni_src_type_parse("bogus") == NI_SRC_TYPE_RAW);
-    NI_CHECK(ni_src_type_parse(NULL) == NI_SRC_TYPE_RAW);
-    NI_CHECK_STR_EQ(ni_src_type_name(NI_SRC_TYPE_LOCAL), "local");
+    /* Only two kinds exist now; every legacy online spelling folds to ONLINE. */
+    NI_CHECK(ni_src_type_parse("online") == NI_SRC_TYPE_ONLINE);
+    NI_CHECK(ni_src_type_parse("raw") == NI_SRC_TYPE_ONLINE);
+    NI_CHECK(ni_src_type_parse("repo") == NI_SRC_TYPE_ONLINE);
+    NI_CHECK(ni_src_type_parse("api") == NI_SRC_TYPE_ONLINE);
+    NI_CHECK(ni_src_type_parse("http") == NI_SRC_TYPE_ONLINE);
+    NI_CHECK(ni_src_type_parse("bogus") == NI_SRC_TYPE_ONLINE);
+    NI_CHECK(ni_src_type_parse(NULL) == NI_SRC_TYPE_ONLINE);
     NI_CHECK(ni_src_type_parse("local") == NI_SRC_TYPE_LOCAL);
     NI_CHECK(ni_src_type_parse("paste") == NI_SRC_TYPE_LOCAL);
     NI_CHECK(ni_src_parser_parse("base64") == NI_SUB_FMT_BASE64 + 1);
