@@ -1,4 +1,4 @@
-//! Check scheduling policy: which node runs next, how many at once, when to
+//! Proxy-check scheduling policy: which proxy runs next, how many at once, when to
 //! retest.
 //!
 //! The device layer owns the worker task and the sockets; this module owns the
@@ -7,12 +7,12 @@
 //!
 //! * concurrency is capped (1 to start, 2 once the link is stable);
 //! * every check has a deadline, and an overrunning worker is reclaimed;
-//! * a failed node is retried after a backoff, never in a hot loop;
+//! * a failed proxy is retried after a backoff, never in a hot loop;
 //! * a device-side failure (offline) stops the scheduler instead of walking the
-//!   queue marking every node down.
+//!   queue marking every proxy down.
 //!
 //! The queue is a caller-owned slice of [`Entry`], addressed by fingerprint so
-//! the device layer never holds two views of the same node.
+//! the device layer never holds two views of the same proxy.
 
 use crate::check::{
     retest_interval_clamp, timeout_clamp, Outcome, RETEST_DEFAULT_S, RETEST_MIN_S,
@@ -24,7 +24,7 @@ pub const DONE_FAR: u32 = 0xF000_0000;
 
 /// Minimum delay before a `Busy` / `DeviceOffline` entry may be re-claimed.
 ///
-/// These are not verdicts on the node, but re-arming at `now` lets a
+/// These are not verdicts on the proxy, but re-arming at `now` lets a
 /// fast-failing check spin claim→complete in a tight loop. One second is far
 /// below any retest interval yet breaks that loop.
 pub const NORETRO_RETRY_S: u32 = 1;
@@ -32,7 +32,7 @@ pub const NORETRO_RETRY_S: u32 = 1;
 pub const CONCURRENCY_MIN: u32 = 1;
 pub const CONCURRENCY_MAX: u32 = 2;
 
-/// Longest backoff a repeatedly failing node can reach.
+/// Longest backoff a repeatedly failing proxy can reach.
 pub const BACKOFF_MAX_S: u32 = 6 * 3600;
 
 pub fn concurrency_clamp(configured: u32) -> u32 {
@@ -46,7 +46,8 @@ pub struct Entry {
     pub fingerprint: u32,
     /// Same-server grouping, for fairness across endpoints.
     pub endpoint: u32,
-    pub protocol: u8,
+    /// [`crate::proxy::Kind::code`] of the stored line.
+    pub kind: u8,
     /// Higher runs first.
     pub priority: u8,
     pub in_flight: bool,
@@ -215,7 +216,7 @@ pub fn claim(q: &mut [Entry], index: usize, cfg: &Config, online: bool, now: u32
 }
 
 /// Backoff for a retest: the base interval, doubled per consecutive failure, up
-/// to [`BACKOFF_MAX_S`] so a dead node is retried rarely and never in a loop.
+/// to [`BACKOFF_MAX_S`] so a dead proxy is retried rarely and never in a loop.
 pub fn backoff_s(base_s: u32, fail_count: u16) -> u32 {
     let base = if base_s < RETEST_MIN_S { RETEST_MIN_S } else { base_s };
     let mut v = base;
@@ -245,12 +246,12 @@ pub fn complete(q: &mut [Entry], index: usize, outcome: Outcome, cfg: &Config, n
         }
         // Terminal: never claim again this pass.
         Outcome::Unsupported | Outcome::ConfigError => e.next_due = DONE_FAR,
-        // Not a verdict on the node: retry once resources/network recover, but
+        // Not a verdict on the proxy: retry once resources/network recover, but
         // never at `now` (that is the hot-loop this constant exists to break).
         Outcome::Busy | Outcome::DeviceOffline => {
             e.next_due = now.saturating_add(NORETRO_RETRY_S)
         }
-        // Node fault: back off.
+        // Proxy fault: back off.
         _ => e.next_due = now.saturating_add(backoff_s(cfg.retest_s, 1)),
     }
 }
