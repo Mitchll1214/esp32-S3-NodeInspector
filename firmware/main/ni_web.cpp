@@ -365,6 +365,29 @@ static esp_err_t api_control_stop(httpd_req_t *req)
     return send_json(req, "{\"ok\":true,\"state\":\"stopping\"}");
 }
 
+/* DELETE /api/checks/logs: drop the checker's own scheduler log ("清空" on the
+ * overview's 状态变化 panel). The state-machine history is not touched. */
+static esp_err_t api_checks_log_clear(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    ni_checker_log_clear();
+    return send_json(req, "{\"ok\":true,\"cleared\":\"logs\"}");
+}
+
+/* DELETE /api/checks/history: drop the completed-check ring ("清空" on the
+ * 检测历史 page). Node rows keep their last_check/success/fail counters: those
+ * are facts about a node, not lines in this table. */
+static esp_err_t api_checks_history_clear(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    ni_checker_history_clear();
+    return send_json(req, "{\"ok\":true,\"cleared\":\"history\"}");
+}
+
 /* ------------------------------------------------------------------------- */
 /* Config                                                                     */
 /* ------------------------------------------------------------------------- */
@@ -1355,18 +1378,31 @@ static const char NI_INDEX_HTML[] =
     "vWifi></div></div><div class=card><div class=kv id=ovKv></div></div><div class=card><h3 style='m"
     "argin:0 0 8px'>检测</h3><div class=kv id=ckKv></div><div class=row style='margin-top:12px'><bu"
     "tton class=act id=btnRunAll>全部重新检测</button><button class=act id=btnRefNodes>刷新"
-    "节点</button><span class=dim id=ckStatus></span></div></div><div class=card><h3 style='margin:"
-    "0 0 8px'>状态变化</h3><div class=log id=ovLog></div></div></section><section id=p-nd class=h"
-    "ide><div class=card><div class=row><div class=grow><label>筛选（服务器 / 指纹 / 协议"
-    "）</label><input id=ndFilter placeholder='例如 1.2.3.4 或 vless'></div><div><label>状态</l"
-    "abel><select id=ndState><option value=''>全部</option><option>valid</option><option>retest</op"
-    "tion><option>invalid</option><option>pending</option><option>unsupported</option><option>config_"
-    "error</option><option>timeout</option><option>auth_failed</option></select></div></div><div clas"
-    "s=row style='margin-top:10px'><span class=dim id=ndInfo></span><span class=grow></span><button c"
-    "lass=act id=ndPrev>上一页</button><button class=act id=ndNext>下一页</button></div></div><"
+    "节点</button><span class=dim id=ckStatus></span></div></div><div class=card><div class=row><h3 "
+    "style='margin:0'>状态变化</h3><span class=grow></span><button class=act mini id=btnClrLog>"
+    "清空</button></div><div class=log id=ovLog></div></div></section><section id=p-nd class=h"
+    "ide><div class=card><div class=row><div class=grow><label>筛选（服务器 / 指纹）</label><inpu"
+    "t id=ndFilter placeholder='例如 1.2.3.4 或 1a2b3c4d'></div><div><label>协议</label><selec"
+    "t id=ndProto><option value=''>全部</option><option value=vless>vless</option><option v"
+    "alue=vmess>vmess</option><option value=trojan>trojan</option><option value=ss>ss</option>"
+    "<option value=hysteria2>hysteria2</option><option value=socks>socks</option><option value"
+    "=http>http</option><option value=other>其他</option></select></div><div><label>状态</l"
+    "abel><select id=ndState><option value=''>全部</option><option value=valid>有效</option>"
+    "<option value=retest>复检</option><option value=invalid>失效</option><option value=pending>"
+    "待检测</option><option value=checking>检测中</option><option value=unsupported>不支持</option>"
+    "<option value=config_error>配置错误</option><option value=timeout>超时</option>"
+    "<option value=auth_failed>认证失败</option><option value=tls_error>TLS 错误</option>"
+    "<option value=remote_error>远端错误</option><option value=network_error>网络错误</option></s"
+    "elect></div></div><div class=row style='margin-top:10px'><span class=dim id=ndInfo></span><spa"
+    "n class=grow></span><button class=act id=btnCopyNd>复制结果</button><button class=act id=n"
+    "dPrev>上一页</button><button class=act id=ndNext>下一页</button></div></div><"
     "div class=card><table><thead><tr><th>服务器</th><th>协议</th><th>状态</th><th>延迟</th>"
-    "<th>成败</th><th>最后检测</th><th></th></tr></thead><tbody id=ndBody></tbody></table></div"
-    "></section><section id=p-hi class=hide><div class=card><table><thead><tr><th>时间</th><th>指"
+    "<th>成败</th><th style='cursor:pointer;white-space:nowrap' id=thLastCheck title='点击按最后检测"
+    "时间排序'>最后检测 <span class=dim id=ndSortMark></span></th><th></th></tr></thead><tbody i"
+    "d=ndBody></tbody></table></div>"
+    "></section><section id=p-hi class=hide><div class=card><div class=row><span class=dim id=hiInfo>"
+    "</span><span class=grow></span><button class=act id=btnClrHi>清空历史</button></div></div><div"
+    " class=card><table><thead><tr><th>时间</th><th>指"
     "纹</th><th>协议</th><th>结果</th><th>阶段</th><th>延迟</th><th>原因</th><th>检测器"
     "</th></tr></thead><tbody id=hiBody></tbody></table></div></section><section id=p-sr class=hide><"
     "div class=card><div class=row><span class=dim id=srHint>勾选要启用的数据源，用 ↑↓"
@@ -1522,7 +1558,7 @@ static const char NI_INDEX_HTML[] =
     "tor(s)};var GRP={valid:'ok',ok:'ok',retest:'warn',pending:'warn',timeout:'warn',unsupported:'dim"
     "',config_error:'bad',invalid:'bad',auth_failed:'bad',tls_error:'bad',remote_error:'bad',network_"
     "error:'dim'};var ST={ok:'有效',valid:'有效',invalid:'失效',retest:'复检',pending:'待检"
-    "测',unsupported:'不支持',config_error:'配置错误',timeout:'超时',auth_failed:'认证失"
+    "测',checking:'检测中',unsupported:'不支持',config_error:'配置错误',timeout:'超时',auth_failed:'认证失"
     "败',tls_error:'TLS 错误',tls_untrusted:'证书不可信',remote_error:'远端错误',network_"
     "error:'网络错误',device_offline:'设备离线',proxy_error:'代理请求失败',protocol_err"
     "or:'协议错误',dns_error:'域名解析失败',connect_error:'连接失败'};var SS={idle:'空"
@@ -1541,7 +1577,7 @@ static const char NI_INDEX_HTML[] =
     "var c=s.charCodeAt(i);if(c===38)o+='&amp;';else if(c===60)o+='&lt;';else if(c===62)o+='&gt;';els"
     "e if(c===34)o+='&quot;';else if(c===39)o+='&#39;';else o+=s.charAt(i)}return o}function toast(m,"
     "k){var d=el('div',k||'',esc(m));$('#toast').appendChild(d);setTimeout(function(){d.remove()},420"
-    "0)}var tab='ov',ndOff=0,NDN=20,ndTotal=0;var srcRows=[],srcLocked=false;function api(path,opt){o"
+    "0)}var tab='ov',ndOff=0,NDN=20,ndTotal=0,ndSort='';var srcRows=[],srcLocked=false;function api(path,opt){o"
     "pt=opt||{};var h={'Content-Type':'application/json'};return fetch(path,{method:opt.method||'GET'"
     ",headers:h,body:opt.body?JSON.stringify(opt.body):undefined,credentials:'same-origin'}).then(fun"
     "ction(r){return r.json().catch(function(){return {ok:false,error:'HTTP '+r.status}}).then(functi"
@@ -1551,6 +1587,10 @@ static const char NI_INDEX_HTML[] =
     "on ago(u){if(!u)return '-';var s=Math.max(0,Math.floor(Date.now()/1000-u));if(s<60)return s+' "
     "秒前';if(s<3600)return Math.floor(s/60)+' 分钟前';if(s<86400)return Math.floor(s/3600)+' "
     "小时前';return Math.floor(s/86400)+' 天前'}"
+    "/* 0 = the device clock has not been set by SNTP yet: show 未同步 instead of a 1970 date. */"
+    "function tsFull(u){if(!u)return '<span class=dim>未同步</span>';var d=new Date(u*1000);"
+    "return d.toLocaleString('zh-CN',{hour12:false})}"
+    "function tsAgo(u){return u?esc(ago(u)):'<span class=dim>未同步</span>'}"
     "function fmtDur(ms){var s=Math.max(0,Math.floor((+ms||0)/1000));if(s<60)return s+' 秒';"
     "var m=Math.floor(s/60);if(m<60)return m+' 分 '+(s%60)+' 秒';"
     "var h=Math.floor(m/60);if(h<24)return h+' 小时 '+(m%60)+' 分';"
@@ -1583,16 +1623,25 @@ static const char NI_INDEX_HTML[] =
     "div><span>队列</span><b>'+k.sched.queue+'</b></div>';$('#ckStatus').textContent='调度: '+(SS"
     "[k.sched.status]||k.sched.status||'—')+' · 上次: '+(ST[l.result]||RST[l.result]||l.result)+"
     "' '+(RSN[l.reason]||l.reason)+' ('+l.latency_ms+' ms)'})}).catch(function(e){toast('读取失败"
-    ": '+e.message,'bad')})}function loadNodes(){var q='/api/nodes?offset='+ndOff+'&limit='+NDN;retur"
-    "n api(q).then(function(j){ndTotal=j.total;var f=($('#ndFilter').value||'').toLowerCase(),st=$('#"
-    "ndState').value;var rows=j.nodes.filter(function(n){if(st&&n.state!==st)return false;if(!f)retur"
-    "n true;return (n.uri||'').toLowerCase().indexOf(f)>=0||n.fp.indexOf(f)>=0||n.proto.indexOf(f)>=0"
-    "});$('#ndInfo').textContent='共 '+j.total+' 个节点，显示 '+(j.nodes.length?ndOff+1:0)+'-'"
-    "+(ndOff+j.nodes.length);var tb=$('#ndBody');tb.innerHTML='';rows.forEach(function(n){var host=n."
-    "uri?((n.uri.split('://')[1]||'').split(/[?#]/)[0]):'-';var tr=el('tr','','<td><code>'+esc(host)+"
+    ": '+e.message,'bad')})}function ndHost(n){return n.uri?((n.uri.split('://')[1]||'').split(/[?#]/)[0]):'-'}"
+    "/* Rows left after the current 筛选(文本/协议/状态) and 排序. The renderer and 复制结果 both go"
+    " * through here, so they can never disagree about what 当前查询结果 means. */"
+    "function ndFilterRows(rows){var st=$('#ndState').value,pr=$('#ndProto').value,"
+    "f=($('#ndFilter').value||'').trim().toLowerCase();"
+    "var out=(rows||[]).filter(function(n){if(st&&n.state!==st)return false;"
+    "if(pr&&n.proto!==pr)return false;if(!f)return true;"
+    "return (n.uri||'').toLowerCase().indexOf(f)>=0||n.fp.indexOf(f)>=0||ndHost(n).toLowerCase().indexOf(f)>=0});"
+    "if(ndSort==='desc')out.sort(function(a,b){return (b.last_check||0)-(a.last_check||0)});"
+    "else if(ndSort==='asc')out.sort(function(a,b){return (a.last_check||0)-(b.last_check||0)});return out}"
+    "function loadNodes(){var q='/api/nodes?offset='+ndOff+'&limit='+NDN;return api(q).then(function(j){ndTotal=j.total;"
+    "var rows=ndFilterRows(j.nodes),tb=$('#ndBody');"
+    "$('#ndSortMark').textContent=ndSort==='desc'?'▼':(ndSort==='asc'?'▲':'');"
+    "$('#ndInfo').textContent='共 '+j.total+' 个节点，本页 '+(j.nodes.length?ndOff+1:0)+'-'"
+    "+(ndOff+j.nodes.length)+(rows.length!==j.nodes.length?'，筛选出 '+rows.length+' 个':'')"
+    ";tb.innerHTML='';rows.forEach(function(n){var tr=el('tr','','<td><code>'+esc(ndHost(n))+"
     "'</code><br><span class=dim>'+n.fp+'</span></td>'+'<td>'+esc(n.proto)+'</td><td>'+pill(n.state)+"
     "'</td>'+'<td>'+(n.latency_ms?n.latency_ms+' ms':'-')+'</td>'+'<td>'+n.success+'/'+n.fail+'</td><"
-    "td>'+ago(n.last_check)+'</td>');var td=el('td','');var b1=el('button','act','重检');b1.onclick"
+    "td>'+tsAgo(n.last_check)+'</td>');var td=el('td','');var b1=el('button','act','重检');b1.onclick"
     "=function(){api('/api/nodes',{method:'POST',body:{action:'recheck',fp:n.fp}}).then(function(){to"
     "ast('已排队 '+n.fp,'ok')}).catch(function(e){toast(e.message,'bad')})};var b2=el('button','ac"
     "t danger','删除');b2.style.marginLeft='6px';b2.onclick=function(){if(!confirm('删除节点 '+"
@@ -1601,12 +1650,34 @@ static const char NI_INDEX_HTML[] =
     "ild(b1);td.appendChild(b2);tr.appendChild(td);tb.appendChild(tr)});$('#ndPrev').disabled=ndOff<="
     "0;$('#ndNext').disabled=ndOff+NDN>=j.total;if(!rows.length)tb.innerHTML='<tr><td colspan=7 class"
     "=dim>没有匹配的节点</td></tr>'}).catch(function(e){toast('节点读取失败: '+e.message"
-    ",'bad')})}function loadHistory(){return api('/api/checks').then(function(j){var tb=$('#hiBody');"
+    ",'bad')})}"
+    "/* 一键复制当前查询结果：按与表格相同的筛选/排序拉全部页，导出为每行一个 URI 的"
+    " * 清单（无 URI 的行退化为协议+指纹），方便直接粘进客户端。 */"
+    "function ndFetchAll(){var out=[],off=0,step=128;"
+    "function page(){return api('/api/nodes?offset='+off+'&limit='+step).then(function(j){"
+    "var ns=j.nodes||[];out=out.concat(ns);off+=step;"
+    "if(off<j.total&&ns.length)return page();return out})}"
+    "return page()}"
+    "function ndLine(n){return n.uri||(n.proto+' '+n.fp+' '+(ST[n.state]||n.state))}"
+    "function copyText(t){if(navigator.clipboard&&navigator.clipboard.writeText){"
+    "return navigator.clipboard.writeText(t)}"
+    "return new Promise(function(ok,bad){var a=document.createElement('textarea');a.value=t;"
+    "a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();"
+    "var done=false;try{done=document.execCommand('copy')}catch(e){}a.remove();"
+    "done?ok():bad(new Error('浏览器不允许复制，请手动选择'))})}"
+    "function copyNodes(){var btn=$('#btnCopyNd');btn.disabled=true;"
+    "return ndFetchAll().then(function(all){var rows=ndFilterRows(all);"
+    "if(!rows.length)throw new Error('当前筛选没有节点');"
+    "return copyText(rows.map(ndLine).join('\\n')).then(function(){"
+    "toast('已复制 '+rows.length+' 个节点','ok')})"
+    "}).catch(function(e){toast('复制失败: '+e.message,'bad')})"
+    ".then(function(){btn.disabled=false})}"
+    "function loadHistory(){return api('/api/checks').then(function(j){var tb=$('#hiBody');"
     "tb.innerHTML='';var h=(j.history||[]).slice().reverse();h.forEach(function(r){var tr=el('tr','',"
-    "'<td>'+ts(r.at)+'</td><td><code>'+r.fp+'</code></td><td>'+esc(r.proto)+'</td><td>'+pill(r.state)"
+    "'<td>'+tsFull(r.at)+'</td><td><code>'+r.fp+'</code></td><td>'+esc(r.proto)+'</td><td>'+pill(r.state)"
     "+'</td><td>L'+r.level+' / '+esc(r.reach)+'</td><td>'+(r.latency_ms||0)+' ms</td><td>'+esc(r.reas"
     "on)+'</td><td class=dim>'+esc(r.checker)+'</td>');tb.appendChild(tr)});if(!h.length)tb.innerHTML"
-    "='<tr><td colspan=8 class=dim>还没有完成的检测</td></tr>'})}function loadSources(){retur"
+    "='<tr><td colspan=8 class=dim>还没有完成的检测（可点右上角“清空历史”清掉已有记录）</td></tr>'})}function loadSources(){retur"
     "n api('/api/sources').then(function(j){var n=(j.sources||[]).length;$('#srLock').classList.toggl"
     "e('hide',!srcLocked);$('#btnAddSrc').disabled=srcLocked||n>=16;$('#btnSaveSrc').disabled=srcLock"
     "ed;/* Keep an unsaved new row: a refresh (probe poll, tab re-entry) must not * throw away what t"
@@ -1819,9 +1890,17 @@ static const char NI_INDEX_HTML[] =
     "veConfig;$('#btnProbeAll').onclick=function(){probeRow(0,true)};$('#btnProbeClr').onclick=functi"
     "on(){if(!confirm('清空检测统计？'))return;api('/api/sources/probe',{method:'DELETE'}).the"
     "n(function(){toast('统计已清空','ok');loadProbeStats()}).catch(function(e){toast(e.message,"
-    "'bad')})};$('#ndPrev').onclick=function(){ndOff=Math.max(0,ndOff-NDN);loadNodes()};$('#ndNext')."
-    "onclick=function(){ndOff+=NDN;loadNodes()};$('#ndFilter').oninput=function(){loadNodes()};$('#nd"
-    "State').onchange=function(){loadNodes()};$('#btnAuth').onclick=function(){if(!window.confirm){re"
+    "'bad')})};$('#ndProto').onchange=function(){ndOff=0;loadNodes()};$('#ndState').onchange=function(){ndOff=0;loadNodes()};$('#ndFilter').oninput=function(){ndOff=0;loadNodes()};"
+    "/* 最后检测列头点击排序：第三次点击回到设备默认顺序 */"
+    "$('#thLastCheck').onclick=function(){ndSort=ndSort===''?'desc':(ndSort==='desc'?'asc':'');ndOff=0;loadNodes()};"
+    "$('#btnClrLog').onclick=function(){if(!confirm('清空状态变化日志？'))return;"
+    "api('/api/checks/logs',{method:'DELETE'}).then(function(){toast('日志已清空','ok');loadOverview()"
+    "}).catch(function(e){toast(e.message,'bad')})};"
+    "$('#btnClrHi').onclick=function(){if(!confirm('清空检测历史？'))return;"
+    "api('/api/checks/history',{method:'DELETE'}).then(function(){toast('历史已清空','ok');loadHistory()"
+    "}).catch(function(e){toast(e.message,'bad')})};"
+    "$('#btnCopyNd').onclick=copyNodes;"
+    "$('#btnAuth').onclick=function(){if(!window.confirm){re"
     "turn}var p=prompt('管理密码（首次使用可留空）');if(p===null)return;api('/api/login'"
     ",{method:'POST',body:{password:p}}).then(function(){toast('已登录','ok');refresh()}).catch(fu"
     "nction(e){toast(e.message,'bad')})};$('#btnAuth').title='登录 / 刷新会话';renderNav();refr"
@@ -1842,7 +1921,7 @@ static esp_err_t index_page(httpd_req_t *req)
 void ni_web_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    /* 26 routes below (20 exact + 6 "/api/sources/" prefix rules); the IDF
+    /* 28 routes below (22 exact + 6 "/api/sources/" prefix rules); the IDF
      * default is 8. Each URI+method pair occupies one slot, and a slot that
      * runs out is a silent 404 for that endpoint, so this must never fall
      * below the table size. */
@@ -1891,6 +1970,8 @@ void ni_web_start(void)
         {"/api/nodes", HTTP_POST, api_nodes_post},
         {"/api/checks", HTTP_GET, api_checks},
         {"/api/checks/run", HTTP_POST, api_checks_run},
+        {"/api/checks/logs", HTTP_DELETE, api_checks_log_clear},
+        {"/api/checks/history", HTTP_DELETE, api_checks_history_clear},
         {"/api/cloud", HTTP_GET, api_cloud_get},
         {"/api/cloud/sync", HTTP_POST, api_cloud_sync},
         {"/api/wifi/scan", HTTP_GET, api_wifi_scan},

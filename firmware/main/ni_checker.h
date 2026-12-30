@@ -73,17 +73,28 @@ bool ni_checker_start(void);
 void ni_checker_reload(void);
 
 /* Ask the checker to re-check one node now, ignoring its retest timer.
- * Returns false when the fingerprint is unknown. */
+ * Returns false when the fingerprint is unknown or the run is not armed. */
 bool ni_checker_request(uint32_t fingerprint);
 
-/* Ask for a full pass: every non-terminal node becomes due immediately. */
+/* Ask for a full pass: every non-terminal node becomes due immediately.
+ * Ignored while the device is not running. */
 void ni_checker_request_all(void);
+
+/* True while the user's run is armed and the scheduler may claim work. */
+bool ni_checker_active(void);
 
 void ni_checker_stats(ni_checker_stats_t *out);
 
 /* Recent completed checks, oldest first, as JSON array text. Returns the
  * number written (0 when the ring is empty). */
 int ni_checker_history_json(char *out, size_t cap);
+
+/* Drop the completed-check ring ("清空" on the 检测历史 page). */
+void ni_checker_history_clear(void);
+
+/* Drop the scheduler log ("清空" on the overview's 状态变化 panel). The
+ * state-machine history is a separate ring with its own entry point. */
+void ni_checker_log_clear(void);
 
 /* Recent scheduler events as short Chinese log lines (queue reloads, manual
  * requests, per-node outcomes), oldest first, JSON array text. The overview

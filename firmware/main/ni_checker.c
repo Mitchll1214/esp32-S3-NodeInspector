@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -70,10 +71,18 @@ static uint32_t now_ms(void)
 }
 
 /* Unix seconds: the record timestamps and the scheduler both work in seconds
- * (the scheduler's retest intervals are minutes to hours). */
+ * (the scheduler's retest intervals are minutes to hours).
+ *
+ * This used to be now_ms()/1000 — the seconds since power-on — while every
+ * consumer (the history table, the cloud upload, the node row's last_check)
+ * reads it as a wall clock. A freshly booted device therefore stamped its
+ * checks 1970-01-01 and the 检测历史 page showed no date at all. */
 static uint32_t now_s(void)
 {
-    return now_ms() / 1000u;
+    const time_t t = time(NULL);
+    /* Before SNTP sync the clock is near zero: 0 means "unknown" upstream, the
+     * same convention ni_collector.c and ni_probe.c use. */
+    return t > 1600000000 ? (uint32_t)t : 0u;
 }
 
 static void lock(void)
@@ -165,6 +174,12 @@ bool ni_checker_request(uint32_t fingerprint)
     }
     const int queued = s_queue_len;
     unlock();
+    /* A manual request while stopped is refused rather than logged: writing
+     * "手动重检…已排队" after 停止 made 状态变化 look alive when nothing would
+     * ever claim that slot. */
+    if (!ni_checker_active()) {
+        return false;
+    }
     if (found) {
         clog("手动重检：%08x 已排队", (unsigned)fingerprint);
     } else {
@@ -176,6 +191,9 @@ bool ni_checker_request(uint32_t fingerprint)
 
 void ni_checker_request_all(void)
 {
+    if (!ni_checker_active()) {
+        return;
+    }
     lock();
     for (int i = 0; i < s_queue_len; i++) {
         s_queue[i].next_due = 0;
@@ -194,10 +212,11 @@ void ni_checker_request_all(void)
  * now: queue reloads, manual re-checks, per-node verdicts, evictions. Without
  * it the overview showed "运行中" plus a scheduler status word and no evidence
  * that anything was happening, so a stuck run looked exactly like an idle one.
- * The device clock is monotonic uptime rather than wall time, so each line
- * carries "[<uptime>s]" instead of a date that would read as 1970. */
+ * Each line is prefixed with the wall clock once SNTP has run, and falls back
+ * to "[<uptime>s]" while the clock is still near zero (a 1970 stamp would be
+ * worse than an honest uptime). */
 #define NI_CHECKER_LOG_LEN 40
-#define NI_CHECKER_LOG_LINE 120
+#define NI_CHECKER_LOG_LINE 128
 
 static char s_log[NI_CHECKER_LOG_LEN][NI_CHECKER_LOG_LINE];
 static int s_log_head;
@@ -239,18 +258,46 @@ static const char *reach_cn(ni_check_reach_t r)
 }
 
 /* Append one line. Safe from any task and any lock context: the ring has its
- * own critical section and never touches the checker mutex. */
+ * own critical section and never touches the checker mutex.
+ *
+ * The checker used to stamp each line with the uptime, which read as evidence
+ * of "still updating" long after a stop. Once SNTP has set the clock the line
+ * carries the local wall clock (HH:MM:SS) instead. */
 static void clog(const char *fmt, ...)
 {
+    /* 状态变化面板只反映“当前这次运行”里发生的事。停止后既不认领新任务，也
+     * 不再刷日志：run_one 收尾时可能还有一条结果行，但此时 armed 已清，
+     * 若继续写入，面板在 已停止 之后还在滚动，看上去像没停。 */
+    if (!ni_checker_active()) {
+        return;
+    }
     char line[NI_CHECKER_LOG_LINE];
-    const int head = snprintf(line, sizeof(line), "[%us] ",
-                              (unsigned)(now_ms() / 1000u));
+    const uint32_t wall = now_s();
+    int head;
+    if (wall != 0u) {
+        struct tm tm_local;
+        time_t t = (time_t)wall;
+        if (localtime_r(&t, &tm_local) != NULL) {
+            head = snprintf(line, sizeof(line), "[%02d:%02d:%02d] ",
+                            tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec);
+        } else {
+            head = snprintf(line, sizeof(line), "[%us] ",
+                            (unsigned)(now_ms() / 1000u));
+        }
+    } else {
+        head = snprintf(line, sizeof(line), "[%us] ",
+                        (unsigned)(now_ms() / 1000u));
+    }
     if (head > 0 && (size_t)head < sizeof(line)) {
         va_list ap;
         va_start(ap, fmt);
         vsnprintf(line + head, sizeof(line) - (size_t)head, fmt, ap);
         va_end(ap);
+    } else {
+        head = 0;
     }
+    /* vsnprintf would have left the tail untouched if the message was cut. */
+    line[sizeof(line) - 1] = '\0';
     taskENTER_CRITICAL(&s_log_mux);
     memcpy(s_log[s_log_head], line, sizeof(s_log[0]));
     s_log_head = (s_log_head + 1) % NI_CHECKER_LOG_LEN;
@@ -259,6 +306,16 @@ static void clog(const char *fmt, ...)
     }
     taskEXIT_CRITICAL(&s_log_mux);
     ESP_LOGI(TAG, "%s", line);
+}
+
+/* Drop the scheduler log ("清空" on the overview's 状态变化 panel). The history
+ * ring is a separate thing and keeps its own clear entry point. */
+void ni_checker_log_clear(void)
+{
+    taskENTER_CRITICAL(&s_log_mux);
+    s_log_head = 0;
+    s_log_count = 0;
+    taskEXIT_CRITICAL(&s_log_mux);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -273,6 +330,15 @@ void ni_checker_history_add(const ni_check_record_t *rec)
     if (s_history_count < NI_CHECKER_HISTORY_LEN) {
         s_history_count++;
     }
+    unlock();
+}
+
+/* Drop the completed-check ring ("清空" on the 检测历史 page). */
+void ni_checker_history_clear(void)
+{
+    lock();
+    s_history_head = 0;
+    s_history_count = 0;
     unlock();
 }
 
@@ -589,13 +655,35 @@ static void run_one(int index)
 /* Task                                                                       */
 /* ------------------------------------------------------------------------- */
 
+/* True only while the user's run is still armed. `armed` is cleared by the
+ * shell the moment 停止 lands (even inside SYNCING), while the state word sits
+ * at PAUSING until the drain reports — so 停止 must not leave a window in which
+ * a new pass starts or a log line lands. */
+bool ni_checker_active(void)
+{
+    ni_state_snapshot_t snap;
+    ni_state_snapshot(&snap);
+    if (!snap.shell.armed) {
+        return false;
+    }
+    const char *state = ni_state_current_name();
+    return strcmp(state, ni_state_name(NI_STATE_RUNNING)) == 0 ||
+           strcmp(state, ni_state_name(NI_STATE_READY)) == 0;
+}
+
+/* True only while the user's run is actually armed. */
 static bool state_running(void)
 {
-    /* ni_state_name() returns the upper-case NI_STATE_RUNNING spelling; a
-     * lower-case literal here never matched, so the checker task never claimed
-     * work and /api/checks/run reported "device is not running" while it was. */
-    return strcmp(ni_state_current_name(), ni_state_name(NI_STATE_RUNNING)) == 0;
+    return ni_checker_active();
 }
+
+/* Between the moment a slot is claimed and the moment run_one() returns (one
+ * ladder attempt can take the whole per-node timeout) the operator may press
+ * 停止. The claim is already spent and the verdict is still worth recording,
+ * but two things must not happen after a stop: a fresh run of tests, and new
+ * scheduler-log lines — those were what made 状态变化 keep scrolling five
+ * minutes after the device reported 已停止. */
+static void run_one(int index);
 
 static void checker_task(void *arg)
 {
@@ -642,6 +730,11 @@ static void checker_task(void *arg)
         /* Claim as many slots as the concurrency allows this tick. */
         s_stats.due = 0;
         for (;;) {
+            /* Checked inside the loop too: a stop that arrives after the first
+             * node of this pass must stop the pass, not just the next tick. */
+            if (!state_running()) {
+                break;
+            }
             const int idx = ni_sched_pick(s_queue, s_queue_len, &s_cfg, online, t);
             if (idx < 0) {
                 break;

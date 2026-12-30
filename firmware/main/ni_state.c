@@ -353,15 +353,33 @@ int ni_state_history(char *out, int out_cap)
     }
     int used = 0;
     out[0] = '\0';
-    for (int i = 0; i < s_history_count; i++) {
-        int idx = (s_history_head - s_history_count + i + NI_HISTORY_LEN) %
-                  NI_HISTORY_LEN;
+    /* Copy the ring index pair once so a concurrent clear() cannot make the
+     * walk read slots that no longer exist. */
+    taskENTER_CRITICAL(&s_history_mux);
+    const int head = s_history_head;
+    const int count = s_history_count;
+    taskEXIT_CRITICAL(&s_history_mux);
+    for (int i = 0; i < count; i++) {
+        int idx = (head - count + i + NI_HISTORY_LEN) % NI_HISTORY_LEN;
+        char line[sizeof(s_history[0])];
+        taskENTER_CRITICAL(&s_history_mux);
+        memcpy(line, s_history[idx], sizeof(line));
+        taskEXIT_CRITICAL(&s_history_mux);
         int n = snprintf(out + used, (size_t)(out_cap - used), "%s%s",
-                         i ? "\n" : "", s_history[idx]);
+                         i ? "\n" : "", line);
         if (n < 0 || n >= out_cap - used) {
             break;
         }
         used += n;
     }
     return used;
+}
+
+/* Drop the transition ring ("清空" on the overview's 状态变化 panel). */
+void ni_state_history_clear(void)
+{
+    taskENTER_CRITICAL(&s_history_mux);
+    s_history_head = 0;
+    s_history_count = 0;
+    taskEXIT_CRITICAL(&s_history_mux);
 }

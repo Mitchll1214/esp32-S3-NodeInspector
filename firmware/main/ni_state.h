@@ -53,6 +53,11 @@ const char *ni_state_current_name(void);
 /* Recent transition reasons (bounded ring, oldest first). */
 int ni_state_history(char *out, int out_cap);
 
+/* Drop the transition ring ("清空" on the overview's 状态变化 panel: the panel
+ * shows the checker log and these transitions together, so clearing one
+ * without the other leaves lines on screen). */
+void ni_state_history_clear(void);
+
 #ifdef __cplusplus
 }
 #endif
