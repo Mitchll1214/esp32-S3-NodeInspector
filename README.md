@@ -2,7 +2,7 @@
 
 把代理节点体检这件事，交给一个常年插在桌上、用浏览器管理的小盒子。
 
-设备连上 Wi-Fi 后，从你配置的订阅源（GitHub Raw / TXT / Base64 / JSON / YAML）采集公开节点，
+设备连上 Wi-Fi 后，从你配置的数据源（在线订阅 URL，或直接粘贴的节点列表）采集公开节点，
 解析并按协议分类，在**真实连接**层面做分层检测——DNS → TCP → TLS/协议认证 → **经该代理真的
 发出一次请求并校验响应**——把结论和失败原因写进板载 8 MB LittleFS，通过设备自带的 Web 后台
 查看和管理，可选同步到你自己的云端 API。
@@ -73,7 +73,7 @@
 
 | 能力 | 说明 |
 | --- | --- |
-| 多源采集 | 数据源全部在后台配置，固件不写死任何地址；支持 TXT / Base64 / JSON / YAML 订阅 |
+| 多源采集 | 数据源全部在后台配置，固件不写死任何地址；在线订阅自动识别 TXT / Base64 / JSON / YAML |
 | 增量抓取 | 用 ETag、Last-Modified、内容哈希判断是否变化，单源失败不影响其他源 |
 | 指纹去重 | `protocol + server + port + credential + transport + security + path` 的 CRC32，跨源同一节点只留一份 |
 | 分层检测 | L1 连通性 → L2 协议握手/TLS/认证 → L3 经代理真实请求，**只有通过 L3 才是 `VALID`** |
@@ -81,8 +81,8 @@
 | 本地持久化 | 节点表、检测历史、待同步队列落在 8 MB LittleFS，断电保留 |
 | 板载 Web 后台 | 概览 / 节点 / 检测历史 / 数据源 / 配置五页，登录鉴权，离线可用 |
 | 手动启停 | **默认 IDLE**，重启后仍回到 IDLE，必须手动点「开始」才采集检测 |
-| 数据源探测 | 每个远端数据源可单独测一次「能不能取到内容」，结论落盘、重启可见 |
-| 本地粘贴源 | 不想让它抓网络时，直接把节点文本贴进后台作为一个 `local` 源 |
+| 数据源探测 | 每个在线数据源可单独测一次「能不能取到内容」，结论落盘、重启可见 |
+| 本地粘贴源 | 不想让它抓网络时，直接把节点文本贴进后台作为一个 `local` 源，保存后立即解析并显示条数 |
 | 云端同步（可选） | **单向**上报节点状态、检测记录与心跳，断网暂存补传；留空 `api_base_url` 即完全关闭 |
 | 镜像自证身份 | 启动首行打印版本/编译时间/提交号，并提供免登录 `GET /api/version` |
 
@@ -143,8 +143,9 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ### 3. 添加数据源并开始
 
-1. 「数据源」页 → 新增订阅地址（GitHub Raw / TXT / Base64 / JSON / YAML 均可），勾选启用、调整优先级；
-2. 点该行的「检测」确认地址能取到内容，再点「立即抓取」拉一次；
+1. 「数据源」页 → **新增数据源**，在弹窗里选类型：**在线（远程拉取）** 填 URL，
+   或 **本地（粘贴列表）** 留空 URL；
+2. **在线源**：点该卡片「检测」确认地址能取到内容；**本地源**：在卡片下方文本框粘贴节点，点「上传」；
 3. 回「节点」页看解析结果与分类；
 4. 点「开始」，设备进入采集与检测循环。
 
@@ -167,8 +168,17 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 | **概览** | 运行状态（IDLE / RUNNING）、IP、RSSI、固件版本与提交、采集/检测统计、内存 |
 | **节点** | 节点表分页（状态、协议、地址、延迟、成功/失败次数），筛选与手动重检 |
 | **检测历史** | 按时间的检测记录，含 `via`（`device` 本机检测；`cloud` 为云端来源预留）与失败原因 |
-| **数据源** | 增删改订阅、类型、优先级、抓取间隔、上限；单源探测、手动抓取、错误信息、本地粘贴源 |
-| **配置** | Wi-Fi、后台密码、批次大小、并发、超时、复检周期、云端地址与令牌、协议开关 |
+| **数据源** | 逐条卡片：启用开关、名称、类型（在线/本地）、探测结论、节点数；编辑弹窗里改类型/URL/间隔，单源探测、本地粘贴、排序、删除 |
+| **配置** | Wi-Fi、后台密码、批次大小、并发、超时、复检周期、云端地址与令牌 |
+
+### 数据源页操作要点
+
+- 每条数据源是一张卡：勾选框控制**启用**，右侧按钮是「编辑 / 检测 / ↑ / ↓ / 删除」。
+- **编辑弹窗**里只有「类型」一项会改变行为：`online` 要填 `http(s)://` 开头的 URL，`local` 不需要 URL；
+  格式（TXT / Base64 / JSON / YAML）一律由固件自动识别，**不再有解析器选项**。
+- 已保存的在线源**不能改成**本地源（旧订阅会丢），需要时新增一个本地源。
+- 本地源保存后自动走一遍解析并入节点表，卡片上直接显示解析出的节点数。
+- **运行中数据源不可编辑**（卡片与按钮变灰），先点「停止」。
 
 ### HTTP API
 
@@ -188,10 +198,10 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 | `GET` | `/api/sources` | 整张数据源表 + 存储状态 |
 | `POST` | `/api/sources` | 用 `{"sources":[...]}` 整体替换数据源表 |
 | `GET` | `/api/sources/probe` | 探测结果与统计 |
-| `POST` | `/api/sources/probe` | 排队探测指定数据源 |
+| `POST` | `/api/sources/probe` | 排队探测指定数据源（或 `{"all":true}`） |
 | `DELETE` | `/api/sources/probe` | 清空探测结果 |
 | `GET` | `/api/sources/local?id=<n>` | 读取某个本地粘贴源的内容 |
-| `POST` | `/api/sources/local?id=<n>` | 写入某个本地粘贴源的内容 |
+| `POST` | `/api/sources/local?id=<n>` | 写入某个本地粘贴源的内容（空正文即清空） |
 | `DELETE` | `/api/sources/local?id=<n>` | 清空某个本地粘贴源 |
 | `POST` | `/api/sources/local/ingest` | 把该粘贴源的内容重新走一遍解析并入节点表 |
 | `GET` | `/api/collect` | 下载器状态、解析计数、节点表规模 |
@@ -301,15 +311,16 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ### 类型
 
-| 类型 | 用途 |
+| 类型 | 说明 |
 | --- | --- |
-| `raw` | 直接给一个能取到订阅正文的 URL |
-| `repo` | GitHub 仓库 / Raw 链接（私有仓库可带 token） |
-| `api` | 走接口返回订阅内容 |
-| `http` | 通用 HTTP 源 |
-| `local` | **不联网**：把节点文本直接贴在后台，作为一个源参与解析 |
+| `online` | **在线**：给一个能取到订阅正文的 `http(s)://` URL（GitHub Raw / 任意托管 TXT / Base64 / JSON / YAML 订阅都算），按 `fetch_interval_s` 定期拉取 |
+| `local` | **本地**：不联网，把节点文本直接贴在后台，作为一个源参与解析 |
 
-### 正文格式（自动识别，也可显式指定）
+> 早期版本把在线源细分为 `raw` / `repo` / `api` / `http` 四种，现已合并为一种：正文格式总是
+> 自动识别，URL 是什么形式不再影响行为。旧固件里保存的这几类在升级后**按在线读取**，
+> 不会丢数据源（磁盘值 0–3 → 在线，4 → 本地）。
+
+### 正文格式（自动识别）
 
 | 格式 | 识别方式 |
 | --- | --- |
@@ -318,15 +329,18 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 | `JSON` | URI 数组、`{"nodes":[...]}`、或 Clash 风格的 `{"outbounds":[{...}]}` |
 | `YAML` | `proxies:` / `proxy:` 列表，或裸列表，每项以 `-` 起始 |
 
-单行解析失败不会中断整个源：坏行计入 `ignored`，其余照常入库。JSON / YAML 的正文有独立上限，
-命中上限会被记录（`body_capped`），不会静默截断成假结果。
+格式判断是**严格**的：遇到认不出的字段或层会被拒绝（报 `PARSE_ERROR` 并给出原因），
+不会被宽松地猜成别的格式后悄悄解析出错误的节点。单行解析失败不会中断整个源：
+坏行计入 `ignored`，其余照常入库。JSON / YAML 的正文有独立上限，命中上限会被记录
+（`body_capped`），不会静默截断成假结果。
 
 ### 探测与增量
 
-- 每个远端源可单独「检测」，结论为 `OK` / `EMPTY` / `HTTP_ERROR` / `NETWORK` / `TLS` / `SKIPPED`，
+- 每个数据源可单独「检测」，结论为 `OK` / `EMPTY` / `HTTP_ERROR` / `NETWORK` / `TLS` / `SKIPPED`，
   `SKIPPED` 表示该源是本地或已禁用、本来就不该发请求。
+- 探测结论、时间与 HTTP 状态随数据源行一起落盘，重启后仍能在后台看到。
 - 抓取用 ETag / Last-Modified / 内容哈希判断是否变化；单源失败只影响该源。
-- 最多 16 个数据源，按优先级顺序拉取。
+- 最多 16 个数据源，按列表顺序（可 ↑ / ↓ 调整）与优先级拉取。
 
 ---
 
@@ -344,6 +358,10 @@ Flash 布局见 [`firmware/partitions.csv`](firmware/partitions.csv)：
 `storage` 里放的是「能被重建、但重建很贵」的东西：节点原始 URI、每个节点的统计记录
 （首次/最近出现、最近检测、成功与连续失败次数、延迟、状态、来源）、检测历史环、
 抓取断点与待上传队列。整片重烧会清掉它们。
+
+落盘文件带格式版本号，版本不对的行**丢弃而不是强行解读**：`sources.dat` / `progress.dat`
+保持 v1（升级后运营者配置的数据源不会丢）；`nodes.dat` / `seen.dat` 为 v2，因为指纹算法在
+v2 中把每个影响线路的字段都算进去了，旧指纹在新固件里永远不会再命中，留着只会占满节点表。
 
 NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密会让 IDF 的
 `nvs_sec_provider.c` 直接编译失败（`HMAC_EFUSE_KEY_ID out of range`）。
@@ -387,6 +405,16 @@ npx wrangler deploy
 
 然后在设备「配置」页填 `api_base_url` 与 `api_token`。设备令牌登记见
 [`cloud/worker/scripts/enroll.sh`](cloud/worker/scripts/enroll.sh)。
+
+示例数据源行（`cloud/schema.sql` 里的 `github_sources.type` 现在只有 `online` / `local`）：
+
+```sql
+INSERT INTO github_sources
+  (device, source_id, name, url, type, parser, priority, enabled, fetch_interval_s, max_download, updated_at)
+VALUES
+  ('ni-one', 1, 'list-a', 'https://raw.githubusercontent.com/<user>/<repo>/main/list.txt', 'online', 'auto', 0, 1, 3600, 262144, unixepoch()),
+  ('ni-one', 2, 'paste',  'local://', 'local', 'auto', 1, 1, 3600, 262144, unixepoch());
+```
 
 **固件只认 HTTP 契约**：换 Supabase、自建服务、任何能实现上表的东西都可以，
 不要求 Cloudflare。完整契约见 [`docs/api/CLOUD_API.md`](docs/api/CLOUD_API.md)，
@@ -462,41 +490,46 @@ idf.py -p <PORT> flash monitor
 # C 核心：任何 C11 编译器都能跑
 sh tools/host_test.sh                 # 自动找 cc / gcc / clang
 CC=/path/to/gcc sh tools/host_test.sh # 指定编译器
+```
 
+- 编译选项：`-std=c11 -O1 -g -Wall -Wextra -Werror`；目标文件写入 `$TMPDIR`，不污染仓库
+- 18 个套件：17 个功能套件 + `ni_test.h` 断言头（不计入套件数）
+- `test_ss` 使用独立断言宏，只报告 `ok` 与失败数
+
+| 套件 | 覆盖 |
+| --- | --- |
+| `test_cloud` | 云端契约、幂等、退避、毒行丢弃 |
+| `test_l3` | L3 判据：204 空体、非 204、token、截断与溢出 |
+| `test_trojan` | Trojan 帧与认证 |
+| `test_vmess` | VMess AEAD 帧、响应流校验 |
+| `test_check` | 结果映射、reach、node-fault 判定、复检与阈值 |
+| `test_subparse` | TXT / Base64 / JSON / YAML 解析 |
+| `test_cache` | 数据源/节点/统计/断点的编码与解码 |
+| `test_corpus` | `tests/corpus/` 真实语料对照 |
+| `test_node` | URI 解析、指纹、UUID、base64 |
+| `test_ss` | Shadowsocks AEAD 请求封装 |
+| `test_state_machine` | 采集/检测状态机 |
+| `test_vless` | VLESS 帧与 WS 封装 |
+| `test_fetch` | 增量抓取判定（ETag / 时间 / 哈希） |
+| `test_sched` | 调度、批次、复检排序、`status()` 与 `pick()` 时钟一致 |
+| `test_collect` | 采集计数与限额 |
+| `test_probe` | 数据源探测分类 |
+| `test_json` | 最小 JSON 解析器 |
+
+> 具体断言条数与语料计数会随提交变化，以 `tools/host_test.sh` 的实时输出为准；
+> 历史记录见 [`docs/testing/`](docs/testing/)。
+
+```sh
 # Rust 核心：no_std、零三方依赖，stable 工具链即可
-cd rust && cargo test                 # 103 个测试（101 单测 + 2 语料回归）
+cd rust && cargo test                 # 单测 + tests/corpus.rs 语料回归
 cd rust && cargo clippy --all-targets -- -D warnings
 ```
 
-- 编译选项：`-std=c11 -O1 -g -Wall -Wextra -Werror`
-- 目标文件写入 `$TMPDIR`，不污染仓库
-- 当前结果：**17 个套件 / 0 失败**。其中 16 个套件报告运行时断言数，合计 **2096** 条；
-  `test_ss` 使用独立断言宏，只报告 `ok` 与失败数，不计入该合计
+Rust 侧同样带语料回归（`rust/nodeinsp-core/tests/corpus_cases.json`），与 C 版共用同一份
+`tests/corpus/corpus_expected.json` 的判定结论：一边改了判定、另一边没跟上，测试会直接失败。
 
-| 套件 | 断言 | 覆盖 |
-| --- | ---: | --- |
-| `test_cloud` | 500 | 云端契约、幂等、退避、毒行丢弃 |
-| `test_l3` | 270 | L3 判据：204 空体、非 204、token、截断与溢出 |
-| `test_trojan` | 191 | Trojan 帧与认证 |
-| `test_vmess` | 136 | VMess AEAD 帧、响应流校验 |
-| `test_check` | 129 | 结果映射、reach、node-fault 判定、复检与阈值 |
-| `test_subparse` | 126 | TXT / Base64 / JSON / YAML 解析 |
-| `test_cache` | 116 | 节点/统计/断点的编码与解码 |
-| `test_corpus` | 109 | `tests/corpus/` 真实语料对照 |
-| `test_node` | 103 | URI 解析、指纹、UUID、base64 |
-| `test_ss` | — | Shadowsocks AEAD 请求封装（自带断言宏，运行只报 ok） |
-| `test_state_machine` | 90 | 采集/检测状态机 |
-| `test_vless` | 79 | VLESS 帧与 WS 封装 |
-| `test_fetch` | 73 | 增量抓取判定（ETag / 时间 / 哈希） |
-| `test_sched` | 62 | 调度、批次、复检排序 |
-| `test_collect` | 47 | 采集计数与限额 |
-| `test_probe` | 36 | 数据源探测分类 |
-| `test_json` | 29 | 最小 JSON 解析器 |
-
-语料对照当前结果：`30 entries / 30 candidates / 30 ignored / ok=9 unsup=8 cfg_err=8 not_target=5`。
-
-逐阶段记录见 [`docs/testing/`](docs/testing/)，一次完整的真机接口核查见
-[`docs/testing/full-api-report.md`](docs/testing/full-api-report.md)。
+真机端到端检查清单见 [`docs/testing/phase-5-tests.md`](docs/testing/phase-5-tests.md)，
+一次完整的真机接口核查记录见 [`docs/testing/full-api-report.md`](docs/testing/full-api-report.md)。
 
 ---
 
@@ -561,7 +594,7 @@ docs/
 | [`docs/api/CLOUD_API.md`](docs/api/CLOUD_API.md) | 云端 API 契约（含设备侧合并与幂等规则） |
 | [`docs/cloud/DEPLOY.md`](docs/cloud/DEPLOY.md) | Workers + D1 部署、令牌登记 |
 | [`docs/testing/gha-build.md`](docs/testing/gha-build.md) | CI 构建、烧录、常见失败排查 |
-| [`docs/testing/full-api-report.md`](docs/testing/full-api-report.md) | 真机 17 条路由实测与缺陷修复记录 |
+| [`docs/testing/full-api-report.md`](docs/testing/full-api-report.md) | 真机路由实测与缺陷修复记录 |
 | [`docs/testing/phase-*.md`](docs/testing/) | 各阶段测试记录与真机验证项 |
 
 ---
@@ -576,6 +609,8 @@ docs/
 - **节点证书默认不校验**：按 SNI 正确握手即可，证书状态单独记录，可切严格模式。
 - **L3 的请求是 HTTP over tunnel**，不是 HTTPS-over-CONNECT。这样同一条判据能覆盖 TCP / TLS / WS
   全部分支，且不需要在一次检测预算里再套一层握手。隧道本身若带 TLS，流量仍在该层内加密。
+- **在线数据源不支持在后台改成本地源**：避免误把旧订阅的内容清掉，需要就新建一个本地源。
+- **最多 16 个数据源**，单个在线源正文有独立上限。
 - **真机端到端验收依赖真实活跃节点与联网环境**：离线环境只能证明「机制正确」，
   不能证明「节点有效」。真机检查清单见 [`docs/testing/phase-5-tests.md`](docs/testing/phase-5-tests.md)。
 - **检测并发最大 2**：受内存与射频时间片限制，不是可任意调大的参数。
@@ -589,11 +624,14 @@ docs/
 | 烧完连不上热点 | 是否按 RST 启动；串口是否有启动日志；板子是否 R8N16（Quad PSRAM 会认不到） |
 | 分不清跑的是不是新固件 | `curl http://<IP>/api/version`，对比提交号与编译时间 |
 | 配网后找不到设备 | 路由器 DHCP 列表按 MAC 找；串口日志里有 IP |
-| 数据源一直抓不到 | 「数据源」页点该行「检测」，看是 `NETWORK` / `TLS` 还是 `HTTP_ERROR` |
+| 数据源一直抓不到 | 「数据源」页点该卡「检测」，看是 `NETWORK` / `TLS` 还是 `HTTP_ERROR` |
+| 数据源一直 `PARSE_ERROR` | 正文里有认不出的字段/层，看该源的 `error`；改到在线源或改用 `local` 手动整理 |
+| 改了数据源没生效 | 运行中数据源只读，先在「概览」点「停止」 |
+| 旧固件升级后数据源类型 | 旧的 `raw` / `repo` / `api` / `http` 一律按「在线」读入，无需重配 |
 | 节点全是 `UNSUPPORTED` | 该订阅多为 REALITY / gRPC / QUIC / chacha20 节点，本机按设计不给结论 |
 | Hysteria2 永远没结论 | 设计如此：QUIC 本机不检测，设备也没有云端结果拉取链路 |
 | 节点全是 `TIMEOUT` | 先确认设备自己能上网，再看 L3 目标是否可达 |
-| 后台某页 404 或空 | 运行中数据源/配置为只读，先停止 |
+| 后台某页 404 或空 | 先「停止」，再回到该页刷新 |
 | CI 构建失败 | [`docs/testing/gha-build.md`](docs/testing/gha-build.md) |
 | 崩溃需要反解地址 | 用同一版本的 `nodeinspector.elf` / `.map` |
 
@@ -635,6 +673,7 @@ docs/
 | D11 | 固件自报构建身份（启动首行 + 免登录 `GET /api/version`），用于区分「旧 bin 重烧」与「新代码真有问题」 |
 | D12 | 判定核心增加 **Rust 实现**（`rust/nodeinsp-core`，`no_std`、零依赖、禁用 unsafe、主机测试），与 C 核心共用同一份语料期望 |
 | D13 | **不支持 OTA**：分区表只有一个 `factory` 应用槽，升级一律 USB 重烧整片镜像 |
+| D14 | 数据源类型简化为 **在线 / 本地** 两种，正文格式恒为自动识别；旧类型码升级后按在线读取 |
 
 完整表格（含用户确认来源）见该文件。
 
