@@ -8,6 +8,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "nvs.h"
 
 static const char *TAG = "ni_state";
 
@@ -39,6 +41,121 @@ static portMUX_TYPE s_history_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t now_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+/* ------------------------------------------------------------------------- */
+/* accumulated detection run time                                             */
+/* ------------------------------------------------------------------------- */
+
+/* "运行时长" used to report esp_timer (power-on) time, so a board that sat
+ * powered but idle for a day claimed 24 h of detecting. It now counts only the
+ * stretches where the shell is armed, which is what the operator means by
+ * "实际运行检测". The value is persisted in its own NVS key so a power cycle
+ * does not reset it, and the in-progress stretch is added on top at read time
+ * instead of being ticked into flash. */
+#define NI_RUN_NS "nicfg"
+#define NI_RUN_KEY "runms"
+/* Two writes per run (start, stop) plus the periodic checkpoint below: NVS has
+ * finite erase cycles, so the running stretch is flushed at most this often. */
+#define NI_RUN_CHECKPOINT_MS 60000u
+
+static uint64_t s_run_ms_base;    /* persisted total, excluding the open stretch */
+static uint32_t s_run_seg_start;  /* when the current armed stretch began */
+static bool s_run_segment;        /* an armed stretch is open */
+static uint32_t s_run_flushed_ms; /* s_run_seg_start at the last checkpoint */
+static portMUX_TYPE s_run_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void run_ms_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NI_RUN_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    /* Stored as two 32-bit halves: nvs_set_u64 exists, but keeping the layout
+     * to plain u32 keys means an older build can still open the namespace. */
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    const esp_err_t e1 = nvs_get_u32(h, NI_RUN_KEY "lo", &lo);
+    const esp_err_t e2 = nvs_get_u32(h, NI_RUN_KEY "hi", &hi);
+    nvs_close(h);
+    if (e1 == ESP_OK && e2 == ESP_OK) {
+        s_run_ms_base = ((uint64_t)hi << 32) | lo;
+    }
+}
+
+static void run_ms_store(void)
+{
+    uint64_t total;
+    taskENTER_CRITICAL(&s_run_mux);
+    total = s_run_ms_base;
+    if (s_run_segment) {
+        total += (uint64_t)(uint32_t)(now_ms() - s_run_seg_start);
+    }
+    taskEXIT_CRITICAL(&s_run_mux);
+
+    nvs_handle_t h;
+    if (nvs_open(NI_RUN_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    nvs_set_u32(h, NI_RUN_KEY "lo", (uint32_t)(total & 0xFFFFFFFFu));
+    nvs_set_u32(h, NI_RUN_KEY "hi", (uint32_t)(total >> 32));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+/* Keep the persisted total in step with a long uninterrupted run. Called from
+ * the runner's idle tick (once per second at most). */
+static void run_ms_checkpoint(uint32_t t)
+{
+    bool due = false;
+    taskENTER_CRITICAL(&s_run_mux);
+    if (s_run_segment && (uint32_t)(t - s_run_flushed_ms) >= NI_RUN_CHECKPOINT_MS) {
+        s_run_flushed_ms = t;
+        due = true;
+    }
+    taskEXIT_CRITICAL(&s_run_mux);
+    if (due) {
+        run_ms_store();
+    }
+}
+
+static uint64_t run_ms_total(uint32_t t)
+{
+    uint64_t total;
+    taskENTER_CRITICAL(&s_run_mux);
+    total = s_run_ms_base;
+    if (s_run_segment) {
+        total += (uint64_t)(uint32_t)(t - s_run_seg_start);
+    }
+    taskEXIT_CRITICAL(&s_run_mux);
+    return total;
+}
+
+/* Fold the open stretch into the base and close (armed) or open it. Flushes to
+ * NVS so a power cut during a run does not lose the elapsed part. */
+static void run_ms_switch(bool armed, uint32_t t)
+{
+    taskENTER_CRITICAL(&s_run_mux);
+    const bool was = s_run_segment;
+    if (was) {
+        s_run_ms_base += (uint64_t)(uint32_t)(t - s_run_seg_start);
+    }
+    s_run_segment = armed;
+    s_run_seg_start = t;
+    s_run_flushed_ms = t;
+    taskEXIT_CRITICAL(&s_run_mux);
+    if (was != armed) {
+        run_ms_store();
+    }
+}
+
+/* Does the state machine consider the device detecting right now? READY counts
+ * (armed, waiting for a slot) so the clock follows START..STOP, not the gaps
+ * between batches. BOOT/IDLE/STOPPED/ERROR are powered but not working. */
+static bool state_is_armed(ni_state_t s)
+{
+    return s == NI_STATE_READY || s == NI_STATE_RUNNING || s == NI_STATE_PAUSING ||
+           s == NI_STATE_RUN || s == NI_STATE_SYNCING;
 }
 
 /* Chinese spellings for the state-history lines only. The API's machine
@@ -110,6 +227,7 @@ static void apply_event(const ni_event_msg_t *m)
             history_add(from, to, s_shell.last_reason, m->at_ms);
             ESP_LOGI(TAG, "state %s -> %s (%s)", ni_state_name(from),
                      ni_state_name(to), s_shell.last_reason);
+            run_ms_switch(state_is_armed(to), m->at_ms);
         }
         if (to == NI_STATE_RUNNING || to == NI_STATE_READY) {
             taskENTER_CRITICAL(&s_snap_mux);
@@ -135,7 +253,11 @@ static void runner_task(void *arg)
                 history_add(before, s_state, s_shell.last_reason, t);
                 ESP_LOGI(TAG, "state %s -> %s (drain timeout)", ni_state_name(before),
                          ni_state_name(s_state));
+                run_ms_switch(state_is_armed(s_state), t);
             }
+            /* The idle path is the only tick the runner gets, so the run-time
+             * checkpoint hangs off it: at most one NVS write per minute. */
+            run_ms_checkpoint(t);
             continue;
         }
         apply_event(&msg);
@@ -155,6 +277,12 @@ bool ni_state_start(void)
     s_state = NI_STATE_BOOT;
     ni_shell_init(&s_shell, t);
     s_since_ms = t;
+    /* Boot is powered but not detecting: the accumulator starts closed and
+     * picks up only when a START lands (see apply_event). */
+    run_ms_load();
+    s_run_segment = false;
+    s_run_seg_start = t;
+    s_run_flushed_ms = t;
     if (xTaskCreate(runner_task, "ni_state", 3072, NULL, 5, &s_task) != pdPASS) {
         return false;
     }
@@ -208,6 +336,9 @@ void ni_state_snapshot(ni_state_snapshot_t *out)
     out->transitions = s_shell.transitions;
     out->cycles = s_cycles;
     taskEXIT_CRITICAL(&s_snap_mux);
+    /* Outside the critical section: run_ms_total takes its own lock and must
+     * not nest, and the value is only ever read as a snapshot. */
+    out->run_ms_total = run_ms_total(now_ms());
 }
 
 const char *ni_state_current_name(void)

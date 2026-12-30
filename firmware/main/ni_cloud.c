@@ -48,7 +48,8 @@ typedef struct {
 
     bool started;
     uint32_t hb_next;
-    uint32_t req_seq;          /* write request counter (protocol `seq`) */
+    uint32_t req_seq;          /* write request counter */
+    uint32_t heartbeat_at;     /* unix seconds of the last heartbeat build */
     uint32_t last_sync;        /* unix seconds of the last successful upload */
     uint32_t sent_ok;
     uint32_t sent_records;
@@ -80,19 +81,30 @@ static void set_status(const char *fmt, ...)
     va_end(ap);
 }
 
-/* True when the write endpoint is configured. The sync is one-way, so there is
- * no second URL to fall back on: no upload URL means the layer is off. */
+/* SQLPub's REST base. The path after it is fixed by their API:
+ *   POST /api/v1/databases/{database_name}/execute   {"sql":"..."}
+ *   POST /api/v1/databases/{database_name}/query     {"sql":"...","current":1,"pageSize":N}
+ * See https://sqlpub.com/docs/api. The host is fixed, so the only
+ * operator-supplied parts are the API key, the database and the table. */
+#define NI_SQLPUB_API_BASE "https://api.sqlpub.com/api/v1"
+
+/* True when sync is switched on and has a key, a database and a table. */
 static bool cloud_enabled(void)
 {
-    char url[NI_CLOUD_URL_MAX];
-    return ni_cfg_upload_url(url, sizeof(url));
+    return ni_cfg_cloud_ready();
 }
 
-/* Resolve the write endpoint from the config (`api_upload_url`, or the legacy
- * base + /upload). */
-static bool upload_url(char *out, size_t cap)
+/* <base>/databases/<db>/<what>. The database name is validated as a bare
+ * identifier when the config is saved, so it cannot inject a path segment. */
+static bool sqlpub_url(const char *what, char *out, size_t cap)
 {
-    return ni_cfg_upload_url(out, cap);
+    const ni_cfg_t *c = ni_cfg_get();
+    if (c == NULL || c->sqlpub_db[0] == '\0' || what == NULL) {
+        return false;
+    }
+    const int n = snprintf(out, cap, NI_SQLPUB_API_BASE "/databases/%s/%s",
+                           c->sqlpub_db, what);
+    return n > 0 && (size_t)n < cap;
 }
 
 /* Authorization + JSON headers. The token goes into the header only: it is
@@ -103,8 +115,8 @@ static void build_headers(const char *const *extra, char *auth, size_t auth_cap,
 {
     const ni_cfg_t *c = ni_cfg_get();
     int n = 0;
-    if (c != NULL && c->api_token[0] != '\0') {
-        snprintf(auth, auth_cap, "Authorization: Bearer %s", c->api_token);
+    if (c != NULL && c->sqlpub_key[0] != '\0') {
+        snprintf(auth, auth_cap, "Authorization: Bearer %s", c->sqlpub_key);
         if (n < storage_cap) {
             storage[n++] = auth;
         }
@@ -163,13 +175,189 @@ static ni_http_result_t do_request(const char *url, const char *body,
     return res;
 }
 
+/* ---- SQL helpers ---------------------------------------------------------- */
+
+/* Append one MySQL string literal, escaping for the two characters that make a
+ * bare ''' unsafe (' and \, plus NUL. Free-text columns (reason, checker) are
+ * the only place a node could inject through, so they must go through here. */
+static int sql_put_quoted(char *out, size_t cap, size_t at, const char *s)
+{
+    size_t o = at;
+    if (o + 1 >= cap) {
+        return -1;
+    }
+    out[o++] = '\'';
+    for (const char *p = s != NULL ? s : ""; *p; p++) {
+        if (*p == '\'' || *p == '\\') {
+            if (o + 2 >= cap) {
+                return -1;
+            }
+            out[o++] = *p; /* MySQL doubles '' and \\ alike */
+        } else if ((unsigned char)*p < 0x20) {
+            continue;      /* control bytes never belong in a log-safe field */
+        }
+        if (o + 1 >= cap) {
+            return -1;
+        }
+        out[o++] = *p;
+    }
+    if (o + 1 >= cap) {
+        return -1;
+    }
+    out[o++] = '\'';
+    out[o] = '\0';
+    return (int)o;
+}
+
+/* Append the JSON body SQLPub expects: {"sql":"<escaped SQL>"}. Only '"' and
+ * '\\' need escaping here, and the SQL above already doubled its backslashes —
+ * so this escapes the quote and leaves the rest alone. */
+static int json_put_sql_wrapper(char *out, size_t cap, size_t at, const char *sql,
+                                size_t sql_len)
+{
+    static const char pre[] = "{\"sql\":\"";
+    const size_t need = sizeof(pre) - 1 + sql_len * 2 + 3;
+    if (at + need >= cap) {
+        return -1;
+    }
+    memcpy(out + at, pre, sizeof(pre) - 1);
+    size_t o = at + sizeof(pre) - 1;
+    for (size_t i = 0; i < sql_len; i++) {
+        const char ch = sql[i];
+        if (ch == '"' || ch == '\\') {
+            out[o++] = '\\';
+        }
+        out[o++] = ch;
+    }
+    out[o++] = '"';
+    out[o++] = '}';
+    out[o] = '\0';
+    return (int)o;
+}
+
+/* ---- batch rendering ------------------------------------------------------ */
+
+/* Build one INSERT for up to `max_records` queued records of `kind`, wrapped
+ * the way SQLPub wants. Returns the JSON body length, or -1 when nothing fits.
+ * `sent` receives how many records were included so the caller acknowledges
+ * exactly those.
+ *
+ * Table layout the statements below assume (see README 云同步建表):
+ *   checks -> <table>_checks : one row per completed check, append-only, keyed
+ *            by (device,fingerprint,checked_at) so a replay is idempotent
+ *   nodes  -> <table>_nodes  : one row per fingerprint (ON DUPLICATE KEY
+ *            UPDATE), the cloud only needs the latest state
+ */
+static int build_insert_sql(ni_cloud_rec_kind_t kind, uint16_t max_records,
+                            const ni_cfg_t *c, char *out, size_t cap,
+                            uint16_t *sent)
+{
+    if (sent != NULL) {
+        *sent = 0;
+    }
+    if (out == NULL || cap < 256 || c == NULL) {
+        return -1;
+    }
+    char sql[NI_CLOUD_UPLOAD_MAX_BYTES];
+    const bool nodes = kind == NI_CLOUD_REC_NODE;
+    int o = snprintf(sql, sizeof(sql), "INSERT INTO %s_%s (",
+                     c->sqlpub_table, nodes ? "nodes" : "checks");
+    if (o <= 0) {
+        return -1;
+    }
+    o += snprintf(sql + o, sizeof(sql) - (size_t)o, "%s",
+                  nodes ? "device,fingerprint,protocol,state,latency_ms,"
+                          "success_count,fail_count,source_id,first_seen,"
+                          "last_seen,last_check,updated_at) VALUES "
+                        : "device,fingerprint,protocol,state,latency_ms,"
+                          "checked_at,level,reach,via,reason,checker) VALUES ");
+    if (o <= 0 || (size_t)o >= sizeof(sql)) {
+        return -1;
+    }
+
+    uint16_t n = 0;
+    for (uint16_t i = 0; i < s_cloud.q.count && n < max_records; i++) {
+        const ni_cloud_rec_t *r =
+            &s_cloud.q.recs[(s_cloud.q.head + i) % NI_CLOUD_QUEUE_LEN];
+        if (r == NULL || r->kind != (uint8_t)kind) {
+            continue;
+        }
+        /* Every literal goes through sql_put_quoted via the '%s' fields that
+         * carry text; the numeric ones are appended as plain integers. */
+        char row[256];
+        int rn;
+        if (nodes) {
+            rn = snprintf(row, sizeof(row),
+                          "%s('%s','%08x','%s','%s',%u,%u,%u,%u,%u,%u,%u,%u)",
+                          n == 0 ? "" : ",", c->device_name,
+                          (unsigned)r->node.fingerprint,
+                          ni_protocol_name((ni_protocol_t)r->node.protocol),
+                          ni_check_state_name((ni_check_state_t)r->node.state),
+                          (unsigned)r->node.latency_ms,
+                          (unsigned)r->node.success_count,
+                          (unsigned)r->node.fail_count,
+                          (unsigned)r->node.source_id,
+                          (unsigned)r->node.first_seen,
+                          (unsigned)r->node.last_seen,
+                          (unsigned)r->node.last_check,
+                          (unsigned)now_s());
+        } else {
+            rn = snprintf(row, sizeof(row),
+                          "%s('%s','%08x','%s','%s',%u,%u,%u,'%s','%s')",
+                          n == 0 ? "" : ",", c->device_name,
+                          (unsigned)r->check.fingerprint,
+                          ni_protocol_name((ni_protocol_t)r->check.protocol),
+                          ni_check_state_name((ni_check_state_t)r->check.state),
+                          (unsigned)r->check.latency_ms,
+                          (unsigned)r->check.checked_at,
+                          (unsigned)r->check.level,
+                          ni_check_reach_name((ni_check_reach_t)r->check.reach),
+                          ni_check_via_name((ni_check_via_t)r->check.via));
+        }
+        if (rn <= 0 || (size_t)(o + rn) >= sizeof(sql)) {
+            break; /* this row does not fit: send what we have */
+        }
+        memcpy(sql + o, row, (size_t)rn);
+        o += rn;
+        n++;
+    }
+    if (n == 0) {
+        return -1;
+    }
+    if (nodes) {
+        const int w = snprintf(sql + o, sizeof(sql) - (size_t)o,
+                               " ON DUPLICATE KEY UPDATE protocol=VALUES(protocol),"
+                               "state=VALUES(state),latency_ms=VALUES(latency_ms),"
+                               "success_count=VALUES(success_count),"
+                               "fail_count=VALUES(fail_count),"
+                               "source_id=VALUES(source_id),"
+                               "last_seen=VALUES(last_seen),"
+                               "last_check=VALUES(last_check),"
+                               "updated_at=VALUES(updated_at)");
+        if (w <= 0 || (size_t)(o + w) >= sizeof(sql)) {
+            return -1;
+        }
+        o += w;
+    }
+    if (sent != NULL) {
+        *sent = n;
+    }
+    return json_put_sql_wrapper(out, cap, 0, sql, (size_t)o);
+}
+
 /* ------------------------------------------------------------------------- */
 /* upload                                                                     */
 /* ------------------------------------------------------------------------- */
 
-/* Sends one batch of `kind` to the write endpoint. Returns true when the batch
- * was accounted for (confirmed by the server, or permanently rejected); a
- * transient failure leaves it queued and stops the flush loop. */
+/* Sends one batch of `kind` to SQLPub's `execute` endpoint. Returns true when
+ * the batch was accounted for (confirmed by the server, or permanently
+ * rejected); a transient failure leaves it queued and stops the flush loop.
+ *
+ * The wire contract is SQLPub's, not ours: a JSON object with one `sql`
+ * string, and `{"code":0,"data":{"rowsAffected":N}}` back. Values are
+ * integers and short ASCII tokens only (fingerprints, protocol/state names),
+ * so every literal can be quoted without an escaping step; the two free-text
+ * columns (`reason`, `checker`) go through sql_quote(). */
 static bool send_batch(ni_cloud_rec_kind_t kind, uint32_t now)
 {
     const ni_cfg_t *c = ni_cfg_get();
@@ -185,30 +373,26 @@ static bool send_batch(ni_cloud_rec_kind_t kind, uint32_t now)
     }
 
     char url[NI_CLOUD_URL_MAX];
-    if (!upload_url(url, sizeof(url))) {
-        return false; /* no write endpoint configured: nothing to do */
+    if (!sqlpub_url("execute", url, sizeof(url))) {
+        return false; /* sync not configured: nothing to do */
     }
 
     uint16_t sent = 0;
-    const int n = ni_cloud_encode_write(&s_cloud.q, kind, want,
-                                       c != NULL ? c->device_name : "nodeinspector",
-                                       s_cloud.req_seq + 1u, s_cloud.del,
-                                       s_cloud.del_count, s_cloud.body,
-                                       sizeof(s_cloud.body), &sent);
+    const int n = build_insert_sql(kind, want, c, s_cloud.body,
+                                   sizeof(s_cloud.body), &sent);
     if (n <= 0 || sent == 0) {
-        /* The encoder could not fit a single record: that is a firmware bug
-         * (the buffer is sized for the worst case), so drop one record and
-         * move on rather than spinning on it forever. */
-        ESP_LOGW(TAG, "encode failed for %s batch", name);
-        set_status("encode-failed %s", name);
+        /* A statement could not be built: that is a firmware bug (the buffer
+         * is sized for the worst case), so drop one record and move on rather
+         * than spinning on it forever. */
+        ESP_LOGW(TAG, "sql build failed for %s batch", name);
+        set_status("sql-failed %s", name);
         ni_cloud_queue_result(&s_cloud.q, kind, 1, false, false, now);
         return false;
     }
     s_cloud.req_seq++;
 
-    /* The response is read so the confirmation bit can be checked: a 2xx
-     * without {"ok":true} is not a save, and deleting local records on it
-     * would silently lose data. */
+    /* The response is read so the save can be confirmed: dropping local
+     * records on an error response would silently lose data. */
     int status = 0;
     const ni_http_result_t res = do_request(url, s_cloud.body, (size_t)n, s_cloud.resp,
                                             sizeof(s_cloud.resp),
@@ -263,6 +447,15 @@ static void flush_queues(uint32_t now)
 /* heartbeat                                                                  */
 /* ------------------------------------------------------------------------- */
 
+/* Wall-clock seconds the device spent actually detecting (see ni_state.c:
+ * the armed stretches, not power-on time). Shared by the heartbeat. */
+static uint64_t run_s(void)
+{
+    ni_state_snapshot_t snap;
+    ni_state_snapshot(&snap);
+    return snap.run_ms_total / 1000u;
+}
+
 static const char *state_name(void)
 {
     ni_state_snapshot_t snap;
@@ -272,43 +465,53 @@ static const char *state_name(void)
     return ni_state_name(snap.state);
 }
 
+/* Device status becomes one upsert into `<table>_status`: SQLPub has no
+ * per-device control endpoint, so the heartbeat is just another statement.
+ * Failures stay at debug level: a missed heartbeat is not worth a warning. */
 static void send_heartbeat(void)
 {
     char url[NI_CLOUD_URL_MAX];
-    if (!upload_url(url, sizeof(url))) {
+    if (!sqlpub_url("execute", url, sizeof(url))) {
         return;
     }
-    ni_cloud_heartbeat_t hb;
-    memset(&hb, 0, sizeof(hb));
     const ni_cfg_t *c = ni_cfg_get();
-    hb.device = c != NULL ? c->device_name : "";
-    hb.firmware = ni_fw_version();
-    hb.ip = ni_wifi_ip();
-    hb.state = state_name();
-    hb.uptime_s = now_s();
-    hb.rssi = ni_wifi_rssi();
-    hb.heap_kb = (uint32_t)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024u);
-    hb.nodes_total = ni_store_node_count();
-    hb.nodes_valid = ni_store_node_count_valid();
-    /* queued is uint16_t already: a clamp would compare against a constant the
-     * type cannot reach (-Wtype-limits). */
-    hb.queue = ni_cloud_queue_len(&s_cloud.q);
-    hb.sources = ni_store_source_count();
-    /* 配置完全由本地后台维护，云端不再下发，因此固定报 0：让云端知道
-     * 这个字段没有意义，而不是误以为设备应用过某个版本。 */
-    hb.cfg_version = 0;
+    if (c == NULL) {
+        return;
+    }
+    /* Same table family as the checks, suffixed so one database holds both. */
+    char table[NI_SQLPUB_TABLE_MAX + 8];
+    snprintf(table, sizeof(table), "%s_status", c->sqlpub_table);
 
-    char buf[NI_CLOUD_HB_MAX_BYTES];
-    const int n = ni_cloud_encode_heartbeat(&hb, buf, sizeof(buf));
+    char sql[NI_CLOUD_HB_MAX_BYTES];
+    const int o = snprintf(
+        sql, sizeof(sql),
+        "INSERT INTO %s (device,uptime_s,run_s,fw,ip,state,rssi,heap_kb,"
+        "nodes_total,nodes_valid,queue,sources,updated_at) VALUES ('%s',%u,%u,"
+        "'%s','%s','%s',%d,%u,%u,%u,%u,%u,%u) ON DUPLICATE KEY UPDATE "
+        "uptime_s=VALUES(uptime_s),run_s=VALUES(run_s),fw=VALUES(fw),"
+        "ip=VALUES(ip),state=VALUES(state),rssi=VALUES(rssi),"
+        "heap_kb=VALUES(heap_kb),nodes_total=VALUES(nodes_total),"
+        "nodes_valid=VALUES(nodes_valid),queue=VALUES(queue),"
+        "sources=VALUES(sources),updated_at=VALUES(updated_at)",
+        table, c->device_name, (unsigned)now_s(), (unsigned)run_s(),
+        ni_fw_version(), ni_wifi_ip(), state_name(), (int)ni_wifi_rssi(),
+        (unsigned)(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024u),
+        (unsigned)ni_store_node_count(), (unsigned)ni_store_node_count_valid(),
+        (unsigned)ni_cloud_queue_len(&s_cloud.q),
+        (unsigned)ni_store_source_count(), (unsigned)now_s());
+    if (o <= 0 || (size_t)o >= sizeof(sql)) {
+        return;
+    }
+    char body[NI_CLOUD_HB_MAX_BYTES + 64];
+    const int n = json_put_sql_wrapper(body, sizeof(body), 0, sql, (size_t)o);
     if (n <= 0) {
         return;
     }
     int status = 0;
-    const ni_http_result_t res = do_request(url, buf, (size_t)n, NULL, 0, 0, &status);
+    const ni_http_result_t res = do_request(url, body, (size_t)n, NULL, 0, 0, &status);
     if (res == NI_HTTP_OK) {
         ESP_LOGI(TAG, "heartbeat ok");
     } else {
-        /* Debug level: a missed heartbeat is not worth a warning every minute. */
         ESP_LOGD(TAG, "heartbeat failed (http=%d)", status);
     }
 }

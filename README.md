@@ -83,7 +83,7 @@
 | 手动启停 | **默认 IDLE**，重启后仍回到 IDLE，必须手动点「开始」才采集检测 |
 | 数据源探测 | 每个在线数据源可单独测一次「能不能取到内容」，结论落盘、重启可见 |
 | 本地粘贴源 | 不想让它抓网络时，直接把节点文本贴进后台作为一个 `local` 源，保存后立即解析并显示条数 |
-| 云端同步（可选） | **单向**上报节点状态、检测记录与心跳，断网暂存补传；留空 `api_base_url` 即完全关闭 |
+| 云端同步（可选） | **单向**上报节点状态、检测记录与心跳，断网暂存补传；「云 写入地址」选 `关闭` 即完全停用 |
 | 镜像自证身份 | 启动首行打印版本/编译时间/提交号，并提供免登录 `GET /api/version` |
 
 **不做**
@@ -153,8 +153,8 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ### 4.（可选）接云端
 
-在「配置」页填 `api_base_url` 与 `api_token`，或先按
-[云端同步](#云端同步可选)部署一套参考后端。不配也能完整使用。
+在「配置 → 同步配置」卡片把「云 写入地址」选成 `SQLPUB`，填好 API Key、数据库名称、表名，
+或先按[云端同步](#云端同步可选)在 SQLPub 里建好表。不配也能完整使用。
 
 ---
 
@@ -370,13 +370,20 @@ NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密�
 
 ## 云端同步（可选）
 
-不配也能完整使用。配上之后，设备经 HTTPS 向你的服务端**单向写入**，统一前缀 `/api/v1/device`：
+不配也能完整使用。当前固件内置的写入目标是 **SQLPub（MySQL 共享库）的 REST API**，
+在「配置 → 同步配置」卡片里把「云 写入地址」选成 `SQLPUB`，填好 **API Key**、**数据库名称**、
+**表名** 三项即可；选 `关闭` 则完全不发请求。
+
+设备的调用方式（与 [SQLPub API 文档](https://sqlpub.com/docs/api) 一致，路径固定，无需配置 URL）：
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `POST` | `nodes` | 上传节点最新状态（每节点一行，按 `(device, seq)` 幂等覆盖） |
-| `POST` | `checks` | 上传检测记录（历史追加，幂等） |
-| `POST` | `heartbeat` | 上报运行状态与节点计数 |
+| `POST` | `/api/v1/databases/{database_name}/execute` | 批量 `INSERT` 检测记录 / 节点最新状态 / 心跳 |
+
+- 请求头 `Authorization: Bearer <API Key>` + `Content-Type: application/json`
+- 请求体只有一个字段：`{"sql":"<完整 SQL 语句>"}`
+- 成功时 `data` 为 `{"rowsAffected":N,"lastInsertId":0}`；设备据此确认整批已落库，
+  确认后才从本地环形队列删除这批记录（未确认则保留并按退避重试）
 
 **同步是单向的，设备不拉取任何东西。** 配置与数据源表只由设备自己的 Web 后台持有，
 云端无法静默改写它们，设备发出的每个请求都由运维者在后台配置。核心层保留了合并
@@ -385,11 +392,94 @@ NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密�
 
 约定：
 
-- `Authorization: Bearer <token>`，服务端只存 `sha256(token)`，不存明文；
-- 请求体上限 64 KB、单批上限 100 条；
-- `2xx` 成功；`408 / 429 / 5xx` 与断网按指数退避重试（15 s 起，上限 900 s，最多 5 次）；
+- `Authorization: Bearer <API Key>`，Key 只填在设备后台，固件从不把它写进日志或记录；
+- 单批上限 100 条、请求体上限 24 KB；
+- `rowsAffected` 正常返回即视为成功；`408 / 429 / 5xx` 与断网按指数退避重试（15 s 起，上限 900 s，最多 5 次）；
 - 其余 `4xx` 永久丢弃——坏行不能把队列堵死；
-- 未授权的调用者拿不到任何细节（不区分「令牌错」与「设备未启用」）。
+- 表名与数据库名都按裸标识符校验（只允许字母、数字、下划线），直接拼进 SQL 也不可能注入。
+
+### SQLPub 建表语句
+
+在 SQLPub 控制台「Web SQL 客户端」里执行。下面的 `node_checks` 是**表名前缀**，
+对应后台「同步配置 → 表名」；改前缀就整段替换掉前缀。
+
+设备会写三张表：`<表名>_checks`（检测流水）、`<表名>_nodes`（节点最新状态）、`<表名>_status`（设备心跳）。
+
+```sql
+-- 1. 检测流水：一台设备每完成一次检测就追加一行
+--    唯一键 (device, fingerprint, checked_at) 让重复上传天然幂等
+CREATE TABLE IF NOT EXISTS node_checks_checks (
+  id          BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '自增主键',
+  device      VARCHAR(32)      NOT NULL COMMENT '设备名，来自后台「基础配置 → 设备名」',
+  fingerprint CHAR(8)          NOT NULL COMMENT '节点指纹，节点 URI 的 crc32，8 位十六进制；不是 URI 本身',
+  protocol    VARCHAR(16)      NOT NULL COMMENT '协议：vmess / vless / trojan / ss / hysteria2 / tuic 等',
+  state       VARCHAR(16)      NOT NULL COMMENT '检测状态：valid / invalid / retest / timeout / auth_failed 等',
+  latency_ms  INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '本次检测耗时（毫秒）',
+  checked_at  INT UNSIGNED     NOT NULL COMMENT '检测完成时间（Unix 秒）',
+  level       TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '连通深度 0-5：0 未连通，5 代理请求成功',
+  reach       VARCHAR(16)      NOT NULL DEFAULT 'none' COMMENT '最远到达：none / dns / tcp / tls / auth / proxy',
+  via         VARCHAR(8)       NOT NULL DEFAULT 'device' COMMENT '检测来源：device 本机 / cloud 云端',
+  reason      VARCHAR(191)     NOT NULL DEFAULT '' COMMENT '失败原因码，如 tcp_timeout、tls_verify；成功时为空',
+  checker     VARCHAR(64)      NOT NULL DEFAULT '' COMMENT '发起检测的数据源标识',
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_device_fp_time (device, fingerprint, checked_at),
+  KEY idx_device_time (device, checked_at),
+  KEY idx_fp_time (fingerprint, checked_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='节点检测流水，只追加不修改';
+
+-- 2. 节点最新状态：每个指纹一行，设备用 ON DUPLICATE KEY UPDATE 覆盖
+CREATE TABLE IF NOT EXISTS node_checks_nodes (
+  device        VARCHAR(32)  NOT NULL COMMENT '设备名',
+  fingerprint   CHAR(8)      NOT NULL COMMENT '节点指纹，8 位十六进制',
+  protocol      VARCHAR(16)  NOT NULL COMMENT '协议',
+  state         VARCHAR(16)  NOT NULL COMMENT '最近一次检测状态',
+  latency_ms    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次延迟（毫秒）',
+  success_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计成功次数',
+  fail_count    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计失败次数，达到后台「最大重试」后节点会被本地删除',
+  source_id     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '来源数据源 id',
+  first_seen    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '首次发现该节点的时间（Unix 秒）',
+  last_seen     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次仍出现在订阅里的时间（Unix 秒）',
+  last_check    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次检测时间（Unix 秒）',
+  updated_at    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '云端该行最后更新时间（Unix 秒）',
+  PRIMARY KEY (device, fingerprint),
+  KEY idx_device_state (device, state)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='节点最新状态，按指纹覆盖';
+
+-- 3. 设备心跳：一台设备一行；run_s 是累计「实际检测运行时长」，不含通电空转
+CREATE TABLE IF NOT EXISTS node_checks_status (
+  device      VARCHAR(32)  NOT NULL COMMENT '设备名，主键（一台设备一行）',
+  uptime_s    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本次上电以来的秒数',
+  run_s       INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计实际检测运行秒数，仅 RUNNING 时累加',
+  fw          VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '固件版本，如 v1.0-0754e1c',
+  ip          VARCHAR(15)  NOT NULL DEFAULT '' COMMENT '设备当前 IPv4 地址',
+  state       VARCHAR(16)  NOT NULL DEFAULT '' COMMENT '状态机状态：IDLE / READY / RUNNING / ERROR 等',
+  rssi        INT          NOT NULL DEFAULT 0 COMMENT 'Wi-Fi 信号强度（dBm，负数）',
+  heap_kb     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '当前空闲堆（KB）',
+  nodes_total INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地节点总数',
+  nodes_valid INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地有效节点数',
+  queue       INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '尚未上传的记录条数',
+  sources     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '已配置的数据源数量',
+  updated_at  INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '该行最后更新时间（Unix 秒）',
+  PRIMARY KEY (device)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='设备心跳，按设备名覆盖';
+```
+
+**表设计要点**
+
+| 表 | 写入方式 | 幂等键 | 增长 |
+| --- | --- | --- | --- |
+| `<表名>_checks` | `INSERT`，只追加 | `(device, fingerprint, checked_at)` 唯一 | 随检测次数线性增长，需定期清理 |
+| `<表名>_nodes` | `INSERT … ON DUPLICATE KEY UPDATE` | `(device, fingerprint)` 主键 | 收敛于节点数 |
+| `<表名>_status` | `INSERT … ON DUPLICATE KEY UPDATE` | `device` 主键 | 收敛于设备数 |
+
+- 指纹是节点 URI 的 `crc32`，**不是 URI，也不含任何凭据**；云端因此拿不到订阅内容。
+- `checked_at` / `first_seen` 等时间列统一用 Unix 秒（`INT UNSIGNED`），
+  查询时用 `FROM_UNIXTIME(checked_at)` 转成可读时间。
+- 清理旧流水（保留 30 天）：
+
+```sql
+DELETE FROM node_checks_checks WHERE checked_at < UNIX_TIMESTAMP() - 30 * 86400;
+```
 
 ### 部署参考后端（Cloudflare Workers + D1）
 
@@ -403,8 +493,8 @@ npx wrangler d1 execute nodeinspector --file=../schema.sql --remote
 npx wrangler deploy
 ```
 
-然后在设备「配置」页填 `api_base_url` 与 `api_token`。设备令牌登记见
-[`cloud/worker/scripts/enroll.sh`](cloud/worker/scripts/enroll.sh)。
+然后在设备「配置 → 同步配置」里把「云 写入地址」选成 `SQLPUB`，并填 API Key 与数据库名；
+这套 Workers 后端只作协议参考，固件当前内置的写入目标是 SQLPub。
 
 示例数据源行（`cloud/schema.sql` 里的 `github_sources.type` 现在只有 `online` / `local`）：
 

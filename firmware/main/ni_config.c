@@ -54,9 +54,34 @@ void ni_cfg_defaults(ni_cfg_t *c)
      * store (see ni_checker.c). 3 is the documented default. */
     c->max_retry = 3;
     c->retest_on_fail = true;
+    /* Cloud sync is off until the operator switches it on and fills in the
+     * SQLPub key + database name. A half-configured sync must never send. */
+    c->cloud_enabled = false;
+    copy_str(c->sqlpub_table, sizeof(c->sqlpub_table), NI_SQLPUB_TABLE_DEFAULT);
     c->sync_interval_s = 300;
     c->upload_min_interval_s = 60;
     c->cloud_heartbeat_enabled = false;
+}
+
+/* A bare MySQL identifier: letters, digits and underscore, not starting with a
+ * digit. The table name is interpolated into SQL, so anything else is refused
+ * at validate time rather than escaped at query time. */
+static bool cfg_ident_ok(const char *s)
+{
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    if (s[0] >= '0' && s[0] <= '9') {
+        return false;
+    }
+    for (const char *p = s; *p; p++) {
+        const bool ok = (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                        (*p >= '0' && *p <= '9') || *p == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Clamp one unsigned value and report whether it moved. */
@@ -84,9 +109,9 @@ bool ni_cfg_sanitize(ni_cfg_t *c)
     c->wifi_ssid[sizeof(c->wifi_ssid) - 1] = '\0';
     c->wifi_pass[sizeof(c->wifi_pass) - 1] = '\0';
     c->admin_pass[sizeof(c->admin_pass) - 1] = '\0';
-    c->api_base_url[sizeof(c->api_base_url) - 1] = '\0';
-    c->api_upload_url[sizeof(c->api_upload_url) - 1] = '\0';
-    c->api_token[sizeof(c->api_token) - 1] = '\0';
+    c->sqlpub_key[sizeof(c->sqlpub_key) - 1] = '\0';
+    c->sqlpub_db[sizeof(c->sqlpub_db) - 1] = '\0';
+    c->sqlpub_table[sizeof(c->sqlpub_table) - 1] = '\0';
 
     if (c->device_name[0] == '\0') {
         copy_str(c->device_name, sizeof(c->device_name), "node-inspector");
@@ -144,15 +169,21 @@ const char *ni_cfg_validate(const ni_cfg_t *c)
     if (c->sync_interval_s < NI_SYNC_MIN || c->sync_interval_s > NI_SYNC_MAX) {
         return "sync_interval_s must be 30..86400";
     }
-    if (c->api_base_url[0] != '\0' &&
-        !(strncmp(c->api_base_url, "http://", 7) == 0 ||
-          strncmp(c->api_base_url, "https://", 8) == 0)) {
-        return "api_base_url must start with http:// or https://";
+    if (c->sqlpub_db[0] != '\0' && !cfg_ident_ok(c->sqlpub_db)) {
+        return "database_name may contain only letters, digits and _";
     }
-    if (c->api_upload_url[0] != '\0' &&
-        !(strncmp(c->api_upload_url, "http://", 7) == 0 ||
-          strncmp(c->api_upload_url, "https://", 8) == 0)) {
-        return "api_upload_url must start with http:// or https://";
+    if (!cfg_ident_ok(c->sqlpub_table)) {
+        return "table name may contain only letters, digits and _";
+    }
+    if (c->cloud_enabled) {
+        /* A switch that is on with nothing to talk to is a silent no-op; say
+         * so at save time instead. */
+        if (c->sqlpub_key[0] == '\0') {
+            return "cloud sync is on but api key is empty";
+        }
+        if (c->sqlpub_db[0] == '\0') {
+            return "cloud sync is on but database_name is empty";
+        }
     }
     if (c->upload_min_interval_s > NI_UPLOAD_GAP_MAX) {
         return "upload_min_interval_s must be 0..3600";
@@ -180,16 +211,16 @@ static bool cfg_to_json(const ni_cfg_t *c, char *out, size_t cap)
         "\"check_concurrency\":%u,\"check_timeout_ms\":%u,"
         "\"retest_interval_min\":%u,\"batch_upload_size\":%u,"
         "\"max_retry\":%u,\"retest_on_fail\":%s,"
-        "\"api_base_url\":\"%s\",\"api_upload_url\":\"%s\","
-        "\"api_token\":\"%s\","
+        "\"cloud_enabled\":%s,\"sqlpub_key\":\"%s\",\"sqlpub_db\":\"%s\","
+        "\"sqlpub_table\":\"%s\","
         "\"sync_interval_s\":%lu,\"upload_min_interval_s\":%lu,"
         "\"cloud_heartbeat_enabled\":%s}",
         NI_CFG_VERSION, c->device_name, c->wifi_ssid, c->wifi_pass,
         c->admin_pass, (unsigned)c->batch_size, (unsigned)c->check_concurrency,
         (unsigned)c->check_timeout_ms, (unsigned)c->retest_interval_min,
         (unsigned)c->batch_upload_size, (unsigned)c->max_retry,
-        c->retest_on_fail ? "true" : "false", c->api_base_url,
-        c->api_upload_url, c->api_token,
+        c->retest_on_fail ? "true" : "false", c->cloud_enabled ? "true" : "false",
+        c->sqlpub_key, c->sqlpub_db, c->sqlpub_table,
         (unsigned long)c->sync_interval_s,
         (unsigned long)c->upload_min_interval_s,
         c->cloud_heartbeat_enabled ? "true" : "false");
@@ -206,8 +237,8 @@ static bool cfg_to_json(const ni_cfg_t *c, char *out, size_t cap)
 static bool cfg_strings_safe(const ni_cfg_t *c)
 {
     const char *fields[] = {c->device_name, c->wifi_ssid, c->wifi_pass,
-                            c->admin_pass, c->api_base_url, c->api_upload_url,
-                            c->api_token};
+                            c->admin_pass, c->sqlpub_key, c->sqlpub_db,
+                            c->sqlpub_table};
     for (size_t f = 0; f < sizeof(fields) / sizeof(fields[0]); f++) {
         for (const char *p = fields[f]; *p; p++) {
             if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) {
@@ -234,12 +265,18 @@ static void cfg_from_json(ni_cfg_t *c, const ni_json_value_t *root)
              ni_json_get_str(root, "wifi_pass", c->wifi_pass));
     copy_str(c->admin_pass, sizeof(c->admin_pass),
              ni_json_get_str(root, "admin_pass", c->admin_pass));
-    copy_str(c->api_base_url, sizeof(c->api_base_url),
-             ni_json_get_str(root, "api_base_url", c->api_base_url));
-    copy_str(c->api_upload_url, sizeof(c->api_upload_url),
-             ni_json_get_str(root, "api_upload_url", c->api_upload_url));
-    copy_str(c->api_token, sizeof(c->api_token),
-             ni_json_get_str(root, "api_token", c->api_token));
+    copy_str(c->sqlpub_key, sizeof(c->sqlpub_key),
+             ni_json_get_str(root, "sqlpub_key", c->sqlpub_key));
+    copy_str(c->sqlpub_db, sizeof(c->sqlpub_db),
+             ni_json_get_str(root, "sqlpub_db", c->sqlpub_db));
+    copy_str(c->sqlpub_table, sizeof(c->sqlpub_table),
+             ni_json_get_str(root, "sqlpub_table", c->sqlpub_table));
+    c->cloud_enabled = ni_json_get_bool(root, "cloud_enabled", c->cloud_enabled);
+    /* A blob written with an empty table would make every insert fail; fall
+     * back to the documented default instead of storing an unusable value. */
+    if (c->sqlpub_table[0] == '\0') {
+        copy_str(c->sqlpub_table, sizeof(c->sqlpub_table), NI_SQLPUB_TABLE_DEFAULT);
+    }
 
     c->batch_size = (uint16_t)ni_json_get_int(root, "batch_size", c->batch_size);
     c->check_concurrency =
@@ -350,29 +387,8 @@ const char *ni_build_time(void)
     return app != NULL ? app->time : "unknown";
 }
 
-/* "<base>/<suffix>" with the legacy base, tolerating a trailing slash. */
-static bool legacy_url(const char *base, const char *suffix, char *out,
-                       size_t cap)
+bool ni_cfg_cloud_ready(void)
 {
-    if (base == NULL || base[0] == '\0') {
-        return false;
-    }
-    const size_t len = strlen(base);
-    const bool slash = len > 0 && base[len - 1] == '/';
-    const int n = snprintf(out, cap, "%s%s", base, slash ? suffix + 1 : suffix);
-    return n > 0 && (size_t)n < cap;
+    return s_cfg.cloud_enabled && s_cfg.sqlpub_key[0] != '\0' &&
+           s_cfg.sqlpub_db[0] != '\0' && s_cfg.sqlpub_table[0] != '\0';
 }
-
-bool ni_cfg_upload_url(char *out, size_t cap)
-{
-    if (out == NULL || cap == 0) {
-        return false;
-    }
-    out[0] = '\0';
-    if (s_cfg.api_upload_url[0] != '\0') {
-        copy_str(out, cap, s_cfg.api_upload_url);
-        return out[0] != '\0';
-    }
-    return legacy_url(s_cfg.api_base_url, "/api/v1/device/upload", out, cap);
-}
-

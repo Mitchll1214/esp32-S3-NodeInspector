@@ -302,7 +302,7 @@ static esp_err_t api_state(httpd_req_t *req)
              "\"configured\":%s,\"ssid\":\"%s\",\"sta_ssid\":\"%s\","
              "\"ap_ssid\":\"%s\",\"ever_connected\":%s,\"reconnects\":%u},"
              "\"fw\":{\"version\":\"%s\",\"idf\":\"%s\"},"
-             "\"uptime_ms\":%u,\"history\":\"%s\"}",
+             "\"uptime_ms\":%u,\"run_ms\":%llu,\"history\":\"%s\"}",
              ni_cfg_get()->device_name, ni_state_current_name(),
              snap.shell.armed ? "true" : "false", (unsigned)snap.transitions,
              (unsigned)snap.cycles, (unsigned)snap.since_ms,
@@ -316,7 +316,7 @@ static esp_err_t api_state(httpd_req_t *req)
              ni_cfg_get()->wifi_ssid, ni_wifi_sta_ssid(),
              ni_wifi_ap_ssid(), ni_wifi_ever_connected() ? "true" : "false",
              (unsigned)ni_wifi_reconnects(), app->version, app->idf_ver,
-             (unsigned)now_ms(),
+             (unsigned)now_ms(), (unsigned long long)snap.run_ms_total,
              hist_json);
     return send_json(req, json);
 }
@@ -382,17 +382,17 @@ static esp_err_t api_config_get(httpd_req_t *req)
              "\"wifi_ssid\":\"%s\",\"wifi_pass_set\":%s,\"admin_pass_set\":%s,"
              "\"batch_size\":%u,\"check_concurrency\":%u,\"check_timeout_ms\":%u,"
              "\"retest_interval_min\":%u,\"batch_upload_size\":%u,\"max_retry\":%u,"
-             "\"retest_on_fail\":%s,\"api_base_url\":\"%s\","
-             "\"api_upload_url\":\"%s\","
-             "\"api_token_set\":%s,\"sync_interval_s\":%lu,"
+             "\"retest_on_fail\":%s,\"cloud_enabled\":%s,"
+             "\"sqlpub_key_set\":%s,\"sqlpub_db\":\"%s\","
+             "\"sqlpub_table\":\"%s\",\"sync_interval_s\":%lu,"
              "\"upload_min_interval_s\":%lu,\"cloud_heartbeat_enabled\":%s}}",
              c->device_name, c->wifi_ssid, c->wifi_pass[0] ? "true" : "false",
              c->admin_pass[0] ? "true" : "false", (unsigned)c->batch_size,
              (unsigned)c->check_concurrency, (unsigned)c->check_timeout_ms,
              (unsigned)c->retest_interval_min, (unsigned)c->batch_upload_size,
              (unsigned)c->max_retry, c->retest_on_fail ? "true" : "false",
-             c->api_base_url, c->api_upload_url,
-             c->api_token[0] ? "true" : "false",
+             c->cloud_enabled ? "true" : "false",
+             c->sqlpub_key[0] ? "true" : "false", c->sqlpub_db, c->sqlpub_table,
              (unsigned long)c->sync_interval_s,
              (unsigned long)c->upload_min_interval_s,
              c->cloud_heartbeat_enabled ? "true" : "false");
@@ -449,11 +449,11 @@ static esp_err_t api_config_post(httpd_req_t *req)
     copy_field(next.wifi_pass, sizeof(next.wifi_pass), root, "wifi_pass", &overflow);
     copy_field(next.admin_pass, sizeof(next.admin_pass), root, "admin_pass",
                &overflow);
-    copy_field(next.api_base_url, sizeof(next.api_base_url), root, "api_base_url",
+    copy_field(next.sqlpub_key, sizeof(next.sqlpub_key), root, "sqlpub_key",
                &overflow);
-    copy_field(next.api_upload_url, sizeof(next.api_upload_url), root,
-               "api_upload_url", &overflow);
-    copy_field(next.api_token, sizeof(next.api_token), root, "api_token", &overflow);
+    copy_field(next.sqlpub_db, sizeof(next.sqlpub_db), root, "sqlpub_db", &overflow);
+    copy_field(next.sqlpub_table, sizeof(next.sqlpub_table), root, "sqlpub_table",
+               &overflow);
     if (overflow) {
         free(bufp);
         /* Report the offending field instead of silently shortening it. */
@@ -471,6 +471,7 @@ static esp_err_t api_config_post(httpd_req_t *req)
         (uint16_t)ni_json_get_int(root, "batch_upload_size", next.batch_upload_size);
     next.max_retry = (uint16_t)ni_json_get_int(root, "max_retry", next.max_retry);
     next.retest_on_fail = ni_json_get_bool(root, "retest_on_fail", next.retest_on_fail);
+    next.cloud_enabled = ni_json_get_bool(root, "cloud_enabled", next.cloud_enabled);
     next.sync_interval_s =
         (uint32_t)ni_json_get_int(root, "sync_interval_s", (long)next.sync_interval_s);
     next.upload_min_interval_s = (uint32_t)ni_json_get_int(
@@ -487,6 +488,11 @@ static esp_err_t api_config_post(httpd_req_t *req)
     }
     const bool wifi_changed = strcmp(next.wifi_ssid, ni_cfg_get()->wifi_ssid) != 0 ||
                               strcmp(next.wifi_pass, ni_cfg_get()->wifi_pass) != 0;
+    /* The setup AP's four-character suffix is derived from device_name, so a
+     * rename has to re-apply the AP config too, or the network would keep the
+     * old name until the next boot. */
+    const bool name_changed =
+        strcmp(next.device_name, ni_cfg_get()->device_name) != 0;
     /* Compare BEFORE the assignment: once *ni_cfg_mut() = next runs, the two
      * admin_pass fields are the same string and the change is undetectable. */
     const bool pass_changed =
@@ -499,7 +505,7 @@ static esp_err_t api_config_post(httpd_req_t *req)
     if (pass_changed) {
         session_clear();
     }
-    if (wifi_changed) {
+    if (wifi_changed || name_changed) {
         ni_wifi_apply_credentials();
     }
     return send_json(req, "{\"ok\":true,\"saved\":true}");
@@ -1177,9 +1183,9 @@ static esp_err_t api_cloud_sync(httpd_req_t *req)
     if (!admin_ok(req)) {
         return send_err(req, "401 Unauthorized", "admin password required");
     }
-    char url[NI_CLOUD_URL_MAX];
-    if (!ni_cfg_upload_url(url, sizeof(url))) {
-        return send_err(req, "409 Conflict", "cloud disabled: set api_upload_url");
+    if (!ni_cfg_cloud_ready()) {
+        return send_err(req, "409 Conflict",
+                        "cloud sync is off: enable it and fill in key, database and table");
     }
     ni_cloud_kick();
     return send_json(req, "{\"ok\":true,\"queued\":\"sync\"}");
@@ -1299,7 +1305,14 @@ static const char NI_INDEX_HTML[] =
     "uto;accent-color:var(--acc)}input,select,textarea{background:#0f1725;color:var(--fg);border:1p"
     "x solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;width:100%}label{display:bl"
     "ock;font-size:11px;color:var(--dim);margin:0 0 4px;letter-spacing:.4px;text-transform:uppercas"
-    "e}.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}table{"
+    "e}.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}.help{d"
+    "isplay:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border-rad"
+    "ius:50%;border:1px solid var(--dim);color:var(--dim);font-size:11px;cursor:pointer;vertical-"
+    "align:middle;margin-left:6px;user-select:none}.help:hover{border-color:var(--acc);color:var(--"
+    "acc)}.helpBox{margin:12px 0 0;padding:10px 12px;border:1px solid var(--line);border-radius:8p"
+    "x;background:#0f1725;font-size:12px;line-height:1.65}.helpBox pre{margin:8px 0 0;padding:10p"
+    "x;background:#0a0f1c;border-radius:6px;overflow:auto;font-size:11px;line-height:1.5;max-heig"
+    "ht:320px}table{"
     "width:100%;border-collapse:collapse;font-size:13px}table.srt{table-layout:fixed}table.srt td{p"
     "adding:6px 8px;vertical-align:middle}table.srt input,table.srt select{padding:4px 7px;font-siz"
     "e:13px}table.srt .thc{width:52px}table.srt .thu{width:auto}table.srt .thn{width:86px}table.srt"
@@ -1367,26 +1380,145 @@ static const char NI_INDEX_HTML[] =
     "”添加一个。</div></div><div id=srcDlg class=\"mask hide\"><div class=dlg><h3 id=srcDlgT>"
     "编辑数据源</h3><div id=srcDlgBody></div><div class=row style=\"justify-content:flex-end;mar"
     "gin-top:14px\"><button class=act id=srcDlgCancel>取消</button><button class=\"act pri\" id=src"
-    "DlgOk>确定</button></div></div></div></section><section id=p-cf class=hide><div class=card><di"
-    "v class=grid2><div><label>设备名</label><input id=cfName></div><div><label>Wi-Fi SSID</label>"
-    "<div class=row><select id=cfSsid style='flex:1'><option value=''>扫描中…</option></select><"
-    "button class=act id=btnScan type=button>扫描</button></div></div><div><label>Wi-Fi 密码（"
-    "留空=不改）</label><input id=cfWifi type=password></div><div><label>管理密码（留空="
-    "不改）</label><input id=cfPass type=password></div><div><label>批量大小 50-500</label><in"
-    "put id=cfBatch type=number></div><div><label>并发 1-2</label><input id=cfConc type=number></di"
-    "v><div><label>单节点超时 ms</label><input id=cfTo type=number></div><div><label>复检间"
-    "隔 分钟</label><input id=cfRet type=number></div><div><label>上传条数阈值 1-100</label>"
-    "<input id=cfUp type=number></div><div><label>最大重试 0-5</label><input id=cfRetry type=numb"
-    "er></div><div><label>云 写入地址（保存+删除）</label><input id=cfUpUrl placeholder='h"
-    "ttps://.../ingest'></div><div><label>云 API 令牌（留空=不改）</label><input id=cfTok ty"
-    "pe=password></div><div><label>同步间隔 秒</label><input id=cfSync type=number></div><div><l"
-    "abel>最小上传间隔 秒（0=不限）</label><input id=cfGap type=number></div><div><label>"
-    "上报心跳</label><select id=cfHb><option value=0>关闭</option><option value=1>开启</optio"
-    "n></select></div></div><div class=row style='margin-top:14px'><button class='act pri' id=btnSave"
-    "Cf>保存配置</button><span class=dim id=cfMsg></span></div><div class=row style='margin-top:1"
-    "0px'><button class=act id=btnCloudSync>立即同步</button><span class=dim id=clMsg>云端状"
-    "态加载中…</span></div><div class=dim id=clStat style='margin-top:8px'></div></div></sectio"
-    "n></main><div id=toast></div><script>\"use strict\";var $=function(s){return document.querySelec"
+    "DlgOk>确定</button></div></div></div></section>    "<section id=p-cf class=hide><div class=card><h3>基础配置</h3><div class=grid2><div><label>设备"
+    "名</label><input id=cfName placeholder='node-inspector'></div><div><label>Wi-Fi SSID</lab"
+    "el><div class=row><select id=cfSsid style='flex:1'><option value=''>扫描中…</option></selec"
+    "t><button class=act id=btnScan type=button>扫描</button></div></div><div><label>Wi-Fi 密码（留"
+    "空=不改）</label><input id=cfWifi type=password></div><div><label>管理密码（留空=不改）</label><input "
+    "id=cfPass type=password></div></div><div class=dim style='margin-top:10px'>热点名固定为 NodeIn"
+    "spector-XXXX，后四位由设备名推导，改名保存后立即生效。</div></div><div class=card><h3>检测配置</h3><div class=gri"
+    "d2><div><label>批量大小 50-500</label><input id=cfBatch type=number min=50 max=500></div><di"
+    "v><label>并发 1-2</label><input id=cfConc type=number min=1 max=2></div><div><label>单节点超时 "
+    "ms</label><input id=cfTo type=number></div><div><label>复检间隔 分钟</label><input id=cfRet ty"
+    "pe=number></div><div><label>上传条数阈值 1-100</label><input id=cfUp type=number></div><div><l"
+    "abel>最大重试 0-5</label><input id=cfRetry type=number min=0 max=5></div></div></div><div cl"
+    "ass=card><h3>同步配置 <span class=help id=cfHelpBtn title='帮助：获取方式与建表语句'>?</span></h3><div c"
+    "lass=grid2><div><label>云 写入地址</label><select id=cfCloud><option value=0>关闭</option><opti"
+    "on value=1>SQLPUB</option></select></div><div><label>API Key（留空=不改）</label><input id=cfK"
+    "ey type=password placeholder='创建 execute 权限的 Key'></div><div><label>数据库名称</label><input "
+    "id=cfDb placeholder='my_db'></div><div><label>表名</label><input id=cfTable placeholder='n"
+    "ode_checks'></div><div><label>同步间隔 秒</label><input id=cfSync type=number></div><div><lab"
+    "el>最小上传间隔 秒（0=不限）</label><input id=cfGap type=number></div><div><label>上报心跳</label><sele"
+    "ct id=cfHb><option value=0>关闭</option><option value=1>开启</option></select></div></div><d"
+        "<div style='margin-bottom:8px'><b>如何获取</b></div><div>1. 注册并开通 SQLPub 付费 MySQL 共享库（基础版即可）"
+    "。</div><div>2. 控制台「个人中心 → 密钥管理」创建 API Key，权限勾选 <code>execute</code>（本机需要写入，只读的 query 权限不"
+    "够用）。</div><div>3. 数据库名称 = 控制台数据库列表里的名称，例如 <code>my_db</code>（只能含字母、数字、下划线）。</div><div>4."
+    " 表名可自行指定，例如 <code>node_checks</code>；设备实际写入 <code>&lt;表名&gt;_checks</code> 与 <code>&lt;表"
+    "名&gt;_nodes</code> 两张表。</div><div>5. 先在 SQLPub 的 Web SQL 客户端执行下面的建表语句，再回到本页保存配置。</div><d"
+    "iv style='margin-top:10px'><b>建表语句</b>（把 <code>node_checks</code> 换成你的表名前缀）</div><pr"
+    "e id=cfHelpDdl>CREATE TABLE IF NOT EXISTS node_checks_checks ("
+    "\n"
+    "  id          BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '自增主键',"
+    "\n"
+    "  device      VARCHAR(32)      NOT NULL COMMENT '设备名（基础配置里的设备名）',"
+    "\n"
+    "  fingerprint CHAR(8)          NOT NULL COMMENT '节点指纹，8 位十六进制',"
+    "\n"
+    "  protocol    VARCHAR(16)      NOT NULL COMMENT '协议：vmess/vless/trojan/ss/hysteria2/"
+    "tuic 等',"
+    "\n"
+    "  state       VARCHAR(16)      NOT NULL COMMENT '检测状态：valid/invalid/retest/timeout 等"
+    "',"
+    "\n"
+    "  latency_ms  INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '本次检测耗时（毫秒）',"
+    "\n"
+    "  checked_at  INT UNSIGNED     NOT NULL COMMENT '检测完成时间（Unix 秒）',"
+    "\n"
+    "  level       TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '连通深度 0-5：0 未连通，5 代理请求成功',"
+    "\n"
+    "  reach       VARCHAR(16)      NOT NULL DEFAULT 'none' COMMENT '最远到达：none/dns/tcp/tl"
+    "s/auth/proxy',"
+    "\n"
+    "  via         VARCHAR(8)       NOT NULL DEFAULT 'device' COMMENT '检测来源：device 本机 / c"
+    "loud 云端',"
+    "\n"
+    "  reason      VARCHAR(191)     NOT NULL DEFAULT '' COMMENT '失败原因码',"
+    "\n"
+    "  checker     VARCHAR(64)      NOT NULL DEFAULT '' COMMENT '发起检测的数据源标识',"
+    "\n"
+    "  PRIMARY KEY (id),"
+    "\n"
+    "  UNIQUE KEY uk_device_fp_time (device, fingerprint, checked_at),"
+    "\n"
+    "  KEY idx_device_time (device, checked_at),"
+    "\n"
+    "  KEY idx_fp_time (fingerprint, checked_at)"
+    "\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='节点检测流水，追"
+    "加写';"
+    "\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS node_checks_nodes ("
+    "\n"
+    "  device        VARCHAR(32)  NOT NULL COMMENT '设备名',"
+    "\n"
+    "  fingerprint   CHAR(8)      NOT NULL COMMENT '节点指纹，8 位十六进制',"
+    "\n"
+    "  protocol      VARCHAR(16)  NOT NULL COMMENT '协议',"
+    "\n"
+    "  state         VARCHAR(16)  NOT NULL COMMENT '最近一次检测状态',"
+    "\n"
+    "  latency_ms    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次延迟（毫秒）',"
+    "\n"
+    "  success_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计成功次数',"
+    "\n"
+    "  fail_count    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计失败次数',"
+    "\n"
+    "  source_id     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '来源数据源 id',"
+    "\n"
+    "  first_seen    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '首次发现（Unix 秒）',"
+    "\n"
+    "  last_seen     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次出现在列表里（Unix 秒）',"
+    "\n"
+    "  last_check    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次检测（Unix 秒）',"
+    "\n"
+    "  updated_at    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '云端行更新时间（Unix 秒）',"
+    "\n"
+    "  PRIMARY KEY (device, fingerprint),"
+    "\n"
+    "  KEY idx_device_state (device, state)"
+    "\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='节点最新状态，按"
+    "指纹覆盖';"
+    "\n"
+    "\n"
+    "CREATE TABLE IF NOT EXISTS node_checks_status ("
+    "\n"
+    "  device      VARCHAR(32)  NOT NULL COMMENT '设备名，一台设备一行',"
+    "\n"
+    "  uptime_s    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本次上电以来的秒数',"
+    "\n"
+    "  run_s       INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计实际检测运行秒数，仅 RUNNING 累加',"
+    "\n"
+    "  fw          VARCHAR(32)  NOT NULL DEFAULT '' COMMENT '固件版本',"
+    "\n"
+    "  ip          VARCHAR(15)  NOT NULL DEFAULT '' COMMENT '设备当前 IPv4',"
+    "\n"
+    "  state       VARCHAR(16)  NOT NULL DEFAULT '' COMMENT '状态机状态：IDLE/READY/RUNNING 等',"
+    "\n"
+    "  rssi        INT          NOT NULL DEFAULT 0 COMMENT 'Wi-Fi 信号强度（dBm，负数）',"
+    "\n"
+    "  heap_kb     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '当前空闲堆（KB）',"
+    "\n"
+    "  nodes_total INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地节点总数',"
+    "\n"
+    "  nodes_valid INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地有效节点数',"
+    "\n"
+    "  queue       INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '尚未上传的记录条数',"
+    "\n"
+    "  sources     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '已配置的数据源数量',"
+    "\n"
+    "  updated_at  INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '该行最后更新（Unix 秒）',"
+    "\n"
+    "  PRIMARY KEY (device)"
+    "\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='设备心跳，按设备名覆盖';"
+    "</pre></div></div>"
+    "<div class=row style='margin-top:4px'><bu"
+    "tton class='act pri' id=btnSaveCf>保存配置</button><span class=dim id=cfMsg></span></div><div"
+    " class=row style='margin-top:10px'><button class=act id=btnCloudSync>立即同步</button><span "
+    "class=dim id=clMsg>云端状态加载中…</span></div><div class=dim id=clStat style='margin-top:8px'>"
+    "</div></section>"</main><div id=toast></div><script>\"use strict\";var $=function(s){return document.querySelec"
     "tor(s)};var GRP={valid:'ok',ok:'ok',retest:'warn',pending:'warn',timeout:'warn',unsupported:'dim"
     "',config_error:'bad',invalid:'bad',auth_failed:'bad',tls_error:'bad',remote_error:'bad',network_"
     "error:'dim'};var ST={ok:'有效',valid:'有效',invalid:'失效',retest:'复检',pending:'待检"
@@ -1418,7 +1550,12 @@ static const char NI_INDEX_HTML[] =
     "){if(!u)return '-';var d=new Date(u*1000);return d.toLocaleString('zh-CN',{hour12:false})}functi"
     "on ago(u){if(!u)return '-';var s=Math.max(0,Math.floor(Date.now()/1000-u));if(s<60)return s+' "
     "秒前';if(s<3600)return Math.floor(s/60)+' 分钟前';if(s<86400)return Math.floor(s/3600)+' "
-    "小时前';return Math.floor(s/86400)+' 天前'}var TABS=[['ov','概览'],['nd','节点'],['hi',"
+    "小时前';return Math.floor(s/86400)+' 天前'}"
+    "function fmtDur(ms){var s=Math.max(0,Math.floor((+ms||0)/1000));if(s<60)return s+' 秒';"
+    "var m=Math.floor(s/60);if(m<60)return m+' 分 '+(s%60)+' 秒';"
+    "var h=Math.floor(m/60);if(h<24)return h+' 小时 '+(m%60)+' 分';"
+    "return Math.floor(h/24)+' 天 '+(h%24)+' 小时'}"
+    "var TABS=[['ov','概览'],['nd','节点'],['hi',"
     "'检测历史'],['sr','数据源'],['cf','配置']];function renderNav(){var n=$('#nav');n.inner"
     "HTML='';TABS.forEach(function(t){var b=el('button',t[0]===tab?'on':'',t[1]);b.type='button';b.se"
     "tAttribute('aria-current',t[0]===tab?'page':'false');b.onclick=function(){tab=t[0];renderNav();T"
@@ -1433,8 +1570,8 @@ static const char NI_INDEX_HTML[] =
     "nfigured?'已配置':'未配置','是否配置'],[w.configured?(w.sta_ssid||'未连接'):'—','"
     "当前无线网络'],[WS[w.state]||w.state,'连接状态'],[w.ip||'-','IP'],[w.rssi+' dBm','信"
     "号'],[w.reconnects,'重连次数']].map(function(x){return '<div><span>'+x[1]+'</span><b>'+esc("
-    "x[0])+'</b></div>'}).join('');$('#ovKv').innerHTML=[[SSTM[d.state]||d.state,'状态'],[Math.floo"
-    "r(j.uptime_ms/1e3)+' s','运行时长'],[f.version,'固件'],[(h.free_heap/1024).toFixed(0)+' KB"
+    "x[0])+'</b></div>'}).join('');$('#ovKv').innerHTML=[[SSTM[d.state]||d.state,'状态'],[fmtDur"
+    "(j.run_ms),'运行时长'],[f.version,'固件'],[(h.free_heap/1024).toFixed(0)+' KB"
     "','可用堆'],[(h.free_psram/1024).toFixed(0)+' KB','可用 PSRAM']].map(function(x){return '<d"
     "iv><span>'+x[1]+'</span><b>'+esc(x[0])+'</b></div>'}).join('');return api('/api/checks').then(fu"
     "nction(k){/* 状态变化面板：调度日志（新→旧）在前，状态机迁移在后，"
@@ -1521,9 +1658,13 @@ static const char NI_INDEX_HTML[] =
     "del.onclick=function(){if(!confirm('删除数据源 '+(s.name||i+1)+' ?'))return;"
     "srcRows.splice(i,1);renderSources()};"
     "[ed,pv,up,dn,del].forEach(function(b){bar.appendChild(b)});card.appendChild(bar);"
-    "s.__new=false;var out=[card];"
-    "if(local){var pw=el('div','srcPasteRow');pw.appendChild(srcPaste(s,srcLocked));out.push(pw)}"
-    "return out}"
+    "s.__new=false;"
+    /* The paste editor is a child of the card, not a sibling in #srList. As a
+     * sibling it escaped the .srcCard flex row and was laid out as a zero-width
+     * column of the list — the textarea was there but unusable, which is why a
+     * local source's node list could never be pasted. */
+    "if(local){var pw=el('div','srcPasteRow');pw.appendChild(srcPaste(s,srcLocked));card.appendChild(pw)}"
+    "return [card]}"
     "function srcPaste(s,locked){var w=el('div','');w.style.marginTop='10px';"
     "w.appendChild(el('label','','粘贴节点列表（每行一个，或 vless:// / ss:// 订阅原"
     "文）'));"
@@ -1562,6 +1703,20 @@ static const char NI_INDEX_HTML[] =
     "function renderSources(){var tb=$('#srList');if(!tb)return;tb.innerHTML='';"
     "srcRows.forEach(function(s,i){srcCard(s,i,srcRows.length).forEach(function(node){"
     "tb.appendChild(node)})});$('#srEmpty').classList.toggle('hide',srcRows.length>0)}"
+    "function srcPayload(){return {sources:srcRows.map(function(s,i){return {"
+    "source_id:s.source_id||0,enabled:!!s.enabled,priority:i,name:s.name||'',"
+    "type:(s.local||s.type==='local')?'local':'online',url:s.url||'',"
+    "fetch_interval_s:+s.fetch_interval_s||300}}).filter(function(r){"
+    "return !(r.source_id===0&&!r.name&&!r.url&&r.type==='online')})}}"
+    "var srcSaving=false;function saveSrcList(){if(srcLocked){toast('运行中，数据源不可编辑','bad')"
+    ";return Promise.resolve()}if(srcSaving)return Promise.resolve();"
+    "var body=srcPayload();srcSaving=true;$('#btnSaveSrc').disabled=true;"
+    "var msg=$('#srStat');var old=msg.textContent;msg.textContent='保存中…';"
+    "return api('/api/sources',{method:'POST',body:body}).then(function(j){"
+    "msg.textContent='已保存 '+j.stored+' 个数据源';toast('数据源已保存','ok');"
+    "return loadSources()}).catch(function(e){"
+    "msg.textContent=old;toast('保存失败: '+e.message,'bad')}).then(function(){"
+    "srcSaving=false;$('#btnSaveSrc').disabled=srcLocked})}"
     "function moveSource(i,d){var t=i+d;if(t<0||t>=srcRows.length)return;"
     "var x=srcRows[i];srcRows[i]=srcRows[t];srcRows[t]=x;renderSources()}"
     "function addSource(){if(srcLocked){toast('运行中，数据源不可编辑','bad');return}"
@@ -1608,8 +1763,8 @@ static const char NI_INDEX_HTML[] =
     "function loadConfig(){return api('/api/config').then(function(j){var c=j.config;$('#cfName').val"
     "ue=c.device_name||'';$('#cfSsid').value=c.wifi_ssid||'';$('#cfBatch').value=c.batch_size;$('#cfC"
     "onc').value=c.check_concurrency;$('#cfTo').value=c.check_timeout_ms;$('#cfRet').value=c.retest_i"
-    "nterval_min;$('#cfUp').value=c.batch_upload_size;$('#cfRetry').value=c.max_retry;$('#cfUpUrl').v"
-    "alue=c.api_upload_url||'';$('#cfSync').value=c.sync_interval_s;$('#cfGap').value=c.upload_min_in"
+    "nterval_min;$('#cfUp').value=c.batch_upload_size;$('#cfRetry').value=c.max_retry;$('#cfCloud').val"
+    "ue=c.cloud_enabled?'1':'0';$('#cfDb').value=c.sqlpub_db||'';$('#cfTable').value=c.sqlpub_table||'';$('#cfSync').value=c.sync_interval_s;$('#cfGap').value=c.upload_min_in"
     "terval_s;$('#cfHb').value=c.cloud_heartbeat_enabled?'1':'0';$('#cfMsg').textContent='Wi-Fi '+(c."
     "wifi_pass_set?'已设置':'未设置')})}function wifiHint(w,target){if(!w||typeof w!=='object')"
     "return {k:'warn',m:''};if(w.state==='connected'&&(!target||w.sta_ssid===target))return {k:'ok',m"
@@ -1626,26 +1781,27 @@ static const char NI_INDEX_HTML[] =
     "');return}var ssid=$('#cfSsid').value;var pass=$('#cfWifi').value;var b={device_name:$('#cfName'"
     ").value,wifi_ssid:ssid,batch_size:+$('#cfBatch').value,check_concurrency:+$('#cfConc').value,che"
     "ck_timeout_ms:+$('#cfTo').value,retest_interval_min:+$('#cfRet').value,batch_upload_size:+$('#cf"
-    "Up').value,max_retry:+$('#cfRetry').value,api_upload_url:$('#cfUpUrl').value,sync_interval_s:+$("
+    "Up').value,max_retry:+$('#cfRetry').value,cloud_enabled:$('#cfCloud').value==='1',sqlpub_db:$('#cfDb').value.trim(),sqlpub_table:$('#cfTable').value.trim(),sync_interval_s:+$("
     "'#cfSync').value,upload_min_interval_s:+$('#cfGap').value,cloud_heartbeat_enabled:$('#cfHb').val"
-    "ue==='1'};if($('#cfTok').value)b.api_token=$('#cfTok').value;if(pass)b.wifi_pass=pass;if($('#cfP"
+    "ue==='1'};if($('#cfKey').value)b.sqlpub_key=$('#cfKey').value;if(pass)b.wifi_pass=pass;if($('#cfP"
     "ass').value)b.admin_pass=$('#cfPass').value;/* A password containing surrounding spaces is almos"
     "t always a paste error, * and it fails the handshake with no visible reason. */if(pass&&pass!==p"
     "ass.trim()){toast('Wi-Fi 密码首尾有空格，请检查','warn')}$('#btnSaveCf').disabled=tru"
     "e;$('#cfMsg').textContent='保存中…';return api('/api/config',{method:'POST',body:b}).then(f"
     "unction(){$('#cfMsg').textContent=(pass||ssid)?'已保存，正在连接 Wi-Fi…':'已保存';t"
-    "oast('配置已保存','ok');$('#cfWifi').value='';$('#cfPass').value='';$('#cfTok').value='';re"
+    "oast('配置已保存','ok');$('#cfWifi').value='';$('#cfPass').value='';$('#cfKey').value='';re"
     "turn loadConfig()}).then(function(){return (pass||ssid)?pollWifi(ssid,8):null}).catch(function(e"
     "){$('#cfMsg').textContent='保存失败: '+e.message;toast(e.message,'bad')}).then(function(){$("
     "'#btnSaveCf').disabled=false})}function refresh(){if(tab==='ov')return loadOverview();if(tab==='"
     "nd')return loadNodes();if(tab==='hi')return loadHistory();if(tab==='sr')return loadSources();ret"
     "urn Promise.all([loadConfig(),loadCloud()])}function loadCloud(){return api('/api/cloud').then(f"
     "unction(j){var s=j.cloud;$('#clMsg').textContent=s.enabled?(s.online?'云端已连接':'云端"
-    "已配置（离线）'):'云端未启用（填 API 地址后生效）';$('#clStat').textContent="
+    "已配置（离线）'):'云同步已关闭（同步配置选 SQLPub 后生效）';$('#clStat').textContent="
     "'队列 '+s.queued+' 条 / 已上传 '+s.sent_records+' 条 / 失败 '+s.failed+' / 丢弃 '+s.d"
     "ropped+' / '+(s.last_status||'—')}).catch(function(){})}$('#btnCloudSync').onclick=function(){"
     "api('/api/cloud/sync',{method:'POST'}).then(function(){toast('已请求同步','ok');loadCloud()"
-    "}).catch(function(e){toast(e.message,'bad')})};$('#btnScan').onclick=function(){scanWifi()};func"
+    "}).catch(function(e){toast(e.message,'bad')})};$('#cfHelpBtn').onclick=function(){$('#cfHelp')."
+    "classList.toggle('hide')};$('#btnScan').onclick=function(){scanWifi()};func"
     "tion scanWifi(){var sel=$('#cfSsid');var keep=sel.value;sel.innerHTML='<option value=\"\">扫描"
     "中…</option>';return api('/api/wifi/scan').then(function(j){var aps=j.aps||[];sel.innerHTML='"
     "';if(!aps.length){sel.innerHTML='<option value=\"\">未发现网络</option>';return}aps.forEach"
@@ -1659,7 +1815,7 @@ static const char NI_INDEX_HTML[] =
     "on(){ctl('start')};$('#btnStop').onclick=function(){ctl('stop')};$('#btnRunAll').onclick=functio"
     "n(){api('/api/checks/run',{method:'POST'}).then(function(){toast('已排队全部检测','ok')})"
     ".catch(function(e){toast(e.message,'bad')})};$('#btnRefNodes').onclick=function(){loadNodes()};$"
-    "('#btnAddSrc').onclick=addSource;$('#btnSaveCf').onclick=sa"
+    "('#btnAddSrc').onclick=addSource;$('#btnSaveSrc').onclick=saveSrcList;$('#btnSaveCf').onclick=sa"
     "veConfig;$('#btnProbeAll').onclick=function(){probeRow(0,true)};$('#btnProbeClr').onclick=functi"
     "on(){if(!confirm('清空检测统计？'))return;api('/api/sources/probe',{method:'DELETE'}).the"
     "n(function(){toast('统计已清空','ok');loadProbeStats()}).catch(function(e){toast(e.message,"

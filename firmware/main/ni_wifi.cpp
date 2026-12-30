@@ -31,6 +31,11 @@ static size_t ni_strnlen_local(const char *s, size_t cap)
 }
 
 #define NI_SETUP_AP_PREFIX "NodeInspector-"
+/* Namespace for the AP's own persistent state: the four-character suffix, and
+ * the device name it was derived from so a rename is detectable. */
+#define NI_AP_NS "nodeinsp_ap"
+#define NI_AP_KEY_SUFFIX "sfx"
+#define NI_AP_KEY_SRCNAME "srcname"
 /* Fallback WPA2 password for the setup AP, used only when the admin has not
  * chosen one yet. The AP exists just to configure the device, so it must not be
  * an open network: on a first-boot board no admin password is stored yet, and
@@ -203,6 +208,82 @@ static void sntp_start_once(void)
     }
 }
 
+/* Derive a stable four-character suffix from a device name. FNV-1a: tiny,
+ * dependency-free, and changes when the name changes, which is what makes the
+ * network follow the "设备名" the operator typed in the admin UI. */
+static uint32_t name_seed(const char *name)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        h ^= (uint32_t)(*p);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/* Base-36, four characters: NodeInspector-0Z9K. Shorter than hex's 4 digits
+ * but far less collision-prone for names of similar shape, and still safe in
+ * an SSID (no punctuation).
+ */
+static void suffix36(uint32_t v, char *out, size_t cap)
+{
+    static const char alpha[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (cap < 5) {
+        if (cap > 0) {
+            out[0] = '\0';
+        }
+        return;
+    }
+    const uint32_t mod = 36u * 36u * 36u * 36u;
+    uint32_t n = v % mod;
+    out[0] = alpha[n / (36u * 36u * 36u)];
+    out[1] = alpha[(n / (36u * 36u)) % 36u];
+    out[2] = alpha[(n / 36u) % 36u];
+    out[3] = alpha[n % 36u];
+    out[4] = '\0';
+}
+
+/* The four characters that follow "NodeInspector-".
+ *
+ * Requirements, in order: (1) the same on every boot, (2) the same after a
+ * reboot with the same device name, (3) derived from the device name so a
+ * rename changes it, (4) never re-randomised per boot — an earlier build
+ * seeded this from esp_timer_get_time(), which gave one board a new network
+ * name every reset (NodeInspector-392A, -352A, -41D1, ...), and a saved phone
+ * profile then had nothing to attach to.
+ */
+static void ap_suffix(char *out, size_t cap)
+{
+    char want[5];
+    const ni_cfg_t *cfg = ni_cfg_get();
+    suffix36(name_seed(cfg->device_name), want, sizeof(want));
+
+    char stored[5] = {0};
+    char stored_src[33] = {0};
+    nvs_handle_t h;
+    if (nvs_open(NI_AP_NS, NVS_READWRITE, &h) == ESP_OK) {
+        size_t len = sizeof(stored);
+        esp_err_t e1 = nvs_get_str(h, NI_AP_KEY_SUFFIX, stored, &len);
+        size_t slen = sizeof(stored_src);
+        esp_err_t e2 = nvs_get_str(h, NI_AP_KEY_SRCNAME, stored_src, &slen);
+        /* A stored suffix is only valid while the device name it came from is
+         * still the configured one: that way a reboot keeps the network and a
+         * rename visibly renames it. */
+        const bool valid = (e1 == ESP_OK && e2 == ESP_OK && strlen(stored) == 4 &&
+                            strcmp(stored_src, cfg->device_name) == 0);
+        if (valid) {
+            nvs_close(h);
+            snprintf(out, cap, "%s", stored);
+            return;
+        }
+        nvs_set_str(h, NI_AP_KEY_SUFFIX, want);
+        nvs_set_str(h, NI_AP_KEY_SRCNAME, cfg->device_name);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    snprintf(out, cap, "%s", want);
+}
+
 /* Bring the setup AP up (or keep it up) alongside the station interface.
  *
  * The AP stays enabled for the whole boot, including after credentials are
@@ -212,31 +293,11 @@ static void sntp_start_once(void)
  * until the next serial-flash. */
 static bool start_setup_ap(void)
 {
-    /* A per-device suffix keeps two boards on a desk distinguishable. Kept
-     * stable once chosen: re-applying the AP config with a fresh SSID on every
-     * call would rename the network under a phone that is mid-save. */
-    if (s_ap_ssid[0] == '\0') {
-        /* Seeded from the config-storage namespace because the SSID has to
-         * survive a power cycle: esp_timer_get_time() restarts near zero on
-         * every boot, so a timer seed gave the board a new network name each
-         * time it was reset (NodeInspector-392A, -352A, -41D1, ... on one
-         * board in one afternoon), and a saved phone profile then had nothing
-         * to attach to. */
-        uint32_t seed = (uint32_t)esp_timer_get_time();
-        nvs_handle_t h;
-        if (nvs_open("nodeinsp_ap", NVS_READWRITE, &h) == ESP_OK) {
-            uint32_t stored = 0;
-            if (nvs_get_u32(h, "ssid", &stored) == ESP_OK && stored != 0) {
-                seed = stored;
-            } else {
-                nvs_set_u32(h, "ssid", seed);
-                nvs_commit(h);
-            }
-            nvs_close(h);
-        }
-        snprintf(s_ap_ssid, sizeof(s_ap_ssid), NI_SETUP_AP_PREFIX "%04X",
-                 (unsigned)(seed & 0xffffu));
-    }
+    /* Recomputed on every call so a device rename applies immediately; the
+     * suffix itself is stable, so the common case rewrites the same string. */
+    char sfx[5];
+    ap_suffix(sfx, sizeof(sfx));
+    snprintf(s_ap_ssid, sizeof(s_ap_ssid), NI_SETUP_AP_PREFIX "%s", sfx);
 
     wifi_config_t ap;
     memset(&ap, 0, sizeof(ap));

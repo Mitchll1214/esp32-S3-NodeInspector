@@ -27,6 +27,11 @@ typedef struct {
     /* counters surfaced through /api/state */
     uint32_t cycles;
     uint32_t events_dropped;
+    /* Wall time the device actually spent detecting: the sum of every armed
+     * (RUNNING/PAUSING/SYNCING) stretch, persisted across reboots. This is not
+     * power-on time — a board that boots at 09:00 and starts at 15:00 has zero
+     * until the operator arms a run. */
+    uint64_t run_ms_total;
 } ni_state_snapshot_t;
 
 /* Create the runner task. Requires the default event loop/FreeRTOS. */

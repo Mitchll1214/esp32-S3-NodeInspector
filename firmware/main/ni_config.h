@@ -23,10 +23,10 @@ extern "C" {
 /* Bytes reserved for the serialised config blob (cfg_to_json) and for the copy
  * read back from NVS (ni_cfg_load). Worst case with every string field at its
  * maximum — device_name 31 + wifi_ssid 32 + wifi_pass 64 + admin_pass 64 +
- * api_base_url 127 + api_upload_url 254 + api_token 128 = 700 — plus the JSON
- * skeleton and the numeric fields, is 1084 bytes. The old 1024 buffer made a
- * fully-populated config unsaveable ("config too large to serialize"), so this
- * leaves headroom above the real ceiling instead of sitting just under it. */
+ * sqlpub_key 128 + sqlpub_db 63 + sqlpub_table 47 = 429 — plus the JSON
+ * skeleton and the numeric fields, is far under 1024. The old 1024 buffer made
+ * a fully-populated config unsaveable ("config too large to serialize"), so
+ * this leaves headroom above the real ceiling instead of sitting just under. */
 #define NI_CFG_JSON_MAX 1280
 
 /* Limits (PRD 2.2 / 4.5 / 6.4). The batch and concurrency numbers are the
@@ -45,6 +45,14 @@ extern "C" {
 #define NI_SYNC_MAX 86400
 #define NI_UPLOAD_GAP_MAX 3600
 #define NI_URL_MAX 254
+/* SQLPub limits. database_name is the console's database name (letters,
+ * digits, underscore); the table name is validated as a bare identifier
+ * because it is interpolated into SQL, so anything outside [A-Za-z0-9_] is
+ * refused rather than escaped (§八 安全). */
+#define NI_SQLPUB_KEY_MAX 128
+#define NI_SQLPUB_DB_MAX 64
+#define NI_SQLPUB_TABLE_MAX 48
+#define NI_SQLPUB_TABLE_DEFAULT "node_checks"
 
 typedef struct {
     /* identity */
@@ -64,10 +72,14 @@ typedef struct {
                                    * node is deleted from the store (0 = keep
                                    * failures forever, never delete) */
     bool retest_on_fail;
-    /* cloud API. Empty url = that direction of the cloud layer is disabled. */
-    char api_base_url[128];       /* legacy v1 base; derives both urls when set */
-    char api_upload_url[255];     /* write endpoint: save + delete (v2) */
-    char api_token[129];
+    /* cloud sync: SQLPub MySQL shared database over its REST API.
+     * The switch is explicit (the operator picks "关闭" or "SQLPub" in the UI);
+     * everything else is just the key, the database name and the table name.
+     * No URL is configured: SQLPub's API path is fixed (see ni_cloud.c). */
+    bool cloud_enabled;
+    char sqlpub_key[NI_SQLPUB_KEY_MAX + 1];
+    char sqlpub_db[NI_SQLPUB_DB_MAX];
+    char sqlpub_table[NI_SQLPUB_TABLE_MAX];
     uint32_t sync_interval_s;     /* 30..86400 */
     uint32_t upload_min_interval_s; /* 0..3600: gap between two uploads */
     bool cloud_heartbeat_enabled; /* send the heartbeat with sync */
@@ -97,9 +109,9 @@ const char *ni_fw_version(void);
 const char *ni_build_git(void);
 const char *ni_build_time(void);
 
-/* Resolve the write endpoint. Prefers `api_upload_url`; falls back to the
- * legacy `api_base_url` + "/upload". Returns false when neither is set. */
-bool ni_cfg_upload_url(char *out, size_t cap);
+/* True when cloud sync is switched on AND has everything it needs (key +
+ * database name + table name). The sync task stays idle otherwise. */
+bool ni_cfg_cloud_ready(void);
 
 #ifdef __cplusplus
 }
