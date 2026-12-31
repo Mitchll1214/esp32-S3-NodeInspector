@@ -163,12 +163,6 @@ pub unsafe extern "C" fn ni_handshake_build(
     n
 }
 
-impl Proxy {
-    fn kind_http(&self) -> bool {
-        self.kind.is_http()
-    }
-}
-
 fn step_of(o: Outcome) -> u8 {
     match o {
         Outcome::Unsupported | Outcome::ConfigError => Step::Protocol as u8,
@@ -304,11 +298,6 @@ fn finish_reply(v: Option<(Step, u16)>, step: *mut u8, code: *mut u8) -> Option<
             Some(false)
         }
     }
-}
-
-/// `Some(())` when the status line is settled (complete, or the peer closed).
-fn done_or_pending(line: &Option<&[u8]>) -> bool {
-    line.is_some()
 }
 
 /// Judge an exit-IP echo reply. Returns the [`Exit`] code; writes the packed

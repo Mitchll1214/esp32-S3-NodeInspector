@@ -24,7 +24,7 @@
 //! Everything here is allocation-free and never touches a credential except to
 //! put it on the wire: no `Debug`-visible secret, no allocation per step.
 
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::IpAddr;
 
 use crate::check::Outcome;
 use crate::proxy::{is_public_ip, parse_ip, Kind, Proxy};
@@ -626,13 +626,6 @@ impl<'a> Body<'a> {
     }
 }
 
-fn put_u16(v: u16, out: &mut [u8]) -> usize {
-    let b = v.to_be_bytes();
-    let n = b.len().min(out.len());
-    out[..n].copy_from_slice(&b[..n]);
-    n
-}
-
 trait TrimZero {
     fn trim_end_zero(&self) -> &[u8];
 }
@@ -662,13 +655,6 @@ fn trim(mut s: &[u8]) -> &[u8] {
     s
 }
 
-fn strip_ci_prefix<'a>(s: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    if s.len() < prefix.len() || !crate::fixed::eq_ascii_ci(&s[..prefix.len()], prefix) {
-        return None;
-    }
-    Some(&s[prefix.len()..])
-}
-
 fn position(h: &[u8], n: &[u8]) -> Option<usize> {
     if n.is_empty() || n.len() > h.len() {
         return None;
@@ -679,6 +665,7 @@ fn position(h: &[u8], n: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::net::Ipv4Addr;
     use crate::proxy::{parse_line, Proxy};
 
     fn p(line: &str) -> Proxy {

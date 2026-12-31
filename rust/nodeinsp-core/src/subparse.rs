@@ -1,6 +1,6 @@
-//! Subscription container detection and line iteration.
+//! Proxy-source container detection and line iteration.
 //!
-//! A subscription body is whatever the publisher felt like returning: plain
+//! A source body is whatever the publisher felt like returning: plain
 //! TXT, a whole-body base64 blob, a JSON array, a Clash YAML document, or an
 //! HTML error page from a mirror that went away. The device must turn every one
 //! of those into *lines*, and decide honestly whether it found anything at all.
@@ -25,10 +25,10 @@
 
 use crate::base64;
 use crate::fixed::FixedStr;
-use crate::proxy::{parse_line as parse_proxy_line, Kind};
+use crate::proxy::{looks_like_bare_endpoint, parse_line as parse_proxy_line, Kind};
 
 /// Largest body the sniffer will look at. Beyond this the publisher is not
-/// shipping a subscription; the device would rather report "too large" than
+/// shipping proxy lines; the device would rather report "too large" than
 /// spend minutes decoding.
 pub const MAX_BODY: usize = 2 * 1024 * 1024;
 
@@ -46,7 +46,7 @@ pub enum Format {
     Json,
     /// Clash / Mihomo YAML.
     Yaml,
-    /// Something that is clearly not a subscription (HTML, binary, empty).
+    /// Something that is clearly not a proxy source (HTML, binary, empty).
     Unknown,
 }
 
@@ -67,14 +67,14 @@ impl Format {
         [Format::Json, Format::Yaml, Format::Base64, Format::Txt];
 }
 
-/// Why a body was rejected outright. Never carries body bytes: a subscription
+/// Why a body was rejected outright. Never carries body bytes: a source
 /// may contain credentials, and this string ends up in logs and in the UI.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reject {
     Empty,
     TooLarge,
     /// HTML error page, binary junk, or a body with no proxy-like line.
-    NotSubscription,
+    NotSource,
     /// Whole-body base64 claimed by the shape but the payload is not text.
     BadBase64,
 }
@@ -84,18 +84,18 @@ impl Reject {
         match self {
             Reject::Empty => "empty body",
             Reject::TooLarge => "body too large",
-            Reject::NotSubscription => "not a subscription",
+            Reject::NotSource => "not a proxy source",
             Reject::BadBase64 => "bad base64",
         }
     }
 }
 
-/// Detection result. `format` is `Unknown` only when `nodes` is 0.
+/// Detection result. `format` is `Unknown` only when `entries` is 0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Detected {
     pub format: Format,
     /// Number of lines (or JSON entries) that look like proxy URIs.
-    pub nodes: u32,
+    pub entries: u32,
     /// Lines that were read but are not proxies (comments, blank, prose).
     pub ignored: u32,
 }
@@ -120,12 +120,27 @@ pub fn trim_start(body: &[u8]) -> &[u8] {
     s
 }
 
-/// Does this line start with a scheme we will hand to the proxy parser?
+/// Does this line look like a proxy entry the parser should see?
 ///
-/// Deliberately loose: `socks://`, `tuic://` and friends are proxy lines too —
-/// they are classified `NotTarget` by the parser and counted, not dropped. What
-/// it must never do is call prose a proxy, because then a 404 page would be
-/// reported as a source with zero proxies rather than as a bad source.
+/// Two shapes count:
+///
+/// * `scheme://…` — deliberately loose: `socks://`, `tuic://` and friends are
+///   proxy lines too; the parser classifies them `NotTarget` and they are
+///   counted, not dropped.
+/// * a bare endpoint (`1.2.3.4:8080`, `u:p@h.example:1080`, `[::1]:3128`) —
+///   a plain exported proxy list has no scheme on any line, and dropping those
+///   lines is what made a pasted list parse as "0 proxies".
+///
+/// What it must never do is call prose a proxy, because then a 404 page would
+/// be reported as a source with zero proxies rather than as a bad source.
+fn starts_like_proxy(line: &[u8]) -> bool {
+    if starts_like_uri(line) {
+        return true;
+    }
+    looks_like_bare_endpoint(line)
+}
+
+/// `scheme://` prefix check, used by [`starts_like_proxy`].
 fn starts_like_uri(line: &[u8]) -> bool {
     let mut i = 0;
     // scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
@@ -150,12 +165,12 @@ fn starts_like_uri(line: &[u8]) -> bool {
 pub struct Lines<'a> {
     rest: &'a [u8],
     pub ignored: u32,
-    pub nodes: u32,
+    pub entries: u32,
 }
 
 impl<'a> Lines<'a> {
     pub fn new(body: &'a [u8]) -> Self {
-        Self { rest: trim_start(body), ignored: 0, nodes: 0 }
+        Self { rest: trim_start(body), ignored: 0, entries: 0 }
     }
 
     fn next_raw(&mut self) -> Option<&'a [u8]> {
@@ -180,8 +195,8 @@ impl<'a> Iterator for Lines<'a> {
                 self.ignored += 1;
                 continue;
             }
-            if starts_like_uri(line) {
-                self.nodes += 1;
+            if starts_like_proxy(line) {
+                self.entries += 1;
                 return Some(line);
             }
             self.ignored += 1;
@@ -209,7 +224,7 @@ fn trim_line(mut s: &[u8]) -> &[u8] {
 
 /// Is this body entirely base64 (ignoring whitespace)?
 ///
-/// A TXT subscription is also "valid base64" only if every line happens to be
+/// A TXT source is also "valid base64" only if every line happens to be
 /// alphabet-clean, which real proxy URIs are not (`://`, `?`, `#`, `%`). So this
 /// check needs no heuristic beyond the alphabet plus the round-trip the caller
 /// does anyway.
@@ -233,7 +248,7 @@ pub fn looks_like_base64(body: &[u8]) -> bool {
     chars >= 8 && pad <= 2 && chars % 4 != 1
 }
 
-/// HTML or binary junk: never a subscription whatever else it looks like.
+/// HTML or binary junk: never a proxy source whatever else it looks like.
 pub fn is_junk(body: &[u8]) -> bool {
     let s = trim_start(body);
     let head = s.get(..64.min(s.len())).unwrap_or(s);
@@ -255,7 +270,7 @@ pub fn is_junk(body: &[u8]) -> bool {
 ///
 /// * `decode_scratch` receives the decoded text when the body is base64 and
 ///   must be at least [`DECODE_BUF`] bytes; pass `None` to skip decoding (the
-///   result then only reports the format, with `nodes == 0`).
+///   result then only reports the format, with `entries == 0`).
 ///
 /// The report is purely structural: it says what the body *is*, not whether the
 /// proxies in it are supported.
@@ -268,26 +283,26 @@ pub fn detect(body: &[u8], decode_scratch: Option<&mut [u8]>) -> Result<Detected
         return Err(Reject::TooLarge);
     }
     if is_junk(s) {
-        return Err(Reject::NotSubscription);
+        return Err(Reject::NotSource);
     }
     if s[0] == b'{' || s[0] == b'[' {
         let mut count = 0u32;
-        let text = core::str::from_utf8(s).map_err(|_| Reject::NotSubscription)?;
+        let text = core::str::from_utf8(s).map_err(|_| Reject::NotSource)?;
         if json_node_count(text, &mut count) {
-            return Ok(Detected { format: Format::Json, nodes: count, ignored: 0 });
+            return Ok(Detected { format: Format::Json, entries: count, ignored: 0 });
         }
-        return Err(Reject::NotSubscription);
+        return Err(Reject::NotSource);
     }
     if looks_like_yaml(s) {
         let count = count_clash_proxies(s);
         if count > 0 {
-            return Ok(Detected { format: Format::Yaml, nodes: count, ignored: 0 });
+            return Ok(Detected { format: Format::Yaml, entries: count, ignored: 0 });
         }
     }
     // TXT first: a TXT body that parses is authoritative, and it costs nothing
     // to check because the base64 alphabet test rejects every real URI line.
     let txt = scan_txt(s);
-    if txt.nodes > 0 {
+    if txt.entries > 0 {
         return Ok(txt);
     }
     if looks_like_base64(s) {
@@ -295,11 +310,11 @@ pub fn detect(body: &[u8], decode_scratch: Option<&mut [u8]>) -> Result<Detected
             let n = base64::decode_into(s, scratch).ok_or(Reject::BadBase64)?;
             let decoded = &scratch[..n];
             if is_junk(decoded) {
-                return Err(Reject::NotSubscription);
+                return Err(Reject::NotSource);
             }
             let d = scan_txt(decoded);
-            if d.nodes > 0 {
-                return Ok(Detected { format: Format::Base64, nodes: d.nodes, ignored: d.ignored });
+            if d.entries > 0 {
+                return Ok(Detected { format: Format::Base64, entries: d.entries, ignored: d.ignored });
             }
             // A base64 blob of *another* container (a base64 JSON, which some
             // panels serve) still counts as base64 if the decoded text sniffs
@@ -311,7 +326,7 @@ pub fn detect(body: &[u8], decode_scratch: Option<&mut [u8]>) -> Result<Detected
                     if json_node_count(text, &mut count) {
                         return Ok(Detected {
                             format: Format::Json,
-                            nodes: count,
+                            entries: count,
                             ignored: 0,
                         });
                     }
@@ -320,24 +335,24 @@ pub fn detect(body: &[u8], decode_scratch: Option<&mut [u8]>) -> Result<Detected
             if looks_like_yaml(inner) {
                 let count = count_clash_proxies(inner);
                 if count > 0 {
-                    return Ok(Detected { format: Format::Yaml, nodes: count, ignored: 0 });
+                    return Ok(Detected { format: Format::Yaml, entries: count, ignored: 0 });
                 }
             }
-            return Err(Reject::NotSubscription);
+            return Err(Reject::NotSource);
         }
-        return Ok(Detected { format: Format::Base64, nodes: 0, ignored: 0 });
+        return Ok(Detected { format: Format::Base64, entries: 0, ignored: 0 });
     }
-    Err(Reject::NotSubscription)
+    Err(Reject::NotSource)
 }
 
 /// Count proxy-looking lines in a TXT-shaped body.
 pub fn scan_txt(body: &[u8]) -> Detected {
     let mut it = Lines::new(body);
-    let mut nodes = 0u32;
+    let mut entries = 0u32;
     while it.next().is_some() {
-        nodes += 1;
+        entries += 1;
     }
-    Detected { format: Format::Txt, nodes, ignored: it.ignored }
+    Detected { format: Format::Txt, entries, ignored: it.ignored }
 }
 
 /// Does this body look like a Clash/Mihomo config?
@@ -453,7 +468,7 @@ pub fn parse_item(line: &[u8], default_kind: Kind, seen: &mut SeenSet) -> Item {
     if t.is_empty() || t[0] == b'#' {
         return Item::Ignored;
     }
-    if !starts_like_uri(t) {
+    if !starts_like_proxy(t) {
         return Item::Ignored;
     }
     let p = parse_proxy_line(t, default_kind);
@@ -699,18 +714,18 @@ mod tests {
     const TROJAN: &str = "trojan://pass@b.example.com:443";
 
     #[test]
-    fn txt_body_counts_nodes_and_ignores_prose() {
-        let body = format!("# header\n{VLESS}\nnot a node\n\n{TROJAN}\n");
+    fn txt_body_counts_entries_and_ignores_prose() {
+        let body = format!("# header\n{VLESS}\nnot a proxy\n\n{TROJAN}\n");
         let d = detect(body.as_bytes(), None).unwrap();
         assert_eq!(d.format, Format::Txt);
-        assert_eq!(d.nodes, 2);
+        assert_eq!(d.entries, 2);
         assert!(d.ignored >= 2);
     }
 
     #[test]
-    fn html_is_rejected_not_counted_as_empty_subscription() {
+    fn html_is_rejected_not_counted_as_empty_source() {
         let page = b"<!DOCTYPE html><html><body>404</body></html>";
-        assert_eq!(detect(page, None), Err(Reject::NotSubscription));
+        assert_eq!(detect(page, None), Err(Reject::NotSource));
     }
 
     #[test]
@@ -722,17 +737,49 @@ mod tests {
         let mut scratch = alloc::vec![0u8; DECODE_BUF];
         let d = detect(&enc, Some(&mut scratch)).unwrap();
         assert_eq!(d.format, Format::Base64);
-        assert_eq!(d.nodes, 2);
+        assert_eq!(d.entries, 2);
     }
 
     #[test]
-    fn unknown_scheme_lines_are_node_lines() {
-        // A socks:// line is a node line: the parser marks it NotTarget and the
+    fn unknown_scheme_lines_are_proxy_lines() {
+        // A socks:// line is a proxy line: the parser marks it NotTarget and the
         // source report shows it, rather than the whole body being rejected.
         let body = b"socks5://u:p@h.example:1080\n";
         let d = detect(body, None).unwrap();
         assert_eq!(d.format, Format::Txt);
-        assert_eq!(d.nodes, 1);
+        assert_eq!(d.entries, 1);
+    }
+
+    #[test]
+    fn bare_endpoint_list_is_detected() {
+        // A plain exported proxy list carries no scheme on any line. Counting
+        // only `scheme://` lines made a pasted list parse as "0 proxies" and
+        // the source report said the body was empty.
+        let body = b"# exported list\n1.2.3.4:8080\n\
+                     5.6.7.8:1080:user:pass\n\
+                     [2001:db8::1]:3128\n\
+                     socks5://h.example:1080\n";
+        let d = detect(body, None).unwrap();
+        assert_eq!(d.format, Format::Txt);
+        assert_eq!(d.entries, 4, "three bare endpoints plus one URI");
+
+        let mut seen = SeenSet::new();
+        assert!(matches!(
+            parse_item(b"1.2.3.4:8080", Kind::Http, &mut seen),
+            Item::Proxy(p) if p.is_checkable() && p.port == 8080
+        ));
+        assert!(matches!(
+            parse_item(b"u:p@h.example:1080", Kind::Socks5, &mut seen),
+            Item::Proxy(p) if p.is_checkable() && p.credential.user.as_str() == "u"
+        ));
+        // Prose stays prose: a sentence with a colon and a word is not a proxy.
+        for prose in [
+            b"note: see the vendor page".as_slice(),
+            b"protocol: socks5",
+            b"name: us-east-01",
+        ] {
+            assert!(matches!(parse_item(prose, Kind::Http, &mut seen), Item::Ignored));
+        }
     }
 
     #[test]
@@ -740,7 +787,7 @@ mod tests {
         let body = br#"[{"type":"vless","server":"a.example.com","port":443,"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","tls":true}]"#;
         let d = detect(body, None).unwrap();
         assert_eq!(d.format, Format::Json);
-        assert_eq!(d.nodes, 1);
+        assert_eq!(d.entries, 1);
     }
 
     #[test]
@@ -748,7 +795,7 @@ mod tests {
         let body = b"proxies:\n  - name: \"one\"\n    type: vless\n    server: a.example.com\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    tls: true\n    network: ws\n    ws-opts:\n      path: \"/ws\"\n      headers:\n        Host: a.example.com\n  - name: two\n    type: trojan\n    server: b.example.com\n    port: 443\n    password: pass\n    tls: true\nproxy-groups:\n  - name: auto\n    type: url-test\n";
         let d = detect(body, None).unwrap();
         assert_eq!(d.format, Format::Yaml);
-        assert_eq!(d.nodes, 2);
+        assert_eq!(d.entries, 2);
 
         let mut seen = 0;
         scan_clash(body, |e| {

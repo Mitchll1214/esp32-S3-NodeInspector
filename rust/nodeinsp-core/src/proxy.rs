@@ -366,6 +366,57 @@ impl Proxy {
 /* parsing                                                                    */
 /* ------------------------------------------------------------------------- */
 
+/// Does this line *look* like a bare proxy endpoint (`host:port`,
+/// `host:port:user:pass`, `[v6]:port`)?
+///
+/// The line scanner needs this because a plain exported proxy list has no
+/// scheme: `1.2.3.4:8080` is a proxy, while `not a proxy` and `see docs` are
+/// prose. The test is deliberately about *shape*, not acceptance: it must never
+/// call prose an endpoint, and it must never drop an endpoint the parser would
+/// have rejected for a stated reason (that row must still be counted, with
+/// its reason, in the source report).
+///
+/// A colon-separated tail that parses as a port is required; the host part is
+/// then checked with the same rules the parser applies.
+pub fn looks_like_bare_endpoint(line: &[u8]) -> bool {
+    let line = trim(line);
+    if line.is_empty() || line.contains(&b' ') || line.contains(&b'\t') {
+        return false;
+    }
+    // `user:pass@host:port` / `user@host:port`: only the part after the last
+    // `@` is the endpoint.
+    let hostport = match find_last(line, b"@") {
+        Some(at) => &line[at + 1..],
+        None => line,
+    };
+    if hostport.is_empty() {
+        return false;
+    }
+    // `host:port:user:pass` — the classic proxy-list row. The port is the
+    // second column and must parse; the host must be an address or name.
+    // A bracketed IPv6 literal contains colons of its own, so it must not go
+    // through the column split: `[2001:db8::1]:3128` has no user/pass tail
+    // and is handled below by `split_host_port`.
+    if !hostport.starts_with(b"[") {
+        let mut parts = hostport.split(|&c| c == b':');
+        let first = parts.next().unwrap_or(b"");
+        if let Some(second) = parts.next() {
+            if first.is_empty() || !(is_ip(first) || is_name(first)) {
+                return false;
+            }
+            return parse_port(second).is_some();
+        }
+    }
+    // `host:port` / `[v6]:port` / bare IPv6 literal (no port). `split_host_port`
+    // already validates the port and, for `[v6]`, the literal — but it hands
+    // back the host *without* brackets, so the shape checks below run on that.
+    match split_host_port(hostport) {
+        Ok((host, Some(_))) => is_ip(host) || is_name(host),
+        Ok((host, None)) => parse_ip(host).is_some(),
+        Err(_) => false,
+    }
+}
+
 /// Parse one line of a proxy list.
 ///
 /// Accepted shapes, all case-insensitive for the scheme:
