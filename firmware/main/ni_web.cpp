@@ -405,7 +405,7 @@ static esp_err_t api_config_get(httpd_req_t *req)
              "\"wifi_ssid\":\"%s\",\"wifi_pass_set\":%s,\"admin_pass_set\":%s,"
              "\"batch_size\":%u,\"check_concurrency\":%u,\"check_timeout_ms\":%u,"
              "\"retest_interval_min\":%u,\"batch_upload_size\":%u,\"max_retry\":%u,"
-             "\"retest_on_fail\":%s,\"probe_host\":\"%s\",\"probe_path\":\"%s\","
+             "\"retest_on_fail\":%s,"
              "\"cloud_enabled\":%s,"
              "\"sqlpub_key_set\":%s,\"sqlpub_db\":\"%s\","
              "\"sqlpub_table\":\"%s\",\"sync_interval_s\":%lu,"
@@ -415,7 +415,6 @@ static esp_err_t api_config_get(httpd_req_t *req)
              (unsigned)c->check_concurrency, (unsigned)c->check_timeout_ms,
              (unsigned)c->retest_interval_min, (unsigned)c->batch_upload_size,
              (unsigned)c->max_retry, c->retest_on_fail ? "true" : "false",
-             c->probe_host, c->probe_path,
              c->cloud_enabled ? "true" : "false",
              c->sqlpub_key[0] ? "true" : "false", c->sqlpub_db, c->sqlpub_table,
              (unsigned long)c->sync_interval_s,
@@ -478,10 +477,6 @@ static esp_err_t api_config_post(httpd_req_t *req)
                &overflow);
     copy_field(next.sqlpub_db, sizeof(next.sqlpub_db), root, "sqlpub_db", &overflow);
     copy_field(next.sqlpub_table, sizeof(next.sqlpub_table), root, "sqlpub_table",
-               &overflow);
-    copy_field(next.probe_host, sizeof(next.probe_host), root, "probe_host",
-               &overflow);
-    copy_field(next.probe_path, sizeof(next.probe_path), root, "probe_path",
                &overflow);
     if (overflow) {
         free(bufp);
@@ -1424,8 +1419,7 @@ static const char NI_INDEX_HTML[] =
     "gin-top:14px\"><button class=act id=srcDlgCancel>取消</button><button class=\"act pri\" id=src"
     "DlgOk>确定</button></div></div></div></section><section id=p-cf class=hide><div class=card><h3>基础配置</h3><div class=grid2><div><label>设备"
     "名</label><input id=cfName placeholder='node-inspector'></div><div><label>Wi-Fi SSID</lab"
-    "el><div class=row><select id=cfSsid style='flex:1'><option value=''>扫描中…</option></selec"
-    "t><button class=act id=btnScan type=button>扫描</button></div></div><div><label>Wi-Fi 密码（留"
+    "el><div class=row><input id=cfSsid list=cfSsidList style='flex:1' maxlength=32 placeholder='选择或输入 SSID'><datalist id=cfSsidList></datalist><button class=act id=btnScan type=button>扫描</button></div></div><div><label>Wi-Fi 密码（留"
     "空=不改）</label><input id=cfWifi type=password></div><div><label>管理密码（留空=不改）</label><input "
     "id=cfPass type=password></div></div><div class=dim style='margin-top:10px'>热点名固定为 NodeIn"
     "spector-XXXX，后四位由设备名推导，改名保存后立即生效。</div></div><div class=card><h3>检测配置</h3><div class=gri"
@@ -1433,10 +1427,7 @@ static const char NI_INDEX_HTML[] =
     "v><label>并发 1-2</label><input id=cfConc type=number min=1 max=2></div><div><label>单个代理超时 "
     "ms</label><input id=cfTo type=number></div><div><label>复检间隔 分钟</label><input id=cfRet ty"
     "pe=number></div><div><label>上传条数阈值 1-100</label><input id=cfUp type=number></div><div><l"
-    "abel>最大重试 0-5</label><input id=cfRetry type=number min=0 max=5></div><di"
-    "v><label>检测目标 Host（留空=内置 204）</label><input id=cfProbeHost maxlength=80 placeholder='www"
-    ".gstatic.com'></div><div><label>检测目标 路径</label><input id=cfProbePath maxlength=64 placeholder="
-    "'/generate_204'></div></div></div><div cl"
+    "abel>最大重试 0-5</label><input id=cfRetry type=number min=0 max=5></div></div></div><div cl"
     "ass=card><h3>同步配置 <span class=help id=cfHelpBtn title='帮助：获取方式与建表语句'>?</span></h3><div c"
     "lass=grid2><div><label>云 写入地址</label><select id=cfCloud><option value=0>关闭</option><opti"
     "on value=1>SQLPUB</option></select></div><div><label>API Key（留空=不改）</label><input id=cfK"
@@ -1586,7 +1577,7 @@ static const char NI_INDEX_HTML[] =
     "var c=s.charCodeAt(i);if(c===38)o+='&amp;';else if(c===60)o+='&lt;';else if(c===62)o+='&gt;';els"
     "e if(c===34)o+='&quot;';else if(c===39)o+='&#39;';else o+=s.charAt(i)}return o}function toast(m,"
     "k){var d=el('div',k||'',esc(m));$('#toast').appendChild(d);setTimeout(function(){d.remove()},420"
-    "0)}var tab='ov',ndOff=0,NDN=20,ndTotal=0,ndSort='';var srcRows=[],srcLocked=false;function api(path,opt){o"
+    "0)}var tab='ov',ndOff=0,NDN=20,ndTotal=0,ndSort='';var srcRows=[],srcLocked=false,cfgSsid='';function api(path,opt){o"
     "pt=opt||{};var h={'Content-Type':'application/json'};return fetch(path,{method:opt.method||'GET'"
     ",headers:h,body:opt.body?JSON.stringify(opt.body):undefined,credentials:'same-origin'}).then(fun"
     "ction(r){return r.json().catch(function(){return {ok:false,error:'HTTP '+r.status}}).then(functi"
@@ -1840,13 +1831,13 @@ static const char NI_INDEX_HTML[] =
     "closeSrcDlg();renderSources()};"
     "$('#srcDlgCancel').onclick=closeSrcDlg}"
     "function closeSrcDlg(){$('#srcDlg').classList.add('hide')}"
-    "function loadConfig(){return api('/api/config').then(function(j){var c=j.config;$('#cfName').val"
+    "function loadConfig(){return api('/api/config').then(function(j){var c=j.config;cfgSsid=c.wifi_ssid||'';$('#cfName').val"
     "ue=c.device_name||'';$('#cfSsid').value=c.wifi_ssid||'';$('#cfBatch').value=c.batch_size;$('#cfC"
     "onc').value=c.check_concurrency;$('#cfTo').value=c.check_timeout_ms;$('#cfRet').value=c.retest_i"
     "nterval_min;$('#cfUp').value=c.batch_upload_size;$('#cfRetry').value=c.max_retry;"
-    "$('#cfProbeHost').value=c.probe_host||'';$('#cfProbePath').value=c.probe_path||'';$('#cfCloud').val"
+    "$('#cfCloud').val"
     "ue=c.cloud_enabled?'1':'0';$('#cfDb').value=c.sqlpub_db||'';$('#cfTable').value=c.sqlpub_table||'';$('#cfSync').value=c.sync_interval_s;$('#cfGap').value=c.upload_min_in"
-    "terval_s;$('#cfHb').value=c.cloud_heartbeat_enabled?'1':'0';$('#cfMsg').textContent='Wi-Fi '+(c."
+    "terval_s;$('#cfHb').value=c.cloud_heartbeat_enabled?'1':'0';if(!$('#cfMsg').textContent)$('#cfMsg').textContent='Wi-Fi '+(c."
     "wifi_pass_set?'已设置':'未设置')})}function wifiHint(w,target){if(!w||typeof w!=='object')"
     "return {k:'warn',m:''};if(w.state==='connected'&&(!target||w.sta_ssid===target))return {k:'ok',m"
     ":'已连接到「'+(w.sta_ssid||target)+'」'+((w.ip&&w.ip!=='0.0.0.0')?'，IP '+w.ip:'')};if(w."
@@ -1859,20 +1850,19 @@ static const char NI_INDEX_HTML[] =
     "g').textContent=h.m;toast(h.m,'bad');return}$('#cfMsg').textContent=h.m;setTimeout(function(){po"
     "llWifi(target,left-1)},1500)}).catch(function(){if(left>0)setTimeout(function(){pollWifi(target,"
     "left-1)},1500)})}function saveConfig(){if(srcLocked){toast('运行中，配置不可修改','bad"
-    "');return}var ssid=$('#cfSsid').value;var pass=$('#cfWifi').value;var b={device_name:$('#cfName'"
+    "');return}var ssid=$('#cfSsid').value;var pass=$('#cfWifi').value;var wifiChanged=(ssid!==cfgSsid)||!!pass;var b={device_name:$('#cfName'"
     ").value,wifi_ssid:ssid,batch_size:+$('#cfBatch').value,check_concurrency:+$('#cfConc').value,che"
     "ck_timeout_ms:+$('#cfTo').value,retest_interval_min:+$('#cfRet').value,batch_upload_size:+$('#cf"
-    "Up').value,max_retry:+$('#cfRetry').value,probe_host:$('#cfProbeHost').value.trim(),probe_p"
-    "ath:$('#cfProbePath').value.trim(),cloud_enabled:$('#cfCloud').value==='1',sqlpub_db:$('#cfDb').value.trim(),sqlpub_table:$('#cfTable').value.trim(),sync_interval_s:+$("
+    "Up').value,max_retry:+$('#cfRetry').value,cloud_enabled:$('#cfCloud').value==='1',sqlpub_db:$('#cfDb').value.trim(),sqlpub_table:$('#cfTable').value.trim(),sync_interval_s:+$("
     "'#cfSync').value,upload_min_interval_s:+$('#cfGap').value,cloud_heartbeat_enabled:$('#cfHb').val"
     "ue==='1'};if($('#cfKey').value)b.sqlpub_key=$('#cfKey').value;if(pass)b.wifi_pass=pass;if($('#cfP"
     "ass').value)b.admin_pass=$('#cfPass').value;/* A password containing surrounding spaces is almos"
     "t always a paste error, * and it fails the handshake with no visible reason. */if(pass&&pass!==p"
     "ass.trim()){toast('Wi-Fi 密码首尾有空格，请检查','warn')}$('#btnSaveCf').disabled=tru"
     "e;$('#cfMsg').textContent='保存中…';return api('/api/config',{method:'POST',body:b}).then(f"
-    "unction(){$('#cfMsg').textContent=(pass||ssid)?'已保存，正在连接 Wi-Fi…':'已保存';t"
+    "unction(){$('#cfMsg').textContent=wifiChanged?'已保存，正在连接 Wi-Fi…':'已保存';t"
     "oast('配置已保存','ok');$('#cfWifi').value='';$('#cfPass').value='';$('#cfKey').value='';re"
-    "turn loadConfig()}).then(function(){return (pass||ssid)?pollWifi(ssid,8):null}).catch(function(e"
+    "turn loadConfig()}).then(function(){return wifiChanged?pollWifi(ssid,8):null}).catch(function(e"
     "){$('#cfMsg').textContent='保存失败: '+e.message;toast(e.message,'bad')}).then(function(){$("
     "'#btnSaveCf').disabled=false})}function refresh(){if(tab==='ov')return loadOverview();if(tab==='"
     "nd')return loadNodes();if(tab==='hi')return loadHistory();if(tab==='sr')return loadSources();ret"
@@ -1884,14 +1874,7 @@ static const char NI_INDEX_HTML[] =
     "api('/api/cloud/sync',{method:'POST'}).then(function(){toast('已请求同步','ok');loadCloud()"
     "}).catch(function(e){toast(e.message,'bad')})};$('#cfHelpBtn').onclick=function(){$('#cfHelp')."
     "classList.toggle('hide')};$('#btnScan').onclick=function(){scanWifi()};func"
-    "tion scanWifi(){var sel=$('#cfSsid');var keep=sel.value;sel.innerHTML='<option value=\"\">扫描"
-    "中…</option>';return api('/api/wifi/scan').then(function(j){var aps=j.aps||[];sel.innerHTML='"
-    "';if(!aps.length){sel.innerHTML='<option value=\"\">未发现网络</option>';return}aps.forEach"
-    "(function(a){var o=document.createElement('option');o.value=a.ssid;o.textContent=a.ssid+' ('+a.r"
-    "ssi+'dBm)';sel.appendChild(o)});if(keep){var hit=aps.some(function(a){return a.ssid===keep});if("
-    "hit){sel.value=keep}else{var o=document.createElement('option');o.value=keep;o.textContent=keep+"
-    "' (当前)';sel.insertBefore(o,sel.firstChild);sel.value=keep}}}).catch(function(e){sel.innerHTM"
-    "L='<option value=\"\">扫描失败</option>';toast(e.message,'bad')})}function ctl(p){return api"
+    "tion scanWifi(){var inp=$('#cfSsid');var dl=$('#cfSsidList');var keep=inp.value;dl.innerHTML='';return api('/api/wifi/scan').then(function(j){var aps=j.aps||[];if(!aps.length){toast('未发现可用网络','warn');return}aps.forEach(function(a){var o=document.createElement('option');o.value=a.ssid;o.label=a.ssid+' ('+a.rssi+'dBm)';dl.appendChild(o)});if(!keep){inp.value=aps[0].ssid;toast('已填入信号最强的网络，点击输入框可改选','ok')}else if(!aps.some(function(a){return a.ssid===keep})){toast('当前 SSID 不在扫描结果中，已保留输入值','warn')}else{toast('已发现 '+aps.length+' 个网络，点击输入框可改选','ok')}}).catch(function(e){toast(e.message,'bad')})}function ctl(p){return api"
     "('/api/control/'+p,{method:'POST'}).then(function(){toast(p==='start'?'已开始':'正在停止'"
     ",'ok');loadOverview()}).catch(function(e){toast(e.message,'bad')})}$('#btnStart').onclick=functi"
     "on(){ctl('start')};$('#btnStop').onclick=function(){ctl('stop')};$('#btnRunAll').onclick=functio"

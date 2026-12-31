@@ -87,18 +87,24 @@ typedef struct {
     ni_l3_proof_t proof;
 } ni_l3_target_t;
 
-/* The default probe target: the public 204 endpoint, so a check needs no
- * deployment on our side. Returns false when the built-in target does not fit
- * (a build-time bug, asserted in tests). */
+/* How many built-in probe targets the check may try, in priority order. The
+ * table in l3.c is asserted against this at compile time. */
+#define NI_L3_TARGET_MAX 8
+
+/* The default probe target: the first built-in 204 endpoint, so a check needs
+ * no deployment on our side. Returns false when the built-in target does not
+ * fit (a build-time bug, asserted in tests). */
 bool ni_l3_default_target(ni_l3_target_t *out);
 
-/* Fill `out` from an operator-configured host/path. NULL or empty `host`
- * means "no override": the built-in target is used. An empty `path` keeps
- * NI_L3_DEFAULT_PATH. Returns false when the pair cannot be a valid request
- * (too long, path not starting with '/', or a character that would inject a
- * header), so the caller can fall back to the built-in target instead of
- * sending a malformed probe. */
-bool ni_l3_target_from(const char *host, const char *path, ni_l3_target_t *out);
+/* How many built-in targets exist (>= 1). */
+int ni_l3_target_count(void);
+
+/* Fill `out` with the index-th built-in target (0 = highest priority). Returns
+ * false for an out-of-range index or a NULL out. The check walks 0..count-1
+ * and stops at the first target that proves the tunnel, so one endpoint being
+ * blocked or down on the exit's network cannot make a healthy proxy look
+ * dead. */
+bool ni_l3_target_at(int index, ni_l3_target_t *out);
 
 /* Fill `out` with the L3 test request for `target` (NULL: the default one):
  * GET the probe path with Connection: close and a bounded read. Returns the

@@ -350,6 +350,64 @@ static void settle_timing(ni_exec_out_t *out, uint32_t started_ms)
     out->latency_ms = out->ttfb_ms > 0 ? out->ttfb_ms : total;
 }
 
+/* One complete attempt against a single probe target: connect (TCP/TLS), open
+ * the tunnel, send the probe and judge the reply. `l3_failed` is set only when
+ * the tunnel opened but the probe did not prove it — the one case where trying
+ * another built-in target can still turn the verdict into OK. */
+static ni_result_t attempt_target(const ni_proxy_t *proxy,
+                                  const ni_l3_target_t *target,
+                                  const char *req_id, uint32_t timeout_ms,
+                                  ni_exec_out_t *out, bool *l3_failed)
+{
+    fill_base(out);
+    copy_str(out->checker_version, sizeof(out->checker_version), "proxy/1");
+    const uint32_t started = now_ms();
+    char host[sizeof(proxy->host.buf) + 1];
+    proxy_host_text(proxy, host, sizeof(host));
+
+    const bool tls = (ni_plan_bits(proxy) & NI_PLAN_TLS_TO_PROXY) != 0;
+    const char *err = NULL;
+    /* Chain verification is on for https:// proxies. A chain that does not
+     * check out is not a dead proxy: ni_tls_open() says "tls_verify" and that
+     * maps to TLS_UNTRUSTED (handshake proven, chain untrusted). */
+    ni_tls_t *t = tls ? ni_tls_open(host, proxy->port, host, true, timeout_ms, &err)
+                      : ni_tls_open_plain(host, proxy->port, timeout_ms, &err);
+    if (t == NULL) {
+        out->result = result_from_tls_err(err);
+        copy_str(out->reason, sizeof(out->reason), err != NULL ? err : "connect");
+        settle_timing(out, started);
+        return out->result;
+    }
+    out->tls = tls;
+    out->tls_verify = (uint8_t)t->verify_state;
+    out->reach = tls ? NI_REACH_TLS : NI_REACH_TCP;
+
+    const char *why = "ok";
+    ni_result_t r = handshake_open(t, proxy, target, out, &why);
+    if (r == NI_RESULT_OK) {
+        /* The tunnel is open on this same connection: send the probe through
+         * it. A proxy that opens a tunnel but does not forward traffic is
+         * exactly what L3 exists to catch. */
+        r = probe_run(t, target, req_id, out);
+        if (r != NI_RESULT_OK) {
+            why = "probe";
+            if (l3_failed != NULL) {
+                *l3_failed = true;
+            }
+        }
+    }
+    ni_tls_close(t);
+
+    out->result = r;
+    copy_str(out->reason, sizeof(out->reason), why);
+    settle_timing(out, started);
+    ESP_LOGD(TAG, "%s://%s:%u -> %s (%s, %u ms lat / %u ms total, reach %s)",
+             ni_kind_name(proxy->kind), host, (unsigned)proxy->port, ni_result_name(r),
+             out->reason, (unsigned)out->latency_ms, (unsigned)out->total_ms,
+             ni_check_reach_name(out->reach));
+    return r;
+}
+
 void ni_exec_check_parsed(const ni_proxy_t *proxy, const ni_l3_target_t *target,
                           const char *req_id, bool online, uint32_t timeout_ms,
                           ni_exec_out_t *out)
@@ -377,15 +435,6 @@ void ni_exec_check_parsed(const ni_proxy_t *proxy, const ni_l3_target_t *target,
         copy_str(out->reason, sizeof(out->reason), "proxy line");
         return;
     }
-    ni_l3_target_t local;
-    if (target == NULL) {
-        if (!ni_l3_default_target(&local)) {
-            out->result = NI_RESULT_CONFIG_ERROR;
-            copy_str(out->reason, sizeof(out->reason), "probe target");
-            return;
-        }
-        target = &local;
-    }
     if (!online) {
         /* The device has no network: this says nothing about the proxy. */
         out->result = NI_RESULT_DEVICE_OFFLINE;
@@ -393,47 +442,56 @@ void ni_exec_check_parsed(const ni_proxy_t *proxy, const ni_l3_target_t *target,
         return;
     }
 
-    const uint32_t started = now_ms();
-    char host[sizeof(proxy->host.buf) + 1];
-    proxy_host_text(proxy, host, sizeof(host));
-
-    const bool tls = (ni_plan_bits(proxy) & NI_PLAN_TLS_TO_PROXY) != 0;
-    const char *err = NULL;
-    /* Chain verification is on for https:// proxies. A chain that does not
-     * check out is not a dead proxy: ni_tls_open() says "tls_verify" and that
-     * maps to TLS_UNTRUSTED (handshake proven, chain untrusted). */
-    ni_tls_t *t = tls ? ni_tls_open(host, proxy->port, host, true, timeout_ms, &err)
-                      : ni_tls_open_plain(host, proxy->port, timeout_ms, &err);
-    if (t == NULL) {
-        out->result = result_from_tls_err(err);
-        copy_str(out->reason, sizeof(out->reason), err != NULL ? err : "connect");
-        settle_timing(out, started);
+    /* No explicit target: walk the built-in 204 endpoints in priority order
+     * and stop at the first one that proves the tunnel. One endpoint being
+     * blocked or down on the exit's network must not make a healthy proxy
+     * look dead. An explicit target is a single attempt, as before. */
+    const int count = target != NULL ? 1 : ni_l3_target_count();
+    if (count <= 0) {
+        out->result = NI_RESULT_CONFIG_ERROR;
+        copy_str(out->reason, sizeof(out->reason), "probe target");
         return;
     }
-    out->tls = tls;
-    out->tls_verify = (uint8_t)t->verify_state;
-    out->reach = tls ? NI_REACH_TLS : NI_REACH_TCP;
-
-    const char *why = "ok";
-    ni_result_t r = handshake_open(t, proxy, target, out, &why);
-    if (r == NI_RESULT_OK) {
-        /* The tunnel is open on this same connection: send the probe through
-         * it. A proxy that opens a tunnel but does not forward traffic is
-         * exactly what L3 exists to catch. */
-        r = probe_run(t, target, req_id, out);
-        if (r != NI_RESULT_OK) {
-            why = "probe";
+    const uint32_t deadline = now_ms() + timeout_ms;
+    ni_result_t last = NI_RESULT_CONFIG_ERROR;
+    bool tried = false;
+    for (int i = 0; i < count; i++) {
+        ni_l3_target_t local;
+        const ni_l3_target_t *tp = target;
+        if (tp == NULL) {
+            if (!ni_l3_target_at(i, &local)) {
+                break;
+            }
+            tp = &local;
+        }
+        uint32_t remaining = 0;
+        if ((int32_t)(deadline - now_ms()) > 0) {
+            remaining = deadline - now_ms();
+        }
+        if (i > 0 && remaining < 1000u) {
+            break; /* no budget left for another attempt */
+        }
+        if (remaining < 1000u) {
+            remaining = 1000u;
+        }
+        bool l3_failed = false;
+        last = attempt_target(proxy, tp, req_id, remaining, out, &l3_failed);
+        tried = true;
+        if (last == NI_RESULT_OK) {
+            return;
+        }
+        if (!l3_failed) {
+            /* A proxy-level failure (connect, handshake, auth): another
+             * target cannot change the verdict. */
+            return;
         }
     }
-    ni_tls_close(t);
-
-    out->result = r;
-    copy_str(out->reason, sizeof(out->reason), why);
-    settle_timing(out, started);
-    ESP_LOGD(TAG, "%s://%s:%u -> %s (%s, %u ms lat / %u ms total, reach %s)",
-             ni_kind_name(proxy->kind), host, (unsigned)proxy->port, ni_result_name(r),
-             out->reason, (unsigned)out->latency_ms, (unsigned)out->total_ms,
-             ni_check_reach_name(out->reach));
+    if (!tried) {
+        out->result = NI_RESULT_CONFIG_ERROR;
+        copy_str(out->reason, sizeof(out->reason), "probe target");
+        return;
+    }
+    out->result = last;
 }
 
 /* The check loop still hands us a parsed node, but a proxy line is not a

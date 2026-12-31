@@ -555,20 +555,10 @@ static void run_one(int index)
      * so a line that parses but cannot be checked still gets a verdict rather
      * than a "not a node" answer.
      *
-     * The L3 target is the operator's (PRD §6.2 "指定测试地址"); an empty
-     * probe_host keeps the built-in public 204 endpoint, so a stock device
-     * still works. A configured host without a path gets the default path. */
-    const ni_cfg_t *pcfg = ni_cfg_get();
-    ni_l3_target_t target;
-    const ni_l3_target_t *tptr = NULL;
-    if (pcfg != NULL && pcfg->probe_host[0] != '\0') {
-        if (ni_l3_target_from(pcfg->probe_host, pcfg->probe_path, &target)) {
-            tptr = &target;
-        } else {
-            ESP_LOGW(TAG, "probe target unusable, using the built-in one");
-        }
-    }
-    ni_exec_check_line(s_uri, uri_len, NI_KIND_UNKNOWN, tptr, NULL, online,
+     * The L3 probe target is the built-in 204 endpoint list (no operator
+     * configuration): the executor walks it and stops at the first endpoint
+     * that proves the tunnel. */
+    ni_exec_check_line(s_uri, uri_len, NI_KIND_UNKNOWN, NULL, NULL, online,
                        timeout_ms, &out);
 
     const uint32_t elapsed = ni_check_elapsed_ms(started_ms, now_ms());

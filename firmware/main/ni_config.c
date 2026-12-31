@@ -54,10 +54,6 @@ void ni_cfg_defaults(ni_cfg_t *c)
      * store (see ni_checker.c). 3 is the documented default. */
     c->max_retry = 3;
     c->retest_on_fail = true;
-    /* Empty probe host: the L3 check uses ni_l3_default_target() until the
-     * operator points it somewhere they control. */
-    c->probe_host[0] = '\0';
-    c->probe_path[0] = '\0';
     /* Cloud sync is off until the operator switches it on and fills in the
      * SQLPub key + database name. A half-configured sync must never send. */
     c->cloud_enabled = false;
@@ -116,8 +112,6 @@ bool ni_cfg_sanitize(ni_cfg_t *c)
     c->sqlpub_key[sizeof(c->sqlpub_key) - 1] = '\0';
     c->sqlpub_db[sizeof(c->sqlpub_db) - 1] = '\0';
     c->sqlpub_table[sizeof(c->sqlpub_table) - 1] = '\0';
-    c->probe_host[sizeof(c->probe_host) - 1] = '\0';
-    c->probe_path[sizeof(c->probe_path) - 1] = '\0';
 
     if (c->device_name[0] == '\0') {
         copy_str(c->device_name, sizeof(c->device_name), "node-inspector");
@@ -194,25 +188,6 @@ const char *ni_cfg_validate(const ni_cfg_t *c)
     if (c->upload_min_interval_s > NI_UPLOAD_GAP_MAX) {
         return "upload_min_interval_s must be 0..3600";
     }
-    /* Probe target: empty host means "use the built-in one". A host given
-     * without a path is accepted (the default path is used), but a path that
-     * does not start with '/' would produce an unparseable request line, so it
-     * is refused here instead of failing every check later. */
-    if (c->probe_host[0] != '\0') {
-        for (const char *p = c->probe_host; *p; p++) {
-            if ((unsigned char)*p <= 0x20 || *p == 0x7F) {
-                return "probe_host must not contain spaces or control chars";
-            }
-        }
-        if (c->probe_path[0] != '\0' && c->probe_path[0] != '/') {
-            return "probe_path must start with /";
-        }
-        for (const char *p = c->probe_path; *p; p++) {
-            if ((unsigned char)*p <= 0x20 || *p == 0x7F) {
-                return "probe_path must not contain spaces or control chars";
-            }
-        }
-    }
     return NULL;
 }
 
@@ -236,7 +211,6 @@ static bool cfg_to_json(const ni_cfg_t *c, char *out, size_t cap)
         "\"check_concurrency\":%u,\"check_timeout_ms\":%u,"
         "\"retest_interval_min\":%u,\"batch_upload_size\":%u,"
         "\"max_retry\":%u,\"retest_on_fail\":%s,"
-        "\"probe_host\":\"%s\",\"probe_path\":\"%s\","
         "\"cloud_enabled\":%s,\"sqlpub_key\":\"%s\",\"sqlpub_db\":\"%s\","
         "\"sqlpub_table\":\"%s\","
         "\"sync_interval_s\":%lu,\"upload_min_interval_s\":%lu,"
@@ -245,7 +219,7 @@ static bool cfg_to_json(const ni_cfg_t *c, char *out, size_t cap)
         c->admin_pass, (unsigned)c->batch_size, (unsigned)c->check_concurrency,
         (unsigned)c->check_timeout_ms, (unsigned)c->retest_interval_min,
         (unsigned)c->batch_upload_size, (unsigned)c->max_retry,
-        c->retest_on_fail ? "true" : "false", c->probe_host, c->probe_path,
+        c->retest_on_fail ? "true" : "false",
         c->cloud_enabled ? "true" : "false",
         c->sqlpub_key, c->sqlpub_db, c->sqlpub_table,
         (unsigned long)c->sync_interval_s,
@@ -265,7 +239,7 @@ static bool cfg_strings_safe(const ni_cfg_t *c)
 {
     const char *fields[] = {c->device_name, c->wifi_ssid, c->wifi_pass,
                             c->admin_pass, c->sqlpub_key, c->sqlpub_db,
-                            c->sqlpub_table, c->probe_host, c->probe_path};
+                            c->sqlpub_table};
     for (size_t f = 0; f < sizeof(fields) / sizeof(fields[0]); f++) {
         for (const char *p = fields[f]; *p; p++) {
             if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) {
@@ -298,10 +272,6 @@ static void cfg_from_json(ni_cfg_t *c, const ni_json_value_t *root)
              ni_json_get_str(root, "sqlpub_db", c->sqlpub_db));
     copy_str(c->sqlpub_table, sizeof(c->sqlpub_table),
              ni_json_get_str(root, "sqlpub_table", c->sqlpub_table));
-    copy_str(c->probe_host, sizeof(c->probe_host),
-             ni_json_get_str(root, "probe_host", c->probe_host));
-    copy_str(c->probe_path, sizeof(c->probe_path),
-             ni_json_get_str(root, "probe_path", c->probe_path));
     c->cloud_enabled = ni_json_get_bool(root, "cloud_enabled", c->cloud_enabled);
     /* A blob written with an empty table would make every insert fail; fall
      * back to the documented default instead of storing an unusable value. */

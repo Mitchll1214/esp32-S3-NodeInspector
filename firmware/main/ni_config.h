@@ -53,13 +53,6 @@ extern "C" {
 #define NI_SQLPUB_DB_MAX 64
 #define NI_SQLPUB_TABLE_MAX 48
 #define NI_SQLPUB_TABLE_DEFAULT "node_checks"
-/* L3 probe target (PRD §6.2: "经代理请求指定 HTTPS 测试地址"). The default is
- * the public 204 endpoint, so a stock device needs nothing configured. The
- * operator may point it at a host/path they control; an empty host falls back
- * to the built-in target, and a target the core parser refuses (status line,
- * bad path) is a validation error rather than a silent fallback. */
-#define NI_PROBE_HOST_MAX 80
-#define NI_PROBE_PATH_MAX 64
 
 typedef struct {
     /* identity */
@@ -79,11 +72,6 @@ typedef struct {
                                    * node is deleted from the store (0 = keep
                                    * failures forever, never delete) */
     bool retest_on_fail;
-    /* L3 probe target. Empty host = ni_l3_default_target(). The path must
-     * start with '/' when the host is set; the proof mode follows the core's
-     * rule for that target (token when it serves the magic token). */
-    char probe_host[NI_PROBE_HOST_MAX + 1];
-    char probe_path[NI_PROBE_PATH_MAX + 1];
     /* cloud sync: SQLPub MySQL shared database over its REST API.
      * The switch is explicit (the operator picks "关闭" or "SQLPub" in the UI);
      * everything else is just the key, the database name and the table name.

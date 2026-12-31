@@ -20,68 +20,62 @@
 #include <stdio.h>
 #include <string.h>
 
-/* The default probe. A public "204 No Content" endpoint: the reply carries no
- * body at all, which is the shape a captive portal or an intercepting proxy
- * cannot produce (it always has something to show the user), and it is served
- * by a global anycast CDN so the measurement is the tunnel's latency, not a
- * distant origin's. Diagnostic mode, hence plain HTTP over the tunnel rather
- * than a nested TLS handshake we cannot verify against this hostname. */
-#define NI_L3_DEFAULT_HOST "www.gstatic.com"
-#define NI_L3_DEFAULT_PATH "/generate_204"
-#define NI_L3_TOKEN_LEN (sizeof(NI_L3_TOKEN) - 1u)
-#define NI_L3_LINE_MAX 128u /* status line, held inside ni_l3_t */
+/* Built-in L3 probe targets, in priority order.
+ *
+ * Each entry is a public "204 No Content" endpoint: the reply carries no body
+ * at all, which is the shape a captive portal or an intercepting proxy cannot
+ * produce, and each is served by a CDN close to the exit, so the measurement
+ * is the tunnel's latency rather than a distant origin's. Diagnostic mode,
+ * hence plain HTTP over the tunnel rather than a nested TLS handshake we
+ * cannot verify against this hostname.
+ *
+ * Order matters. One endpoint is one point of false negatives: a target that
+ * is blocked, hijacked or simply down on the exit's network makes a perfectly
+ * healthy proxy look dead, so the check walks this list and stops at the first
+ * one that proves the tunnel. The first three are the connectivity-check
+ * endpoints the Chinese handset vendors run, which answer from mainland
+ * networks as well as from overseas exits; gstatic is last because it is the
+ * one that is unreachable from mainland China. */
+static const struct {
+    const char *host;
+    const char *path;
+} k_targets[] = {
+    {"connect.rom.miui.com", "/generate_204"},
+    {"wifi.vivo.com.cn", "/generate_204"},
+    {"conn1.oppomobile.com", "/generate_204"},
+    {"www.gstatic.com", "/generate_204"},
+};
+#define NI_L3_TARGET_COUNT ((int)(sizeof(k_targets) / sizeof(k_targets[0])))
 
-bool ni_l3_default_target(ni_l3_target_t *out)
+/* A build-time guard: the table may never outgrow the documented cap. */
+typedef char ni_l3_target_count_fits
+    [(sizeof(k_targets) / sizeof(k_targets[0])) <= NI_L3_TARGET_MAX ? 1 : -1];
+
+int ni_l3_target_count(void)
 {
-    if (out == NULL) {
+    return NI_L3_TARGET_COUNT;
+}
+
+bool ni_l3_target_at(int index, ni_l3_target_t *out)
+{
+    if (out == NULL || index < 0 || index >= NI_L3_TARGET_COUNT) {
         return false;
     }
-    if (strlen(NI_L3_DEFAULT_HOST) >= sizeof(out->host) ||
-        strlen(NI_L3_DEFAULT_PATH) >= sizeof(out->path)) {
+    const size_t hlen = strlen(k_targets[index].host);
+    const size_t plen = strlen(k_targets[index].path);
+    if (hlen >= sizeof(out->host) || plen >= sizeof(out->path)) {
         return false;
     }
     memset(out, 0, sizeof(*out));
-    memcpy(out->host, NI_L3_DEFAULT_HOST, strlen(NI_L3_DEFAULT_HOST));
-    memcpy(out->path, NI_L3_DEFAULT_PATH, strlen(NI_L3_DEFAULT_PATH));
+    memcpy(out->host, k_targets[index].host, hlen);
+    memcpy(out->path, k_targets[index].path, plen);
     out->proof = NI_L3_PROOF_NO_CONTENT;
     return true;
 }
 
-bool ni_l3_target_from(const char *host, const char *path, ni_l3_target_t *out)
+bool ni_l3_default_target(ni_l3_target_t *out)
 {
-    if (out == NULL) {
-        return false;
-    }
-    /* No host: the operator has not overridden anything, so the built-in
-     * target stands (never an empty Host header). */
-    if (host == NULL || host[0] == '\0') {
-        return ni_l3_default_target(out);
-    }
-    if (path == NULL || path[0] == '\0') {
-        path = NI_L3_DEFAULT_PATH;
-    }
-    const size_t hlen = strlen(host);
-    const size_t plen = strlen(path);
-    /* Refuse anything that would not fit or would inject a header: a Host or
-     * request line containing CR/LF/space is never a legitimate target. */
-    if (hlen >= sizeof(out->host) || plen >= sizeof(out->path) || path[0] != '/') {
-        return false;
-    }
-    for (const char *p = host; *p; p++) {
-        if ((unsigned char)*p <= 0x20 || *p == 0x7F) {
-            return false;
-        }
-    }
-    for (const char *p = path; *p; p++) {
-        if ((unsigned char)*p <= 0x20 || *p == 0x7F) {
-            return false;
-        }
-    }
-    memset(out, 0, sizeof(*out));
-    memcpy(out->host, host, hlen);
-    memcpy(out->path, path, plen);
-    out->proof = NI_L3_PROOF_NO_CONTENT;
-    return true;
+    return ni_l3_target_at(0, out);
 }
 
 size_t ni_l3_build_request_for(const ni_l3_target_t *target, const char *req_id,

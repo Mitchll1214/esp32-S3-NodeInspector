@@ -62,8 +62,8 @@ typedef struct {
  * logging only, while the handshake needs it. `out` is always filled; the
  * caller reads `out->result`, never a return value, so an unusable line and
  * a dead proxy say different things (CONFIG_ERROR vs PROXY_ERROR).
- * The probe target is ni_l3_default_target(); see ni_exec_check_line for
- * a caller that supplies its own.
+ * The probe target is the built-in ni_l3_target_at() list (walked in priority
+ * order by the executor); see ni_exec_check_line for the full contract.
  */
 void ni_exec_check(const char *uri, size_t uri_len, bool online,
                    uint32_t timeout_ms, ni_exec_out_t *out);
@@ -72,10 +72,11 @@ void ni_exec_check(const char *uri, size_t uri_len, bool online,
  * Check a proxy line from text, with the full ladder controls.
  *
  * Parses `line` with ni_proxy_parse() and runs the ladder. `target` is the L3
- * probe (NULL uses ni_l3_default_target()); `req_id` goes into the probe as
- * X-Nodeinsp-Check (NULL for none). Returns false (and fills `out` with
- * CONFIG_ERROR) when the text cannot be parsed; a parseable line that cannot
- * be checked returns true with CONFIG_ERROR / UNSUPPORTED in `out->result`.
+ * probe (NULL walks the built-in ni_l3_target_at() list); `req_id` goes into
+ * the probe as X-Nodeinsp-Check (NULL for none). Returns false (and fills `out`
+ * with CONFIG_ERROR) when the text cannot be parsed; a parseable line that
+ * cannot be checked returns true with CONFIG_ERROR / UNSUPPORTED in
+ * `out->result`.
  */
 bool ni_exec_check_line(const char *line, size_t line_len, uint8_t default_kind,
                         const ni_l3_target_t *target, const char *req_id,

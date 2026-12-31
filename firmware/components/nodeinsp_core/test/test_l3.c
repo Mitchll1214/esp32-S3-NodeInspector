@@ -46,13 +46,13 @@ static void test_request(void)
 
     ni_l3_target_t t;
     NI_CHECK(ni_l3_default_target(&t));
-    NI_CHECK_STR_EQ(t.host, "www.gstatic.com");
+    NI_CHECK_STR_EQ(t.host, "connect.rom.miui.com");
     NI_CHECK_STR_EQ(t.path, "/generate_204");
     NI_CHECK(t.proof == NI_L3_PROOF_NO_CONTENT);
     NI_CHECK(!ni_l3_default_target(NULL));
 
     NI_CHECK(strncmp((const char *)buf, "GET /generate_204 HTTP/1.1\r\n", 28) == 0);
-    NI_CHECK(strstr((const char *)buf, "Host: www.gstatic.com\r\n") != NULL);
+    NI_CHECK(strstr((const char *)buf, "Host: connect.rom.miui.com\r\n") != NULL);
     /* The connection must be closed by the peer after the reply, or the device
      * would wait for a length it does not have. */
     NI_CHECK(strstr((const char *)buf, "Connection: close\r\n") != NULL);
@@ -91,49 +91,40 @@ static void test_request(void)
     NI_CHECK(ni_l3_build_request_for(&custom, NULL, buf, sizeof(buf)) == 0);
 }
 
-/* The operator's probe target: an empty host keeps the built-in one, an empty
- * path keeps the default path, and anything that would inject a header line
- * is refused so the caller falls back instead of sending a malformed probe. */
-static void test_target_from(void)
+/* The built-in probe target list: every entry must be a usable request
+ * target (host present, path starts with '/', 204 proof), index 0 is the
+ * default, and an out-of-range index or NULL out is refused rather than
+ * guessed. The executor walks 0..count-1 and stops at the first target that
+ * proves the tunnel, so the list is a real fallback chain. */
+static void test_targets(void)
 {
     ni_l3_target_t t;
+    const int count = ni_l3_target_count();
+    NI_CHECK(count >= 1 && count <= NI_L3_TARGET_MAX);
 
-    /* No override: exactly the built-in target. */
-    NI_CHECK(ni_l3_target_from(NULL, NULL, &t));
-    NI_CHECK_STR_EQ(t.host, "www.gstatic.com");
-    NI_CHECK_STR_EQ(t.path, "/generate_204");
-    NI_CHECK(ni_l3_target_from("", "/x", &t));
-    NI_CHECK_STR_EQ(t.host, "www.gstatic.com");
+    for (int i = 0; i < count; i++) {
+        NI_CHECK(ni_l3_target_at(i, &t));
+        NI_CHECK(t.host[0] != '\0');
+        NI_CHECK(t.path[0] == '/');
+        NI_CHECK(t.proof == NI_L3_PROOF_NO_CONTENT);
+        uint8_t buf[NI_L3_REQ_MAX];
+        const size_t n = ni_l3_build_request_for(&t, NULL, buf, sizeof(buf));
+        NI_CHECK(n > 0);
+        buf[n] = '\0';
+        NI_CHECK(strstr((const char *)buf, t.host) != NULL);
+    }
 
-    /* Host only: the default path is used. */
-    NI_CHECK(ni_l3_target_from("probe.example.net", "", &t));
-    NI_CHECK_STR_EQ(t.host, "probe.example.net");
-    NI_CHECK_STR_EQ(t.path, "/generate_204");
-    NI_CHECK(ni_l3_target_from("probe.example.net", NULL, &t));
-    NI_CHECK_STR_EQ(t.path, "/generate_204");
+    /* Index 0 is the default target. */
+    ni_l3_target_t d;
+    NI_CHECK(ni_l3_default_target(&d));
+    NI_CHECK(ni_l3_target_at(0, &t));
+    NI_CHECK_STR_EQ(t.host, d.host);
+    NI_CHECK_STR_EQ(t.path, d.path);
 
-    /* Full override is honoured and builds a request against that target. */
-    NI_CHECK(ni_l3_target_from("probe.example.net", "/ok", &t));
-    NI_CHECK_STR_EQ(t.host, "probe.example.net");
-    NI_CHECK_STR_EQ(t.path, "/ok");
-    NI_CHECK(t.proof == NI_L3_PROOF_NO_CONTENT);
-    uint8_t buf[NI_L3_REQ_MAX];
-    const size_t n = ni_l3_build_request_for(&t, NULL, buf, sizeof(buf));
-    NI_CHECK(n > 0);
-    buf[n] = '\0';
-    NI_CHECK(strncmp((const char *)buf, "GET /ok HTTP/1.1\r\n", 18) == 0);
-    NI_CHECK(strstr((const char *)buf, "Host: probe.example.net\r\n") != NULL);
-
-    /* Refusals: bad path, header injection, overflow, NULL out. */
-    NI_CHECK(!ni_l3_target_from("probe.example.net", "ok", &t));
-    NI_CHECK(!ni_l3_target_from("probe.example.net", "/a\r\nX-Evil: 1", &t));
-    NI_CHECK(!ni_l3_target_from("probe.example.net\r\nX-Evil: 1", "/", &t));
-    NI_CHECK(!ni_l3_target_from("probe example.net", "/", &t));
-    char big[sizeof(t.host) + 1];
-    memset(big, 'a', sizeof(big) - 1);
-    big[sizeof(big) - 1] = '\0';
-    NI_CHECK(!ni_l3_target_from(big, "/", &t));
-    NI_CHECK(!ni_l3_target_from("probe.example.net", "/", NULL));
+    /* Out-of-range and NULL are refused. */
+    NI_CHECK(!ni_l3_target_at(-1, &t));
+    NI_CHECK(!ni_l3_target_at(count, &t));
+    NI_CHECK(!ni_l3_target_at(0, NULL));
 }
 
 /* ------------------------------------------------------------------------- */
@@ -514,7 +505,7 @@ static void test_status_result_table(void)
 int main(void)
 {
     test_request();
-    test_target_from();
+    test_targets();
     test_204_ok();
     test_204_with_body_is_not_proof();
     test_portal_page_under_204_proof();
