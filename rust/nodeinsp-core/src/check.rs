@@ -14,7 +14,7 @@
 //! * **L3 proxied** — did a real request traverse the tunnel and come back
 //!   with the answer we asked for?
 //!
-//! Only L3 makes a proxy `Valid`. A node that passed L1+L2 and failed L3 is a
+//! Only L3 makes a proxy `Valid`. A proxy that passed L1+L2 and failed L3 is a
 //! real, reportable failure. A proxy that never left L1 because *the device* had
 //! no network says nothing about the proxy at all (§6.3), so it must not count
 //! towards invalidation.
@@ -165,6 +165,32 @@ impl Outcome {
             Outcome::Tls | Outcome::TlsUntrusted => Reach::Tcp,
             Outcome::AuthFailed | Outcome::Protocol => Reach::Tls,
             Outcome::Proxy | Outcome::Remote | Outcome::Busy => Reach::Auth,
+        }
+    }
+
+    /// Stable numeric code for the C boundary and the persisted history row.
+    /// Unknown codes decode to `Protocol` (a failure, never a success).
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Outcome {
+        match code {
+            0 => Outcome::Ok,
+            1 => Outcome::Unsupported,
+            2 => Outcome::ConfigError,
+            3 => Outcome::Dns,
+            4 => Outcome::Connect,
+            5 => Outcome::DeviceOffline,
+            6 => Outcome::Timeout,
+            7 => Outcome::Tls,
+            8 => Outcome::TlsUntrusted,
+            9 => Outcome::AuthFailed,
+            10 => Outcome::Protocol,
+            11 => Outcome::Proxy,
+            12 => Outcome::Remote,
+            13 => Outcome::Busy,
+            _ => Outcome::Protocol,
         }
     }
 }

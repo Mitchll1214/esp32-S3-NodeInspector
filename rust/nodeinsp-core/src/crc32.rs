@@ -1,4 +1,4 @@
-//! CRC-32 (IEEE 802.3), used for node fingerprints and content hashes.
+//! CRC-32 (IEEE 802.3), used for proxy fingerprints and content hashes.
 //!
 //! Same polynomial as the C implementation (`0xEDB88320`, reflected, init and
 //! final xor `0xFFFFFFFF`) so fingerprints written by a v1 device keep matching

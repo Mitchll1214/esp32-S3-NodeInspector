@@ -17,15 +17,19 @@
 //! ([`handshake`]), not a new table, a new file format or a new web endpoint.
 
 #![cfg_attr(not(test), no_std)]
-#![forbid(unsafe_code)]
+// Safe code everywhere except the C ABI module, which dereferences caller
+// pointers and is audited as a whole.
+#![deny(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
 
+// Only the C ABI surface dereferences caller pointers.
+#[allow(unsafe_code)]
+pub mod ffi;
 pub mod api;
 pub mod base64;
 pub mod check;
 pub mod crc32;
-pub mod ffi;
 pub mod fixed;
 pub mod handshake;
 pub mod json;

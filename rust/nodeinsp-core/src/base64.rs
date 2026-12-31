@@ -1,8 +1,8 @@
 //! Base64 decode/encode, standard and URL-safe alphabets, padding optional.
 //!
-//! Subscription bodies are frequently base64 (whole-body TXT, or a `vmess://`
-//! payload). Working on `&str` keeps it allocation-free for the common case and
-//! lets the caller decide where the decoded bytes go.
+//! Source bodies are frequently base64 (whole-body TXT, or a wrapped
+//! `proxies:` list). Working on `&str` keeps it allocation-free for the common
+//! case and lets the caller decide where the decoded bytes go.
 
 use alloc::vec::Vec;
 

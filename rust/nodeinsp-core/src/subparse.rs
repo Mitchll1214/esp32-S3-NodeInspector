@@ -18,13 +18,14 @@
 //! A Clash config is tens of kilobytes of nested mappings, and a real YAML
 //! parser on a 512 KB-RAM device is not worth it. What a Clash `proxies:` entry
 //! actually carries is flat: `- name: x` followed by scalar keys at a deeper
-//! indent. [`ClashEntry`] reads exactly that shape, one entry at a time, and
-//! hands the fields to [`crate::node::parse_clash`]. Anything it does not
-//! understand is skipped rather than mis-read.
+//! indent. [`ClashEntry`] reads exactly that shape, one entry at a time. The
+//! fields are kept as text so a later stage can fold them into a
+//! [`crate::proxy::Proxy`] line; anything not understood is skipped rather
+//! than mis-read.
 
 use crate::base64;
 use crate::fixed::FixedStr;
-use crate::node::{self, Node, NodeStatus};
+use crate::proxy::{parse_line as parse_proxy_line, Kind};
 
 /// Largest body the sniffer will look at. Beyond this the publisher is not
 /// shipping a subscription; the device would rather report "too large" than
@@ -37,11 +38,11 @@ pub const DECODE_BUF: usize = MAX_BODY / 4 * 3 + 16;
 /// How a body is laid out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
-    /// One node URI per line.
+    /// One proxy URI per line.
     Txt,
     /// Whole body base64; decodes to `Txt`.
     Base64,
-    /// JSON document (array of nodes, or a `proxies` object).
+    /// JSON document (array of proxy entries, or a `proxies` object).
     Json,
     /// Clash / Mihomo YAML.
     Yaml,
@@ -72,7 +73,7 @@ impl Format {
 pub enum Reject {
     Empty,
     TooLarge,
-    /// HTML error page, binary junk, or a body with no node-like line.
+    /// HTML error page, binary junk, or a body with no proxy-like line.
     NotSubscription,
     /// Whole-body base64 claimed by the shape but the payload is not text.
     BadBase64,
@@ -93,9 +94,9 @@ impl Reject {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Detected {
     pub format: Format,
-    /// Number of lines (or JSON entries) that look like node URIs.
+    /// Number of lines (or JSON entries) that look like proxy URIs.
     pub nodes: u32,
-    /// Lines that were read but are not nodes (comments, blank, prose).
+    /// Lines that were read but are not proxies (comments, blank, prose).
     pub ignored: u32,
 }
 
@@ -119,12 +120,12 @@ pub fn trim_start(body: &[u8]) -> &[u8] {
     s
 }
 
-/// Does this line start with a scheme we will hand to the node parser?
+/// Does this line start with a scheme we will hand to the proxy parser?
 ///
-/// Deliberately loose: `socks://`, `tuic://` and friends are node lines too —
+/// Deliberately loose: `socks://`, `tuic://` and friends are proxy lines too —
 /// they are classified `NotTarget` by the parser and counted, not dropped. What
-/// it must never do is call prose a node, because then a 404 page would be
-/// reported as a subscription with zero nodes rather than as a bad source.
+/// it must never do is call prose a proxy, because then a 404 page would be
+/// reported as a source with zero proxies rather than as a bad source.
 fn starts_like_uri(line: &[u8]) -> bool {
     let mut i = 0;
     // scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
@@ -209,7 +210,7 @@ fn trim_line(mut s: &[u8]) -> &[u8] {
 /// Is this body entirely base64 (ignoring whitespace)?
 ///
 /// A TXT subscription is also "valid base64" only if every line happens to be
-/// alphabet-clean, which real node URIs are not (`://`, `?`, `#`, `%`). So this
+/// alphabet-clean, which real proxy URIs are not (`://`, `?`, `#`, `%`). So this
 /// check needs no heuristic beyond the alphabet plus the round-trip the caller
 /// does anyway.
 pub fn looks_like_base64(body: &[u8]) -> bool {
@@ -257,7 +258,7 @@ pub fn is_junk(body: &[u8]) -> bool {
 ///   result then only reports the format, with `nodes == 0`).
 ///
 /// The report is purely structural: it says what the body *is*, not whether the
-/// nodes in it are supported.
+/// proxies in it are supported.
 pub fn detect(body: &[u8], decode_scratch: Option<&mut [u8]>) -> Result<Detected, Reject> {
     let s = trim_start(body);
     if s.is_empty() {
@@ -329,7 +330,7 @@ pub fn detect(body: &[u8], decode_scratch: Option<&mut [u8]>) -> Result<Detected
     Err(Reject::NotSubscription)
 }
 
-/// Count node-looking lines in a TXT-shaped body.
+/// Count proxy-looking lines in a TXT-shaped body.
 pub fn scan_txt(body: &[u8]) -> Detected {
     let mut it = Lines::new(body);
     let mut nodes = 0u32;
@@ -378,10 +379,10 @@ fn count_clash_proxies(body: &[u8]) -> u32 {
 
 /// Parser state that persists across lines of one body.
 ///
-/// The seen table is the publisher's duplicate check: the same node appearing
-/// twice in a subscription (very common — one host, two namings) must produce
-/// one row, and a 60k-node body must not grow the table past the device's
-/// budget. `Node::fingerprint` is the key.
+/// The seen table is the publisher's duplicate check: the same proxy line
+/// appearing twice in a source (very common — one endpoint, two namings) must
+/// produce one row, and a huge body must not grow the table past the device's
+/// budget. The proxy fingerprint is the key.
 pub const SEEN_CAP: usize = 512;
 
 #[derive(Clone, Copy, Debug)]
@@ -416,9 +417,9 @@ impl SeenSet {
     /// Insert if absent. Returns `true` when the key was new.
     ///
     /// When the table is full the oldest key is evicted (ring insert). That is
-    /// the right trade for a subscription: duplicates cluster, so re-ingesting
-    /// a node seen 512 lines ago costs one duplicate row, while refusing every
-    /// new node would silently drop the tail of the subscription.
+    /// the right trade for a source: duplicates cluster, so re-ingesting a
+    /// proxy seen 512 lines ago costs one duplicate row, while refusing every
+    /// new key would silently drop the tail of the body.
     pub fn insert(&mut self, key: u32) -> bool {
         let used = self.len as usize;
         if self.keys[..used].contains(&key) {
@@ -435,18 +436,19 @@ impl SeenSet {
     }
 }
 
-/// One line of a subscription, classified.
+/// One line of a source body, classified.
 #[derive(Clone, Copy, Debug)]
 pub enum Item {
-    Node(Node),
-    /// A line that is not a node URI (comment, prose, blank).
+    Proxy(crate::proxy::Proxy),
+    /// A line that is not a proxy URI (comment, prose, blank).
     Ignored,
-    /// The publisher's duplicate of an already-seen node.
-    Duplicate(Node),
+    /// The publisher's duplicate of an already-seen line.
+    Duplicate(crate::proxy::Proxy),
 }
 
-/// Parse one subscription line, with dedup against `seen`.
-pub fn parse_item(line: &[u8], seen: &mut SeenSet) -> Item {
+/// Parse one source line with dedup against `seen`. `default_kind` is what a
+/// bare `host:port` line is taken to speak.
+pub fn parse_item(line: &[u8], default_kind: Kind, seen: &mut SeenSet) -> Item {
     let t = trim_line(line);
     if t.is_empty() || t[0] == b'#' {
         return Item::Ignored;
@@ -454,14 +456,14 @@ pub fn parse_item(line: &[u8], seen: &mut SeenSet) -> Item {
     if !starts_like_uri(t) {
         return Item::Ignored;
     }
-    let n = node::parse_line(t);
-    if n.status == NodeStatus::NotTarget {
-        return Item::Node(n);
+    let p = parse_proxy_line(t, default_kind);
+    if p.status == crate::proxy::ProxyStatus::NotTarget {
+        return Item::Proxy(p);
     }
-    if !seen.insert(n.fingerprint) {
-        return Item::Duplicate(n);
+    if !seen.insert(p.fingerprint) {
+        return Item::Duplicate(p);
     }
-    Item::Node(n)
+    Item::Proxy(p)
 }
 
 /// Fields of one Clash `proxies:` entry. Fixed size: an entry is small and the
@@ -489,7 +491,7 @@ pub struct ClashEntry {
     pub alter_id: u16,
     /// A field did not fit its fixed slot. The entry is still reported, but a
     /// target protocol with this set is CONFIG_ERROR: storing a prefix would
-    /// describe a node the publisher never wrote (BUG-02).
+    /// describe a proxy the publisher never wrote (BUG-02).
     pub overflow: bool,
 }
 
@@ -499,15 +501,15 @@ impl ClashEntry {
     }
 
     /// Was any identifying field seen? A `- name: x` with nothing else is a
-    /// proxy group reference, not a presentable node.
+    /// proxy group reference, not a presentable proxy.
     pub fn has_identity(&self) -> bool {
         !self.kind.is_empty() && !self.server.is_empty()
     }
 }
 
-/// Count the node entries of a JSON subscription body.
+/// Count the proxy entries of a JSON source body.
 ///
-/// Accepts the two shapes a panel actually serves: a bare array of node
+/// Accepts the two shapes a panel actually serves: a bare array of proxy
 /// objects, and an object whose `proxies` (or `nodes`) key holds that array.
 /// Returns `false` when the text is not such a document at all.
 fn json_node_count(text: &str, count: &mut u32) -> bool {
@@ -523,10 +525,10 @@ fn json_node_count(text: &str, count: &mut u32) -> bool {
         }
     };
     for item in list {
-        let node_shaped = item.get("type").is_some()
+        let proxy_shaped = item.get("type").is_some()
             || item.get("server").is_some()
             || item.get("add").is_some();
-        if node_shaped {
+        if proxy_shaped {
             *count += 1;
         }
     }
@@ -535,7 +537,7 @@ fn json_node_count(text: &str, count: &mut u32) -> bool {
 
 /// Walk a Clash `proxies:` list and feed every complete entry to `f`.
 ///
-/// Returns the number of entries offered. Entries the node model cannot present
+/// Returns the number of entries offered. Entries the proxy model cannot present
 /// (no `type` or `server`) are skipped here, not counted.
 pub fn scan_clash<F: FnMut(&ClashEntry)>(body: &[u8], mut f: F) -> u32 {
     let mut entry = ClashEntry::default();
@@ -595,8 +597,8 @@ fn clash_field(e: &mut ClashEntry, line: &[u8]) {
     };
     let set_flag = |v: &[u8]| matches!(v, b"true" | b"True" | b"1");
     // Everything except the display name must arrive whole: a cut server,
-    // credential or connection parameter describes a node the publisher never
-    // wrote, so the entry records the overflow and `clash_to_node` reports
+    // credential or connection parameter describes a proxy the publisher never
+    // wrote, so the entry records the overflow and the caller reports
     // CONFIG_ERROR instead of connecting with a prefix (BUG-02).
     macro_rules! put {
         ($dst:expr, $val:expr) => {
@@ -781,8 +783,13 @@ mod tests {
     #[test]
     fn parse_item_flags_duplicates() {
         let mut seen = SeenSet::new();
-        assert!(matches!(parse_item(VLESS.as_bytes(), &mut seen), Item::Node(_)));
-        assert!(matches!(parse_item(VLESS.as_bytes(), &mut seen), Item::Duplicate(_)));
-        assert!(matches!(parse_item(b"plain text", &mut seen), Item::Ignored));
+        let line = b"socks5://u:p@1.2.3.4:1080";
+        assert!(matches!(parse_item(line, Kind::Socks5, &mut seen), Item::Proxy(_)));
+        assert!(matches!(parse_item(line, Kind::Socks5, &mut seen), Item::Duplicate(_)));
+        assert!(matches!(parse_item(b"plain text", Kind::Socks5, &mut seen), Item::Ignored));
+        // A line we recognise but cannot check is still reported, not dropped:
+        // the source's report must say "counted", never pretend it was absent.
+        let other = b"vless://u@a.example.com:443?security=tls";
+        assert!(matches!(parse_item(other, Kind::Socks5, &mut seen), Item::Proxy(_)));
     }
 }

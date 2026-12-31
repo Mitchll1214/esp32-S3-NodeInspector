@@ -1,4 +1,4 @@
-//! Minimal JSON reader for untrusted input (subscription bodies, web forms).
+//! Minimal JSON reader for untrusted input (source bodies, web forms).
 //!
 //! Deliberately small, but **not** allocation-free: it builds owned values —
 //! every string is a fresh `String`, every object field and array slot a `Vec`
@@ -335,7 +335,7 @@ impl<'a> Parser<'a> {
     ///
     /// The old scanner swallowed every digit-ish byte and handed the run to
     /// `f64`, which accepted `01`, `1.`, `1e` and `-` — inputs a real JSON
-    /// document may not contain. Subscription bodies are untrusted, so the
+    /// document may not contain. Source bodies are untrusted, so the
     /// grammar is enforced byte by byte here.
     fn number(&mut self) -> Result<Value, Error> {
         let start = self.pos;

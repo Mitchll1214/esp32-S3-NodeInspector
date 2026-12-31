@@ -4,12 +4,12 @@
 //! file is line oriented (`\n` separated) with a one-line header that carries a
 //! format tag and a version, so a future firmware can reject or migrate instead
 //! of misreading. Records are tab separated and every string field is escaped
-//! (`\\` `\t` `\n` `\r`), so a node name containing a tab cannot corrupt the
+//! (`\\` `\t` `\n` `\r`), so a proxy note containing a tab cannot corrupt the
 //! file.
 //!
 //! Files
 //!   sources.dat   header + one line per source (all §4.3 fields)
-//!   nodes.dat     header + one line per accepted node (statistics)
+//!   proxies.dat   header + one line per accepted proxy (statistics)
 //!   seen.dat      header + one line per fingerprint ever seen (dedup memory)
 //!   progress.dat  header + one line per source (resume state)
 //!
@@ -19,12 +19,12 @@
 //! encoder writes into a caller-provided buffer, which is what lets the same
 //! code run on the device and in a host test.
 
-use crate::check::NodeStats;
+use crate::check::ProxyStats;
 use crate::fixed::FixedStr;
 use crate::subparse::Format;
 
 pub const TAG_SOURCES: &str = "nisrc";
-pub const TAG_NODES: &str = "ninod";
+pub const TAG_PROXIES: &str = "ninod";
 pub const TAG_SEEN: &str = "niseen";
 pub const TAG_PROGRESS: &str = "niprg";
 
@@ -33,10 +33,10 @@ pub const TAG_PROGRESS: &str = "niprg";
 /// reinterpreted: an old file must not be read as if it were this one.
 pub const FORMAT_VERSION: u32 = 1;
 
-/// On-flash format version for files that persist a node fingerprint
-/// (`nodes.dat`, `seen.dat`). The v2 fingerprint layout hashes every
+/// On-flash format version for files that persist a proxy fingerprint
+/// (`proxies.dat`, `seen.dat`). The v2 fingerprint layout hashes every
 /// wire-affecting field (BUG-01), so a row written by a v1 build carries a
-/// value this build never computes again: keeping it would fill the node table
+/// value this build never computes again: keeping it would fill the proxy table
 /// with rows no lookup can hit and no eviction can clear. Those two files are
 /// discarded (and rebuilt) on upgrade; the fingerprint-free files stay on
 /// [`FORMAT_VERSION`] so the operator's configuration survives.
@@ -44,7 +44,7 @@ pub const FORMAT_VERSION_FP: u32 = 2;
 
 /// The on-flash version a given file tag carries.
 fn version_of(tag: &str) -> u32 {
-    if tag == TAG_NODES || tag == TAG_SEEN {
+    if tag == TAG_PROXIES || tag == TAG_SEEN {
         FORMAT_VERSION_FP
     } else {
         FORMAT_VERSION
@@ -67,7 +67,7 @@ pub const BATCH_MAX: u32 = 500;
 /// row that lost its type cannot be mistaken for an online one.
 pub const LOCAL_URL_PREFIX: &str = "local://";
 
-/// Bounded ring floor: dropping the oldest seen entry is safe (a node is then
+/// Bounded ring floor: dropping the oldest seen entry is safe (a proxy is then
 /// re-parsed once), so the table never grows without limit.
 pub const SEEN_CAP_MIN: u32 = 256;
 pub const SEEN_CAP_MAX: u32 = 65_536;
@@ -91,7 +91,7 @@ pub enum SrcType {
     /// Anything fetched over http(s).
     #[default]
     Online = 0,
-    /// Node list pasted into the web UI. There is no address to fetch, so the
+    /// Proxy list pasted into the web UI. There is no address to fetch, so the
     /// collector ingests the pasted body and the scheduler skips it.
     Local = 4,
 }
@@ -205,7 +205,7 @@ pub struct Source {
     /// crc32 of the last accepted body.
     pub content_hash: u32,
     pub http_status: u32,
-    pub nodes_last: u32,
+    pub proxies_last: u32,
     pub etag: FixedStr<48>,
     /// Short, log-safe; never contains a secret.
     pub error: FixedStr<64>,
@@ -237,7 +237,7 @@ impl Source {
             last_modified: 0,
             content_hash: 0,
             http_status: 0,
-            nodes_last: 0,
+            proxies_last: 0,
             etag: FixedStr::new(),
             error: FixedStr::new(),
             probe_verdict: 0,
@@ -270,7 +270,7 @@ impl Source {
             self.fetch_interval_s = 7 * 24 * 3600;
             changed = true;
         }
-        // 4 KB .. 4 MB: a subscription larger than this does not fit the parser.
+        // 4 KB .. 4 MB: a source body larger than this does not fit the parser.
         if self.max_download < 4096 {
             self.max_download = 4096;
             changed = true;
@@ -442,7 +442,7 @@ pub fn header(out: &mut [u8], tag: &str, extra: &str) -> Option<usize> {
 
 /// Checks a header written by [`header`]. A missing tag, a different version or
 /// garbage all return false: an old/foreign file must be discarded rather than
-/// parsed as nodes.
+/// parsed as proxies.
 pub fn header_ok(line: &[u8], tag: &str) -> bool {
     let tb = tag.as_bytes();
     if line.len() <= tb.len() || !line.starts_with(tb) || line[tb.len()] != b' ' {
@@ -617,7 +617,7 @@ fn parse_u32(f: &[u8]) -> Option<u32> {
 /* ------------------------------------------------------------------------- */
 // Order: id enabled priority type parser name url fetch_interval max_download
 //        batch_size status last_fetch last_modified content_hash http_status
-//        nodes_last etag error
+//        proxies_last etag error
 //        probe_verdict probe_http_status probe_latency_ms probe_at probe_reason
 //                                                                  (23 cols)
 // The probe block is the last five columns: an older firmware wrote 19, so a
@@ -645,7 +645,7 @@ pub fn encode_source(s: &Source, out: &mut [u8]) -> Option<usize> {
         s.last_modified,
         s.content_hash,
         s.http_status,
-        s.nodes_last,
+        s.proxies_last,
     ] {
         w.raw(b"\t")?;
         w.num(v)?;
@@ -698,7 +698,7 @@ pub fn decode_source(line: &[u8]) -> Option<Source> {
     s.last_modified = c.u32()?;
     s.content_hash = c.u32()?;
     s.http_status = c.u32()?;
-    s.nodes_last = c.u32()?;
+    s.proxies_last = c.u32()?;
     s.etag = c.text()?;
     s.error = c.text()?;
 
@@ -736,21 +736,24 @@ pub fn decode_source(line: &[u8]) -> Option<Source> {
 }
 
 /* ------------------------------------------------------------------------- */
-/* nodes.dat                                                                  */
+/* proxies.dat (tag ninod)                                                    */
 /* ------------------------------------------------------------------------- */
-// Order: fingerprint endpoint protocol first_seen last_seen last_check
-//        latency success fail state source_id config_crc           (12 cols)
+// Order: fingerprint endpoint kind first_seen last_seen last_check
+//        latency_ms exit_ip success fail state source_id config_crc  (13 cols)
+// `protocol` is the [`crate::proxy::Kind::code`] of the stored line; the field
+// name is kept so a proxies.dat written by an earlier build still decodes.
 
-pub fn encode_node_stats(k: &NodeStats, out: &mut [u8]) -> Option<usize> {
+pub fn encode_proxy_stats(k: &ProxyStats, out: &mut [u8]) -> Option<usize> {
     let mut w = Writer::new(out);
     w.num(k.fingerprint)?;
     for v in [
         k.endpoint,
-        u32::from(k.protocol),
+        u32::from(k.kind),
         k.first_seen,
         k.last_seen,
         k.last_check,
         k.latency_ms,
+        k.exit_ip,
         u32::from(k.success_count),
         u32::from(k.fail_count),
         u32::from(k.state.code()),
@@ -763,18 +766,22 @@ pub fn encode_node_stats(k: &NodeStats, out: &mut [u8]) -> Option<usize> {
     Some(w.pos)
 }
 
-pub fn decode_node_stats(line: &[u8]) -> Option<NodeStats> {
+pub fn decode_proxy_stats(line: &[u8]) -> Option<ProxyStats> {
     let mut c = Cursor::new(line);
     let fingerprint = c.u32()?;
     if fingerprint == 0 {
         return None;
     }
     let endpoint = c.u32()?;
-    let protocol = c.u8()?;
+    let kind = c.u8()?;
+    if crate::proxy::Kind::from_code(kind) == crate::proxy::Kind::Unknown && kind != 0 {
+        return None;
+    }
     let first_seen = c.u32()?;
     let last_seen = c.u32()?;
     let last_check = c.u32()?;
     let latency_ms = c.u32()?;
+    let exit_ip = c.u32()?;
     let success_count = c.u16()?;
     let fail_count = c.u16()?;
     let state = crate::check::State::from_code(c.u8()?);
@@ -783,14 +790,15 @@ pub fn decode_node_stats(line: &[u8]) -> Option<NodeStats> {
     if !c.end() {
         return None;
     }
-    Some(NodeStats {
+    Some(ProxyStats {
         fingerprint,
         endpoint,
-        protocol,
+        kind,
         first_seen,
         last_seen,
         last_check,
         latency_ms,
+        exit_ip,
         success_count,
         fail_count,
         state,
@@ -835,7 +843,7 @@ pub struct Progress {
     pub cursor: u32,
     /// Entries seen so far.
     pub lines: u32,
-    /// Nodes queued so far.
+    /// Proxies queued so far.
     pub accepted: u32,
     /// unix seconds of the last full pass.
     pub finished_at: u32,
@@ -897,7 +905,7 @@ mod tests {
         let n = header(&mut buf, TAG_SOURCES, "2026-01-01").unwrap();
         assert_eq!(&buf[..n], b"nisrc 1 2026-01-01");
         assert!(header_ok(&buf[..n], TAG_SOURCES));
-        assert!(!header_ok(&buf[..n], TAG_NODES));
+        assert!(!header_ok(&buf[..n], TAG_PROXIES));
         assert!(!header_ok(b"nisrc 2", TAG_SOURCES));
         assert!(!header_ok(b"nisrc", TAG_SOURCES));
         assert!(!header_ok(b"nisrc x", TAG_SOURCES));
@@ -906,11 +914,11 @@ mod tests {
 
     #[test]
     fn fingerprint_files_use_their_own_version() {
-        // nodes.dat / seen.dat persist fingerprints whose layout changed in v2
-        // (BUG-01): a v1 row would name a node this build never computes again,
-        // so it must be rejected rather than loaded into the node table.
+        // proxies.dat / seen.dat persist fingerprints whose layout changed in v2
+        // (BUG-01): a v1 row would name a proxy this build never computes again,
+        // so it must be rejected rather than loaded into the proxy table.
         let mut buf = [0u8; 64];
-        for tag in [TAG_NODES, TAG_SEEN] {
+        for tag in [TAG_PROXIES, TAG_SEEN] {
             let n = header(&mut buf, tag, "").unwrap();
             assert!(buf[..n].ends_with(b" 2"), "{tag} must be v2");
             assert!(header_ok(&buf[..n], tag));
@@ -969,15 +977,16 @@ mod tests {
     }
 
     #[test]
-    fn node_stats_round_trip() {
-        let k = NodeStats {
+    fn proxy_stats_round_trip() {
+        let k = ProxyStats {
             fingerprint: 0xAABB_CCDD,
             endpoint: 42,
-            protocol: 1,
+            kind: crate::proxy::Kind::Socks5.code(),
             first_seen: 100,
             last_seen: 200,
             last_check: 300,
             latency_ms: 120,
+            exit_ip: 0x0808_0808,
             success_count: 3,
             fail_count: 1,
             state: crate::check::State::Valid,
@@ -985,11 +994,11 @@ mod tests {
             config_crc: 0x1234_5678,
         };
         let mut buf = [0u8; 256];
-        let n = encode_node_stats(&k, &mut buf).unwrap();
-        let d = decode_node_stats(&buf[..n]).unwrap();
+        let n = encode_proxy_stats(&k, &mut buf).unwrap();
+        let d = decode_proxy_stats(&buf[..n]).unwrap();
         assert_eq!(d, k);
-        assert!(decode_node_stats(b"0").is_none());
-        assert!(decode_node_stats(b"1\t2").is_none());
+        assert!(decode_proxy_stats(b"0").is_none());
+        assert!(decode_proxy_stats(b"1\t2").is_none());
     }
 
     #[test]

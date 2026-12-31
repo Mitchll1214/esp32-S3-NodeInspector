@@ -1,15 +1,15 @@
 //! Fixed-capacity UTF-8 text, plus the byte helpers the parsers share.
 //!
-//! A parsed [`crate::node::Node`] never allocates: every text field is a
+//! A parsed [`crate::proxy::Proxy`] never allocates: every text field is a
 //! `FixedStr<N>`, so the whole struct is `Copy` and its size is known at
 //! compile time. That matters on the device — thousands of rows parsed in one
 //! pass must not fragment the heap, and a multi-day run must not slowly lose
-//! memory to per-node `String`s.
+//! memory to per-proxy `String`s.
 //!
 //! `set` truncates on a UTF-8 character boundary, so [`as_str`] can never panic
 //! on a split code point even when a hostile subscription sends an absurdly
-//! long name. Invalid UTF-8 is truncated at the first bad byte: a node name is
-//! display text, and keeping a broken tail would only produce mojibake.
+//! long name. Invalid UTF-8 is truncated at the first bad byte: a display name
+//! is prose, and keeping a broken tail would only produce mojibake.
 //!
 //! Truncation is only acceptable for display text. A connection parameter
 //! (SNI, path, Host, ALPN) or a credential that is cut would make the device
@@ -85,7 +85,7 @@ impl<const N: usize> FixedStr<N> {
     /// Replace the contents with `s` only when it fits, reporting overflow
     /// instead of storing a truncated prefix. Use this for configuration that
     /// must reach the wire intact (SNI, path, Host, credential): a cut value
-    /// describes a different node than the publisher's.
+    /// describes a different proxy than the publisher's.
     pub fn try_set(&mut self, s: &str) -> bool {
         if s.len() > self.capacity() {
             return false;

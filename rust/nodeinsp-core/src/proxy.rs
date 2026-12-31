@@ -156,8 +156,8 @@ pub enum ProxyStatus {
     Unsupported,
     /// A protocol we can check, but the line itself is unusable.
     ConfigError,
-    /// Not one of our protocols (a node link, an `ssh://` URL, ...): counted
-    /// and skipped, never checked.
+    /// Not one of our protocols (a VLESS/VMess link, an `ssh://` URL, ...):
+    /// counted and skipped, never checked.
     NotTarget,
     /// A bare `ip:port` line that does not hold a valid address/port.
     BadAddress,
@@ -265,11 +265,19 @@ impl Proxy {
     /// inherit each other's verdict.
     fn finalize(&mut self) {
         let port = self.port.to_le_bytes();
-        self.endpoint = crc32(self.host.as_bytes()) ^ crc32(&port);
-        let mut fp = crc32(self.host.as_bytes()) ^ crc32(&port);
-        fp ^= crc32(&[self.kind as u8]);
-        fp ^= crc32(self.credential.user.as_bytes());
-        fp ^= crc32(self.credential.pass.as_bytes());
+        let key = crc32(self.host.as_bytes()) ^ crc32(&port);
+        self.endpoint = key;
+        // Identity must be order-sensitive across fields: XOR-combining the
+        // field CRCs made `u1:p1` and `u2:p2` collide (crc(u1)^crc(u2) ==
+        // crc(p1)^crc(p2)), giving two different credentials one fingerprint.
+        // Feed the fields into one running CRC instead.
+        let mut c = crate::crc32::Crc32::new();
+        c.update(&key.to_le_bytes());
+        c.update(&[self.kind as u8]);
+        c.update(self.credential.user.as_bytes());
+        c.update(b":");
+        c.update(self.credential.pass.as_bytes());
+        let fp = c.finish();
         self.fingerprint = if fp != 0 { fp } else { 1 };
     }
 
@@ -478,9 +486,12 @@ fn parse_plain(kind: Kind, line: &[u8]) -> Proxy {
             }
         }
     }
+    // A line that names a protocol we check, or falls back to the configured
+    // default, but still does not parse is a configuration error: the user
+    // asked for a proxy on this line and the line cannot describe one.
     let (host, port) = match split_host_port(hostport) {
         Ok(v) => v,
-        Err(why) => return Proxy::default().reject(ProxyStatus::BadAddress, why),
+        Err(why) => return Proxy::default().reject(ProxyStatus::ConfigError, why),
     };
     let port = match port {
         Some(p) => p,
@@ -835,10 +846,15 @@ mod tests {
     fn fingerprint_covers_protocol_and_credential() {
         let a = parse_line(HTTP.as_bytes(), Kind::Http);
         let b = parse_line(b"1.2.3.4:8080", Kind::Socks5);
+        // The protocol is part of identity: an HTTP and a SOCKS5 proxy on the
+        // same endpoint can have different fates and must not share a row.
         assert_ne!(a.fingerprint, b.fingerprint, "kind is part of identity");
         assert_ne!(a.fingerprint, parse_line(b"1.2.3.4:8081", Kind::Http).fingerprint);
-        assert_eq!(a.fingerprint, parse_line(HTTP.as_bytes(), Kind::Socks5).fingerprint);
-        assert_eq!(a.endpoint, parse_line(b"1.2.3.4:8080", Kind::Socks5).endpoint);
+        assert_eq!(a.endpoint, b.endpoint, "one endpoint groups regardless of kind");
+        let with_cred = parse_line(b"1.2.3.4:8080:u1:p1", Kind::Http);
+        let other_cred = parse_line(b"1.2.3.4:8080:u2:p2", Kind::Http);
+        assert_ne!(a.fingerprint, with_cred.fingerprint, "credential is part of identity");
+        assert_ne!(with_cred.fingerprint, other_cred.fingerprint);
         assert_ne!(a.fingerprint, 0);
     }
 
