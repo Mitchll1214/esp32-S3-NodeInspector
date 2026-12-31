@@ -124,6 +124,11 @@ jobs:
         run: |
           set -euo pipefail
           export CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup"
+          # espup 内部用 `Command::new("rustup")` 从 PATH 找 rustup（找不到就报
+          # missing_rust 退出），而容器里 $HOME/.cargo/bin 不在默认 PATH 中
+          # （rustup-init 改的 profile 不会被 Actions 的非登录 bash 读取）。
+          # 所以本步骤一开始就把 cargo bin 放进 PATH，后面所有调用都能找到。
+          export PATH="$CARGO_HOME/bin:$PATH"
           if ! command -v cargo >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --profile minimal --default-toolchain stable
@@ -131,6 +136,7 @@ jobs:
           if ! command -v espup >/dev/null 2>&1; then
             "$CARGO_HOME/bin/cargo" install espup --locked
           fi
+          "$CARGO_HOME/bin/rustup" --version
           "$CARGO_HOME/bin/espup" install -t esp32s3
           # espup 把 xtensa 工具链装成自定义 toolchain，cargo 需要 rustup 覆写。
           "$CARGO_HOME/bin/rustup" override set esp
