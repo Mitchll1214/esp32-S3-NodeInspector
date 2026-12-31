@@ -77,6 +77,21 @@ fi
 
 cd "$RUST_DIR"
 
+# Xtensa targets only exist in the esp-rs toolchain (`espup install`), which
+# rustup installs under <rustup_home>/toolchains/esp. The default stable rustc
+# has no `core` for xtensa and fails with `can't find crate for core`, so pick
+# `esp` when the caller did not pin a toolchain explicitly.
+case "$TARGET" in
+  xtensa-*)
+    if [ -z "${RUSTUP_TOOLCHAIN:-}" ] \
+      && [ -d "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/esp" ]; then
+      RUSTUP_TOOLCHAIN=esp
+      export RUSTUP_TOOLCHAIN
+      echo "build_rust_lib: using rustup toolchain 'esp' for $TARGET"
+    fi
+    ;;
+esac
+
 RELEASE_FLAG="--release"
 [ "$PROFILE" = "debug" ] && RELEASE_FLAG=""
 

@@ -138,10 +138,19 @@ jobs:
           fi
           "$CARGO_HOME/bin/rustup" --version
           "$CARGO_HOME/bin/espup" install -t esp32s3
-          # espup 把 xtensa 工具链装成自定义 toolchain，cargo 需要 rustup 覆写。
+          # espup 把 xtensa 工具链装成自定义 toolchain（名字是 esp），cargo 需要
+          # rustup 覆写。覆写写进 $RUSTUP_HOME/settings.toml，对子目录生效，但
+          # 每个 Actions 步骤都是独立 shell，所以下一步另外用 RUSTUP_TOOLCHAIN=esp
+          # 再钉一次（环境变量优先级高于覆写）。
           "$CARGO_HOME/bin/rustup" override set esp
-          "$CARGO_HOME/bin/rustc" --version
-          "$CARGO_HOME/bin/cargo" --version
+          # 这里直接验证 esp 工具链里确实有 xtensa 的 core：stable 版 rustc 没有
+          # 这个目标，选错工具链时 cargo 只会报 `can't find crate for core`，
+          # 在安装步骤就检查一次，失败原因更明确。
+          "$CARGO_HOME/bin/rustup" run esp rustc --version
+          libdir="$("$CARGO_HOME/bin/rustup" run esp rustc --print target-libdir \
+            --target xtensa-esp32s3-none-elf)"
+          echo "esp core for xtensa: $libdir"
+          test -d "$libdir"
 
       - name: 构建 Rust 核心静态库
         shell: bash
@@ -149,6 +158,12 @@ jobs:
           set -euo pipefail
           # 与固件统一的优化级别（ESP-IDF 默认 -Os）。
           export PATH="$HOME/.cargo/bin:$PATH"
+          # 必须显式钉住 esp 工具链：每个 Actions 步骤都是独立 shell，上一步的
+          # override 不一定带过来，而默认的 stable 版 rustc 根本没有
+          # xtensa-esp32s3-none-elf 的 core，选错工具链的报错是
+          # `can't find crate for core`（看不出是工具链问题）。
+          export RUSTUP_TOOLCHAIN=esp
+          rustc --version
           NI_RUST_TARGET=xtensa-esp32s3-none-elf sh tools/build_rust_lib.sh
           # 归档必须真的被产出，否则 idf.py 会在 CMake 配置阶段报缺文件。
           test -s firmware/components/nodeinsp_core/lib/xtensa-esp32s3-none-elf/libnodeinsp_core.a
