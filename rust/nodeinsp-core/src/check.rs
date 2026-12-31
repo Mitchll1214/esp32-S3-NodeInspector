@@ -399,7 +399,11 @@ pub const FAIL_THRESHOLD: u16 = 3;
 /// Kept separate from [`Proxy`]: identity and config come from the list line
 /// and never change, while these counters change on every check. Mixing them
 /// would rewrite the whole row to bump a counter.
+///
+/// `#[repr(C)]` because the C device layer owns this row (`ni_proxy_stats_t`
+/// in `nodeinsp/ffi.h`, generated from this layout). Field order is the ABI.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(C)]
 pub struct ProxyStats {
     pub fingerprint: u32,
     /// Address + port: proxies on one endpoint group together.

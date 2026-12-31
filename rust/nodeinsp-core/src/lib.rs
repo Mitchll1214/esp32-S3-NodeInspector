@@ -23,6 +23,56 @@
 
 extern crate alloc;
 
+/// Device build (`--features device`): the crate is a `staticlib` that the
+/// ESP-IDF firmware links, so it must supply everything a `no_std` binary
+/// normally gets from `std` — a panic handler, a global allocator, and the
+/// abort-on-unwind policy. Host builds (`cargo test`, `cargo build`) leave all
+/// of it to `std`, which is why this sits behind a feature rather than
+/// `cfg(target_os)`.
+///
+/// The allocator is the C runtime's `malloc`/`free` (newlib in the firmware):
+/// the device layer already owns one heap, and handing the crate the same one
+/// keeps peak memory where the device accounts for it.
+#[cfg(all(not(test), feature = "device"))]
+mod device_rt {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::panic::PanicInfo;
+
+    struct Libc;
+
+    unsafe impl GlobalAlloc for Libc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            extern "C" {
+                fn malloc(size: usize) -> *mut core::ffi::c_void;
+            }
+            // `malloc` has no alignment argument; over-allocate when the layout
+            // asks for more than the platform's `max_align_t`.
+            unsafe { malloc(layout.size()) as *mut u8 }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, _: Layout) {
+            extern "C" {
+                fn free(ptr: *mut core::ffi::c_void);
+            }
+            unsafe { free(ptr as *mut core::ffi::c_void) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOC: Libc = Libc;
+
+    /// A panic must never unwind across the C boundary: abort the task. Nothing
+    /// here allocates or formats, so a panic inside the allocator cannot
+    /// recurse.
+    #[panic_handler]
+    fn panic(_: &PanicInfo) -> ! {
+        extern "C" {
+            fn abort() -> !;
+        }
+        unsafe { abort() }
+    }
+}
+
 // Only the C ABI surface dereferences caller pointers.
 #[allow(unsafe_code)]
 pub mod ffi;

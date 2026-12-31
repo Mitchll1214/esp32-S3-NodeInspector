@@ -64,6 +64,14 @@ jobs:
           set -eu
           cargo test --locked --all-targets
 
+      # 设备层包含的 ffi.h 由 tools/gen_ffi_header.mjs 从 ffi.rs 生成并提交。
+      # 生成结果与仓库不一致 = 有人改了导出却忘了重新生成：这里直接失败，
+      # 不让设备层拿旧签名去链一个签名已变的库。
+      - name: 校验 FFI 头文件与 ffi.rs 一致
+        run: |
+          set -eu
+          node tools/gen_ffi_header.mjs --check
+
       - name: 上传测试日志
         if: always()
         uses: actions/upload-artifact@v4
@@ -104,6 +112,40 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
           echo "Release tag / Firmware version: $version"
+
+      # Rust 核心（rust/nodeinsp-core）以静态库形式链接进固件，目标架构是
+      # Xtensa，IDF 镜像里没有 Rust 工具链，所以在构建前装一份：
+      #   espup 装的是 esp-rs 维护的 Xtensa 专用工具链（stable 版 rustc 不支持
+      #   xtensa-esp32s3-none-elf）。
+      # 归档本身已提交在 firmware/components/nodeinsp_core/lib/<triple>/；这里
+      # 重新构建一次，保证产物与本次提交的源码一致（不让旧归档混进固件）。
+      - name: 安装 Rust（Xtensa 目标）
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_HOME="$HOME/.cargo" RUSTUP_HOME="$HOME/.rustup"
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          if ! command -v espup >/dev/null 2>&1; then
+            "$CARGO_HOME/bin/cargo" install espup --locked
+          fi
+          "$CARGO_HOME/bin/espup" install -t esp32s3
+          # espup 把 xtensa 工具链装成自定义 toolchain，cargo 需要 rustup 覆写。
+          "$CARGO_HOME/bin/rustup" override set esp
+          "$CARGO_HOME/bin/rustc" --version
+          "$CARGO_HOME/bin/cargo" --version
+
+      - name: 构建 Rust 核心静态库
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 与固件统一的优化级别（ESP-IDF 默认 -Os）。
+          export PATH="$HOME/.cargo/bin:$PATH"
+          NI_RUST_TARGET=xtensa-esp32s3-none-elf sh tools/build_rust_lib.sh
+          # 归档必须真的被产出，否则 idf.py 会在 CMake 配置阶段报缺文件。
+          test -s firmware/components/nodeinsp_core/lib/xtensa-esp32s3-none-elf/libnodeinsp_core.a
 
       - name: 缓存托管组件与 ccache
         uses: actions/cache@v4

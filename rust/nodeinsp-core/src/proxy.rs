@@ -147,7 +147,12 @@ impl Kind {
 
 /// Parse/classification status. Names are stable: the web UI, the cloud sync
 /// and the on-flash dedup table store them verbatim.
+///
+/// `#[repr(u8)]` so the discriminant is the stable code `ni_proxy_parse` packs
+/// into bits 16..24 and the C `ni_proxy_t.status` byte carries — the same
+/// contract `Kind` and `State` have.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u8)]
 pub enum ProxyStatus {
     #[default]
     Ok,
@@ -183,7 +188,11 @@ impl ProxyStatus {
 /// Username/password for a proxy that needs one. Both are optional; a
 /// username without a password is legal for SOCKS5 (RFC 1929 allows an empty
 /// password) and common for HTTP proxies.
+///
+/// `#[repr(C)]` because it is embedded in [`Proxy`], built in C by the device
+/// layer (`ni_credential_t` in `nodeinsp/ffi.h`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(C)]
 pub struct Credential {
     pub user: FixedStr<64>,
     pub pass: FixedStr<64>,
@@ -239,7 +248,12 @@ impl Credential {
 }
 
 /// One proxy entry.
+///
+/// `#[repr(C)]` because the device layer passes it to [`crate::ffi`] by value
+/// and builds one in C (`ni_proxy_t` in `nodeinsp/ffi.h`, generated from
+/// this layout). Field order is the ABI.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(C)]
 pub struct Proxy {
     pub kind: Kind,
     /// IP address or host name exactly as written on the line.

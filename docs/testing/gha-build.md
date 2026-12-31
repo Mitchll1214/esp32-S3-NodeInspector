@@ -100,6 +100,13 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 CC=gcc sh tools/host_test.sh          # C 核心
 (cd rust && cargo test)               # Rust 核心，共用同一份语料期望
 
+# Rust 核心静态库（固件链接的就是它）
+# 归档按目标架构编译，不能跨板共用；仓库里提交的是 CI 构建出的那一份。
+# 改过 rust/nodeinsp-core 之后必须重新生成，否则固件链接的是旧代码。
+sh tools/build_rust_lib.sh            # 需要 esp-rs（espup install -t esp32s3）
+# 同时会重新生成 include/nodeinsp/ffi.h；只改导出时也可以单独跑：
+node tools/gen_ffi_header.mjs
+
 # 固件
 . $IDF_PATH/export.sh
 cd firmware

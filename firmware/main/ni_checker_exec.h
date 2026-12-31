@@ -26,6 +26,11 @@
 
 #include "nodeinsp/check.h"
 #include "nodeinsp/node.h"
+/* The Rust core's C ABI (proxy parsing, handshake bytes, plan bits, result
+ * bookkeeping). Generated from rust/nodeinsp-core/src/ffi.rs by
+ * tools/gen_ffi_header.mjs — see the "Rust core archive" note in
+ * firmware/components/nodeinsp_core/CMakeLists.txt. */
+#include "nodeinsp/ffi.h"
 
 #ifdef __cplusplus
 extern "C" {

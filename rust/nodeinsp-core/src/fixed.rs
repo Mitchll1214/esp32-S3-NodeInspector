@@ -21,7 +21,12 @@ use core::fmt;
 use core::ops::Deref;
 
 /// A UTF-8 string with a fixed byte capacity `N` (use `N <= 255`).
+///
+/// `#[repr(C)]` because it is embedded in [`crate::proxy::Proxy`], which the
+/// device layer builds in C (`NI_FIXEDSTR(N)` in `nodeinsp/ffi.h`): `len`
+/// first, then the bytes.
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct FixedStr<const N: usize> {
     len: u8,
     buf: [u8; N],

@@ -10,6 +10,19 @@ description = "Pure-logic core of the ESP32-S3 Node Inspector: one unified node 
 # Deliberately empty. The core must stay dependency-free so it compiles for the
 # host (tests) and for x86/xtensa alike with no feature matrix.
 
+[lib]
+# `rlib` only: `cargo test` links the lib, and a `staticlib` in `crate-type`
+# would force the no_std/panic=abort requirements onto every host test. The
+# device archive is produced by tools/build_rust_lib.sh, which passes
+# `--crate-type staticlib` explicitly (see firmware/components/nodeinsp_core/
+# CMakeLists.txt for where `libnodeinsp_core.a` is linked in).
+crate-type = ["rlib"]
+
+[features]
+# Device-only: supplies the panic handler and global allocator a `no_std`
+# staticlib needs. Left off for host builds so `std` keeps providing them.
+device = []
+
 [dev-dependencies]
 # Integration tests read tests/corpus_cases.json. The library itself never sees
 # serde: JSON *inside* the firmware is handled by the no-alloc reader in
