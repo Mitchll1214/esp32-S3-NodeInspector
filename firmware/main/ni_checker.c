@@ -133,7 +133,7 @@ void ni_checker_reload(void)
         memset(e, 0, sizeof(*e));
         e->fingerprint = k->fingerprint;
         e->endpoint = k->endpoint;
-        e->kind = k->kind;
+        e->protocol = k->kind;
         e->queued_at = k->last_seen;
         e->last_attempt = k->last_check;
         if (ni_check_state_terminal(k->state)) {
@@ -614,7 +614,7 @@ static void run_one(int index)
     ni_check_record_t rec;
     memset(&rec, 0, sizeof(rec));
     rec.fingerprint = fp;
-    rec.kind = known.kind;
+    rec.protocol = known.kind;
     rec.checked_at = now_s();
     rec.latency_ms = effective_ms;
     rec.state = known.state;
