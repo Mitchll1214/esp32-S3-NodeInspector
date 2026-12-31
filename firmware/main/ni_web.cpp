@@ -19,6 +19,7 @@
 #include "ni_diag.h"
 #include "ni_fetch.h"
 #include "ni_hwinfo.h"
+#include "ni_http_client.h"
 #include "ni_probe.h"
 #include "ni_state.h"
 #include "ni_store.h"
@@ -26,6 +27,7 @@
 #include "ni_wifi.h"
 #include "nodeinsp/cache.h"
 #include "nodeinsp/json.h"
+#include "nodeinsp/l3.h"
 #include "nodeinsp/probe.h"
 #include "nodeinsp/subparse.h"
 
@@ -321,30 +323,250 @@ static esp_err_t api_state(httpd_req_t *req)
     return send_json(req, json);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Run preflight (before START)                                               */
+/* ------------------------------------------------------------------------- */
+
+/* What a run needs before it can do anything useful. Every field is filled by
+ * preflight_run(); the JSON reply and the START gate read one snapshot, so the
+ * page and the API can never disagree about whether a run may start. */
+typedef struct {
+    bool wifi_ok;              /* station joined a network (not AP-only) */
+    bool internet_ok;          /* a built-in 204 endpoint answered from here */
+    bool data_ok;              /* an enabled source or a checkable node exists */
+    int sources_enabled;
+    uint32_t nodes_total;
+    uint32_t nodes_checkable;
+    char internet_detail[48];  /* endpoint that answered, or why none did */
+} ni_preflight_t;
+
+/* One HTTP GET against a built-in 204 endpoint, straight from the device (no
+ * proxy). It answers the only question that matters before a run: can this
+ * board reach the outside world at all? A LAN with no route or a captive
+ * portal fails here — exactly the case where a run would mark every node dead
+ * for a reason that has nothing to do with the nodes. */
+static bool preflight_internet(char *detail, size_t cap, uint32_t budget_ms)
+{
+    const int count = ni_l3_target_count();
+    const uint32_t started = now_ms();
+    snprintf(detail, cap, "%s", "无响应");
+    for (int i = 0; i < count; i++) {
+        ni_l3_target_t t;
+        if (!ni_l3_target_at(i, &t)) {
+            continue;
+        }
+        const uint32_t spent = now_ms() - started;
+        if (i > 0 && spent + 1000u >= budget_ms) {
+            break; /* no budget left for another endpoint */
+        }
+        uint32_t remain = budget_ms > spent ? budget_ms - spent : 1000u;
+        if (remain > 4000u) {
+            remain = 4000u;
+        }
+        if (remain < 1500u) {
+            remain = 1500u;
+        }
+        char url[160];
+        snprintf(url, sizeof(url), "http://%s%s", t.host, t.path);
+        char body[8];
+        ni_http_req_t req;
+        memset(&req, 0, sizeof(req));
+        req.url = url;
+        req.max_bytes = 4;
+        req.out = body;
+        req.out_cap = sizeof(body);
+        req.timeout_ms = remain;
+        ni_http_resp_t resp;
+        memset(&resp, 0, sizeof(resp));
+        const ni_http_result_t r = ni_http_fetch(&req, &resp);
+        if (r == NI_HTTP_OK && resp.status == 204) {
+            snprintf(detail, cap, "%s", t.host);
+            return true;
+        }
+        /* Something answered but not with 204: a captive portal or a hijacked
+         * connection. Try the next endpoint rather than condemning the LAN. */
+        if (r == NI_HTTP_OK) {
+            snprintf(detail, cap, "%s HTTP %d", t.host, resp.status);
+        } else if (r == NI_HTTP_NETWORK) {
+            snprintf(detail, cap, "%s", "网络不可达");
+        } else if (r == NI_HTTP_TLS) {
+            snprintf(detail, cap, "%s", "TLS 失败");
+        } else if (r == NI_HTTP_INTERNAL) {
+            snprintf(detail, cap, "%s", "内部错误");
+        } else {
+            snprintf(detail, cap, "%s", "HTTP 错误");
+        }
+    }
+    return false;
+}
+
+/* The probe costs up to 8 s of the single web task, and one click of 开始运行
+ * asks twice (the page's /api/preflight, then the START gate). Reusing an
+ * answer a few seconds old keeps the click from blocking the page twice over;
+ * a link that died in between still surfaces in the run's own checks, which
+ * report DEVICE_OFFLINE instead of blaming the nodes. */
+#define NI_PREFLIGHT_INET_TTL_MS 5000u
+static bool s_inet_valid;
+static bool s_inet_ok;
+static char s_inet_detail[48];
+static uint32_t s_inet_at_ms;
+
+static bool preflight_internet_cached(char *detail, size_t cap)
+{
+    const uint32_t now = now_ms();
+    if (!s_inet_valid ||
+        (uint32_t)(now - s_inet_at_ms) > NI_PREFLIGHT_INET_TTL_MS) {
+        s_inet_ok = preflight_internet(s_inet_detail, sizeof(s_inet_detail),
+                                       8000u);
+        s_inet_valid = true;
+        /* Stamp after the probe: a slow probe must not hand the next caller
+         * an already-expired answer, which would probe a second time. */
+        s_inet_at_ms = now_ms();
+    }
+    snprintf(detail, cap, "%s", s_inet_detail);
+    return s_inet_ok;
+}
+
+static void preflight_run(ni_preflight_t *pf)
+{
+    memset(pf, 0, sizeof(*pf));
+    pf->wifi_ok = ni_wifi_is_connected();
+
+    /* Heap, not stack: NI_MAX_SOURCES rows x ~460 B is too much for the web
+     * task, and the sources handler already does the same. */
+    ni_source_t *rows = (ni_source_t *)malloc((size_t)NI_MAX_SOURCES *
+                                              sizeof(ni_source_t));
+    if (rows != NULL) {
+        const int n = ni_store_sources(rows, NI_MAX_SOURCES);
+        for (int i = 0; i < n; i++) {
+            if (rows[i].enabled) {
+                pf->sources_enabled++;
+            }
+        }
+        free(rows);
+    }
+    pf->nodes_total = ni_store_node_count();
+    pf->nodes_checkable = ni_store_node_count_checkable();
+    pf->data_ok = pf->sources_enabled > 0 || pf->nodes_checkable > 0;
+
+    if (pf->wifi_ok) {
+        pf->internet_ok = preflight_internet_cached(pf->internet_detail,
+                                                    sizeof(pf->internet_detail));
+    } else {
+        /* No station link: the probe would only burn its budget on a dead
+         * interface, and the reason is already known. */
+        snprintf(pf->internet_detail, sizeof(pf->internet_detail), "%s",
+                 "未连接 Wi-Fi");
+    }
+}
+
+/* Why a run may not start, in the order the operator should fix them. */
+static int preflight_collect(const ni_preflight_t *pf, const char **why, int max)
+{
+    int n = 0;
+    if (!pf->wifi_ok && n < max) {
+        why[n++] = "未连接 Wi-Fi（当前仅热点）";
+    }
+    if (!pf->internet_ok && n < max) {
+        why[n++] = "无法访问外部网络";
+    }
+    if (!pf->data_ok && n < max) {
+        why[n++] = "没有需要检测的数据（请启用数据源或导入节点）";
+    }
+    return n;
+}
+
+static int preflight_blockers_text(const ni_preflight_t *pf, char *out, size_t cap)
+{
+    const char *why[3];
+    const int n = preflight_collect(pf, why, 3);
+    if (out == NULL || cap == 0) {
+        return n;
+    }
+    out[0] = '\0';
+    size_t used = 0;
+    for (int i = 0; i < n; i++) {
+        const int w = snprintf(out + used, cap - used, "%s%s",
+                               i > 0 ? "；" : "", why[i]);
+        if (w < 0 || (size_t)w >= cap - used) {
+            break;
+        }
+        used += (size_t)w;
+    }
+    return n;
+}
+
+static int preflight_blockers_json(const ni_preflight_t *pf, char *out, size_t cap)
+{
+    const char *why[3];
+    const int n = preflight_collect(pf, why, 3);
+    if (out == NULL || cap == 0) {
+        return n;
+    }
+    out[0] = '\0';
+    size_t used = 0;
+    int w = snprintf(out, cap, "[");
+    if (w > 0) {
+        used = (size_t)w;
+    }
+    for (int i = 0; i < n && used + 1 < cap; i++) {
+        w = snprintf(out + used, cap - used, "%s\"%s\"", i > 0 ? "," : "", why[i]);
+        if (w < 0 || (size_t)w >= cap - used) {
+            break;
+        }
+        used += (size_t)w;
+    }
+    if (used + 2 <= cap) {
+        memcpy(out + used, "]", 2);
+    }
+    return n;
+}
+
+static esp_err_t api_preflight(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    ni_preflight_t pf;
+    preflight_run(&pf);
+    char blockers[256];
+    const int nb = preflight_blockers_json(&pf, blockers, sizeof(blockers));
+    char json[768];
+    snprintf(json, sizeof(json),
+             "{\"ok\":true,\"ready\":%s,"
+             "\"wifi\":{\"ok\":%s,\"state\":\"%s\"},"
+             "\"internet\":{\"ok\":%s,\"detail\":\"%s\"},"
+             "\"data\":{\"ok\":%s,\"sources_enabled\":%d,\"nodes_total\":%lu,"
+             "\"nodes_checkable\":%lu},"
+             "\"blockers\":%s}",
+             nb == 0 ? "true" : "false",
+             pf.wifi_ok ? "true" : "false", ni_wifi_state_name(),
+             pf.internet_ok ? "true" : "false", pf.internet_detail,
+             pf.data_ok ? "true" : "false", pf.sources_enabled,
+             (unsigned long)pf.nodes_total, (unsigned long)pf.nodes_checkable,
+             nb > 0 ? blockers : "[]");
+    return send_json(req, json);
+}
+
 static esp_err_t api_control_start(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
         return send_err(req, "401 Unauthorized", "admin password required");
     }
-    /* Refuse to arm an empty run. With no enabled source there is nothing to
-     * fetch or check, so START used to succeed and left the device RUNNING
-     * with an idle scheduler while the operator saw "设备未运行" (the /api/state
-     * reply was invalid, see api_state). A real message is better than a
-     * successful start that does nothing. */
-    ni_source_t *rows = static_cast<ni_source_t *>(
-        malloc((size_t)NI_MAX_SOURCES * sizeof(ni_source_t)));
-    if (rows != NULL) {
-        const int n = ni_store_sources(rows, NI_MAX_SOURCES);
-        int enabled = 0;
-        for (int i = 0; i < n; i++) {
-            if (rows[i].enabled) {
-                enabled++;
-            }
-        }
-        free(rows);
-        if (enabled == 0) {
-            return send_err(req, "409 Conflict", "没有启用的数据源，无法开始运行");
-        }
+    /* Every click of 开始运行 first confirms the run can work at all: the
+     * station is on a network, that network reaches the outside, and there is
+     * something to detect. Refusing here is far better than arming a run that
+     * marks every node dead for a reason that has nothing to do with the
+     * nodes. The old check only looked at enabled sources, so an empty source
+     * table with a full node table could not start, and a run with no
+     * internet started happily and failed every check. */
+    ni_preflight_t pf;
+    preflight_run(&pf);
+    char blockers[192];
+    if (preflight_blockers_text(&pf, blockers, sizeof(blockers)) > 0) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "无法开始：%s", blockers);
+        return send_err(req, "409 Conflict", msg);
     }
     /* Report RUNNING only once the runner has applied the event: a queued
      * start that never lands must not look like success. */
@@ -1418,7 +1640,7 @@ static const char NI_INDEX_HTML[] =
     "编辑数据源</h3><div id=srcDlgBody></div><div class=row style=\"justify-content:flex-end;mar"
     "gin-top:14px\"><button class=act id=srcDlgCancel>取消</button><button class=\"act pri\" id=src"
     "DlgOk>确定</button></div></div></div></section><section id=p-cf class=hide><div class=card><h3>基础配置</h3><div class=grid2><div><label>设备"
-    "名</label><input id=cfName placeholder='node-inspector'></div><div><label>Wi-Fi SSID</lab"
+    "名</label><input id=cfName placeholder='node-inspector'></div><div><label>Wi-Fi SSID（留空=不改）</lab"
     "el><div class=row><input id=cfSsid list=cfSsidList style='flex:1' maxlength=32 placeholder='选择或输入 SSID'><datalist id=cfSsidList></datalist><button class=act id=btnScan type=button>扫描</button></div></div><div><label>Wi-Fi 密码（留"
     "空=不改）</label><input id=cfWifi type=password></div><div><label>管理密码（留空=不改）</label><input "
     "id=cfPass type=password></div></div><div class=dim style='margin-top:10px'>热点名固定为 NodeIn"
@@ -1850,12 +2072,12 @@ static const char NI_INDEX_HTML[] =
     "g').textContent=h.m;toast(h.m,'bad');return}$('#cfMsg').textContent=h.m;setTimeout(function(){po"
     "llWifi(target,left-1)},1500)}).catch(function(){if(left>0)setTimeout(function(){pollWifi(target,"
     "left-1)},1500)})}function saveConfig(){if(srcLocked){toast('运行中，配置不可修改','bad"
-    "');return}var ssid=$('#cfSsid').value;var pass=$('#cfWifi').value;var wifiChanged=(ssid!==cfgSsid)||!!pass;var b={device_name:$('#cfName'"
-    ").value,wifi_ssid:ssid,batch_size:+$('#cfBatch').value,check_concurrency:+$('#cfConc').value,che"
+    "');return}var ssid=$('#cfSsid').value;var pass=$('#cfWifi').value;var wifiChanged=(!!ssid&&ssid!==cfgSsid)||!!pass;var b={device_name:$('#cfName'"
+    ").value,batch_size:+$('#cfBatch').value,check_concurrency:+$('#cfConc').value,che"
     "ck_timeout_ms:+$('#cfTo').value,retest_interval_min:+$('#cfRet').value,batch_upload_size:+$('#cf"
     "Up').value,max_retry:+$('#cfRetry').value,cloud_enabled:$('#cfCloud').value==='1',sqlpub_db:$('#cfDb').value.trim(),sqlpub_table:$('#cfTable').value.trim(),sync_interval_s:+$("
     "'#cfSync').value,upload_min_interval_s:+$('#cfGap').value,cloud_heartbeat_enabled:$('#cfHb').val"
-    "ue==='1'};if($('#cfKey').value)b.sqlpub_key=$('#cfKey').value;if(pass)b.wifi_pass=pass;if($('#cfP"
+    "ue==='1'};/* Send the SSID only when the field actually holds one: an input that failed to refill must not wipe the stored network. */if(ssid)b.wifi_ssid=ssid;if($('#cfKey').value)b.sqlpub_key=$('#cfKey').value;if(pass)b.wifi_pass=pass;if($('#cfP"
     "ass').value)b.admin_pass=$('#cfPass').value;/* A password containing surrounding spaces is almos"
     "t always a paste error, * and it fails the handshake with no visible reason. */if(pass&&pass!==p"
     "ass.trim()){toast('Wi-Fi 密码首尾有空格，请检查','warn')}$('#btnSaveCf').disabled=tru"
@@ -1874,10 +2096,11 @@ static const char NI_INDEX_HTML[] =
     "api('/api/cloud/sync',{method:'POST'}).then(function(){toast('已请求同步','ok');loadCloud()"
     "}).catch(function(e){toast(e.message,'bad')})};$('#cfHelpBtn').onclick=function(){$('#cfHelp')."
     "classList.toggle('hide')};$('#btnScan').onclick=function(){scanWifi()};func"
-    "tion scanWifi(){var inp=$('#cfSsid');var dl=$('#cfSsidList');var keep=inp.value;dl.innerHTML='';return api('/api/wifi/scan').then(function(j){var aps=j.aps||[];if(!aps.length){toast('未发现可用网络','warn');return}aps.forEach(function(a){var o=document.createElement('option');o.value=a.ssid;o.label=a.ssid+' ('+a.rssi+'dBm)';dl.appendChild(o)});if(!keep){inp.value=aps[0].ssid;toast('已填入信号最强的网络，点击输入框可改选','ok')}else if(!aps.some(function(a){return a.ssid===keep})){toast('当前 SSID 不在扫描结果中，已保留输入值','warn')}else{toast('已发现 '+aps.length+' 个网络，点击输入框可改选','ok')}}).catch(function(e){toast(e.message,'bad')})}function ctl(p){return api"
-    "('/api/control/'+p,{method:'POST'}).then(function(){toast(p==='start'?'已开始':'正在停止'"
-    ",'ok');loadOverview()}).catch(function(e){toast(e.message,'bad')})}$('#btnStart').onclick=functi"
-    "on(){ctl('start')};$('#btnStop').onclick=function(){ctl('stop')};$('#btnRunAll').onclick=functio"
+    "tion scanWifi(){var inp=$('#cfSsid');var dl=$('#cfSsidList');var keep=inp.value;dl.innerHTML='';return api('/api/wifi/scan').then(function(j){var aps=j.aps||[];if(!aps.length){toast('未发现可用网络','warn');return}aps.forEach(function(a){var o=document.createElement('option');o.value=a.ssid;o.label=a.ssid+' ('+a.rssi+'dBm)';dl.appendChild(o)});if(!keep){inp.value=aps[0].ssid;toast('已填入信号最强的网络，点击输入框可改选','ok')}else if(!aps.some(function(a){return a.ssid===keep})){toast('当前 SSID 不在扫描结果中，已保留输入值','warn')}else{toast('已发现 '+aps.length+' 个网络，点击输入框可改选','ok')}}).catch(function(e){toast(e.message,'bad')})}function ctl(p){var r=(p==='stop'?api('/api/control/stop',{method:'POST'}).then(function(){toast('正在停止','ok');loadOverview()})"
+    ":api('/api/preflight').then(function(j){if(!j.ready){toast('无法开始：'+(j.blockers||[]).join('；'),'bad');return}"
+    "return api('/api/control/start',{method:'POST'}).then(function(){toast('已开始','ok');loadOverview()})}));"
+    "return r.catch(function(e){toast(e.message,'bad')})}$('#btnStart').onclick=function(){toast('正在检查运行条件…','warn');ctl('start')};"
+    "$('#btnStop').onclick=function(){ctl('stop')};$('#btnRunAll').onclick=functio"
     "n(){api('/api/checks/run',{method:'POST'}).then(function(){toast('已排队全部检测','ok')})"
     ".catch(function(e){toast(e.message,'bad')})};$('#btnRefNodes').onclick=function(){loadNodes()};$"
     "('#btnAddSrc').onclick=addSource;$('#btnSaveSrc').onclick=saveSrcList;$('#btnSaveCf').onclick=sa"
@@ -1939,6 +2162,7 @@ void ni_web_start(void)
         {"/api/login", HTTP_POST, api_login},
         {"/api/logout", HTTP_POST, api_logout},
         {"/api/state", HTTP_GET, api_state},
+        {"/api/preflight", HTTP_GET, api_preflight},
         {"/api/control/start", HTTP_POST, api_control_start},
         {"/api/control/stop", HTTP_POST, api_control_stop},
         {"/api/config", HTTP_GET, api_config_get},

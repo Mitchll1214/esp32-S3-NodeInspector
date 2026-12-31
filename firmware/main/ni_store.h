@@ -83,6 +83,11 @@ uint32_t ni_store_node_count(void);
 uint32_t ni_store_node_count_valid(void);
 uint32_t ni_store_source_count(void);
 
+/* Nodes the checker can still work on: everything whose state is not terminal
+ * (UNSUPPORTED / CONFIG_ERROR). The run preflight uses this to answer "is
+ * there anything left to detect" without walking the table itself. */
+uint32_t ni_store_node_count_checkable(void);
+
 /* ------------------------------------------------------------------------- */
 /* Accepted nodes + dedup ring                                                */
 /* ------------------------------------------------------------------------- */

@@ -11,6 +11,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "nodeinsp/check.h"
 #include "nodeinsp/node.h"
 
 static const char *TAG = "ni_store";
@@ -1274,6 +1275,25 @@ uint32_t ni_store_node_count_valid(void)
 uint32_t ni_store_source_count(void)
 {
     return (uint32_t)s_source_n;
+}
+
+/* Nodes the scheduler may still claim: the same predicate ni_checker_reload()
+ * uses to decide whether a row gets DONE_FAR, so the preflight's "anything to
+ * detect" answer matches what a run would actually do. */
+uint32_t ni_store_node_count_checkable(void)
+{
+    if (s_nodes == NULL) {
+        return 0;
+    }
+    tbl_lock();
+    uint32_t n = 0;
+    for (int i = 0; i < s_node_n; i++) {
+        if (!ni_check_state_terminal(s_nodes[i].state)) {
+            n++;
+        }
+    }
+    tbl_unlock();
+    return n;
 }
 
 /* ------------------------------------------------------------------------- */
