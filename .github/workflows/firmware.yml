@@ -143,14 +143,18 @@ jobs:
           # 每个 Actions 步骤都是独立 shell，所以下一步另外用 RUSTUP_TOOLCHAIN=esp
           # 再钉一次（环境变量优先级高于覆写）。
           "$CARGO_HOME/bin/rustup" override set esp
-          # 这里直接验证 esp 工具链里确实有 xtensa 的 core：stable 版 rustc 没有
-          # 这个目标，选错工具链时 cargo 只会报 `can't find crate for core`，
-          # 在安装步骤就检查一次，失败原因更明确。
+          # 这里验证 esp 工具链真的可用：xtensa 是 Tier 3 目标，esp 工具链只带
+          # rustc 和 rust-src，没有预编译的 xtensa `core`（target-libdir 只是
+          # 预期路径，目录并不存在），必须用 `-Z build-std` 从 rust-src 现编。
+          # 所以真正要检查的是 rust-src 在不在。
           "$CARGO_HOME/bin/rustup" run esp rustc --version
-          libdir="$("$CARGO_HOME/bin/rustup" run esp rustc --print target-libdir \
-            --target xtensa-esp32s3-none-elf)"
-          echo "esp core for xtensa: $libdir"
-          test -d "$libdir"
+          sysroot="$("$CARGO_HOME/bin/rustup" run esp rustc --print sysroot)"
+          src="$sysroot/lib/rustlib/src/rust/library/core"
+          test -d "$src" || {
+            echo "esp toolchain is missing rust-src ($src)" >&2
+            exit 1
+          }
+          echo "rust-src present: $src"
 
       - name: 构建 Rust 核心静态库
         shell: bash
