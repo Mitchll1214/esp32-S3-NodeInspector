@@ -64,6 +64,7 @@ static int s_history_count;
 static char s_uri[NI_CHECKER_URI_MAX];
 static TaskHandle_t s_task;
 static bool s_started;
+static bool s_empty_logged;
 
 static uint32_t now_ms(void)
 {
@@ -688,6 +689,7 @@ static void checker_task(void *arg)
         if (!state_running()) {
             /* IDLE/PROVISIONING: hold still. A queued "check now" stays queued
              * until the user starts the run. */
+            s_empty_logged = false;
             vTaskDelay(pdMS_TO_TICKS(NI_CHECKER_TICK_MS));
             continue;
         }
@@ -710,6 +712,17 @@ static void checker_task(void *arg)
                  ni_sched_status_name(status));
         if (!online) {
             s_stats.device_offline++;
+        }
+        /* An armed run with an empty queue does nothing at all: say so once in
+         * 状态变化 instead of looking RUNNING and silent. */
+        if (s_queue_len == 0 && !s_empty_logged) {
+            s_empty_logged = true;
+            unlock();
+            clog("当前没有可检测的代理（节点表为空），请先导入数据源");
+            lock();
+        }
+        if (s_queue_len > 0) {
+            s_empty_logged = false;
         }
         /* The watchdog reclaims a slot whose ladder overran its deadline. The
          * socket layer already bounds every read, so this is a second line of

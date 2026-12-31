@@ -447,7 +447,12 @@ static void preflight_run(ni_preflight_t *pf)
     }
     pf->nodes_total = ni_store_node_count();
     pf->nodes_checkable = ni_store_node_count_checkable();
-    pf->data_ok = pf->sources_enabled > 0 || pf->nodes_checkable > 0;
+    /* A run only does something when there is a checkable proxy in the node
+     * table. An enabled source whose body parsed to zero checkable entries
+     * (for example a socks5-only list) used to pass this gate, so START armed
+     * RUNNING with an empty scheduler queue and the overview showed no check
+     * activity at all. Require the queue to have work instead. */
+    pf->data_ok = pf->nodes_checkable > 0;
 
     if (pf->wifi_ok) {
         pf->internet_ok = preflight_internet_cached(pf->internet_detail,
@@ -471,7 +476,11 @@ static int preflight_collect(const ni_preflight_t *pf, const char **why, int max
         why[n++] = "无法访问外部网络";
     }
     if (!pf->data_ok && n < max) {
-        why[n++] = "没有需要检测的数据（请启用数据源或导入节点）";
+        if (pf->sources_enabled > 0) {
+            why[n++] = "数据源未解析出可检测的代理（仅支持 HTTP/HTTPS/SOCKS4/SOCKS5）";
+        } else {
+            why[n++] = "没有需要检测的代理（请启用数据源或导入代理）";
+        }
     }
     return n;
 }
