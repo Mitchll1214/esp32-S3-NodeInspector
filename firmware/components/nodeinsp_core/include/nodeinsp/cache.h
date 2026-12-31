@@ -208,11 +208,15 @@ typedef enum {
 } ni_check_state_t;
 #endif
 
-/* What the device remembers about an accepted node between checks. */
+/* What the device remembers about an accepted proxy between checks.
+ * Identity (host, credential) lives in the raw line in seen.dat; this row is
+ * the counters plus the address key used for grouping and display. */
 typedef struct {
     uint32_t fingerprint;
-    uint32_t endpoint;
-    uint8_t protocol;          /* ni_protocol_t */
+    uint32_t endpoint;         /* crc32 over host|port: grouping key */
+    uint8_t kind;              /* ni_proxy_kind_t (Kind code) */
+    uint32_t host_hash;        /* crc32 of the host text, for display/logs */
+    uint8_t status;            /* ni_proxy_status_t (ProxyStatus code) */
     uint32_t first_seen;       /* unix seconds */
     uint32_t last_seen;
     uint32_t last_check;
@@ -221,13 +225,16 @@ typedef struct {
     uint16_t fail_count;       /* consecutive failures */
     uint8_t state;             /* ni_check_state_t */
     uint16_t source_id;
-    uint32_t config_crc;       /* crc32 of the URI text, for change detection */
-} ni_known_node_t;
+    uint32_t config_crc;       /* crc32 of the line text, for change detection */
+} ni_proxy_row_t;
 
-/* Encode/decode the statistic record. The node's identity and config live in
- * seen.dat as the raw URI, so it is not duplicated here. */
-int ni_known_node_encode(const ni_known_node_t *k, char *out, size_t cap);
-bool ni_known_node_decode(const char *line, size_t len, ni_known_node_t *out);
+/* Convenience alias: the row used to be called a "known node". */
+typedef ni_proxy_row_t ni_known_node_t;
+
+/* Encode/decode the statistic record. The proxy's identity and config live in
+ * seen.dat as the raw line, so it is not duplicated here. */
+int ni_proxy_row_encode(const ni_proxy_row_t *k, char *out, size_t cap);
+bool ni_proxy_row_decode(const char *line, size_t len, ni_proxy_row_t *out);
 
 /* --- seen.dat: one fingerprint + raw URI per line --- */
 int ni_seen_encode(uint32_t fingerprint, const char *uri, size_t uri_len,

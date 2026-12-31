@@ -36,15 +36,22 @@ function cType(rust, ctx) {
   if (t === "u16") return { c: "uint16_t", rust: t };
   if (t === "u32") return { c: "uint32_t", rust: t };
   if (t === "usize") return { c: "size_t", rust: t };
-  let m = /^\*const\s+(u8|u16|u32)$/.exec(t);
+  // A `*const u8` that is really a NUL-terminated C string. Rust spells it
+  // `*const u8`, C callers want `const char *` so they can print it directly.
+  if (t === "*const c_char" || t === "*const core::ffi::c_char") {
+    return { c: "const char *", rust: t, ptr: true };
+  }
+  let m = /^\*const\s+(u8|u16|u32|usize)$/.exec(t);
   if (m) return { c: `const ${cType(m[1]).c} *`, rust: t, ptr: true };
-  m = /^\*mut\s+(u8|u16|u32)$/.exec(t);
+  m = /^\*mut\s+(u8|u16|u32|usize)$/.exec(t);
   if (m) return { c: `${cType(m[1]).c} *`, rust: t, ptr: true };
   // `Proxy` is passed by value on purpose (ffi.rs): it is a plain-data struct
   // with the same layout in both languages. A pointer to it is const-only.
   if (t === "Proxy") return { c: "ni_proxy_t", rust: t, byValue: true };
-  m = /^\*const\s+Proxy$/;
   if (t === "*const Proxy") return { c: "const ni_proxy_t *", rust: t, ptr: true };
+  // `*mut Proxy` is the out-parameter form (ni_proxy_load fills the caller's
+  // object). Same layout rule as the by-value case, writable side.
+  if (t === "*mut Proxy") return { c: "ni_proxy_t *", rust: t, ptr: true };
   // `ProxyStats` is `ni_proxy_stats_t` in the C core (check.h).
   if (t === "crate::check::ProxyStats" || t === "*mut crate::check::ProxyStats") {
     return t.startsWith("*")
@@ -76,7 +83,7 @@ function splitParams(s) {
 }
 
 const fns = [];
-const re = /((?:^\/\/\/.*\n)*)^#\[no_mangle\]\s*\n^pub\s+(unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)\s*\(([\s\S]*?)\)\s*->\s*([\w:<> ]+?)\s*\{/gm;
+const re = /((?:^\/\/\/.*\n)*)^#\[no_mangle\]\s*\n^pub\s+(unsafe\s+)?extern\s+"C"\s+fn\s+(\w+)(?:<[^>]*>)?\s*\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*->\s*(.+?)\s*\{/gm;
 let m;
 while ((m = re.exec(src))) {
   const [, docs, unsafeKw, name, params, ret] = m;

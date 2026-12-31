@@ -548,19 +548,13 @@ static void run_one(int index)
         return;
     }
 
-    ni_node_t node;
     ni_exec_out_t out;
-    const bool parsed = ni_node_parse_line(s_uri, uri_len, &node) == NI_NODE_OK;
-
     const bool online = ni_wifi_is_connected();
-    if (!parsed) {
-        memset(&out, 0, sizeof(out));
-        out.result = NI_RESULT_CONFIG_ERROR;
-        snprintf(out.reason, sizeof(out.reason), "%s", "uri");
-        snprintf(out.checker_version, sizeof(out.checker_version), "%s", "none/0");
-    } else {
-        ni_exec_check(&node, online, timeout_ms, &out);
-    }
+    /* The stored line is the whole truth about a proxy: scheme, address and
+     * credential are all in it. The executor parses it again (ni_proxy_load)
+     * so a line that parses but cannot be checked still gets a verdict rather
+     * than a "not a node" answer. */
+    ni_exec_check(s_uri, uri_len, online, timeout_ms, &out);
 
     const uint32_t elapsed = ni_check_elapsed_ms(started_ms, now_ms());
     /* `elapsed` is the wall time of the whole L1..L3 attempt (DNS+TCP+TLS+WS
@@ -575,8 +569,6 @@ static void run_one(int index)
     ni_known_node_t known;
     memset(&known, 0, sizeof(known));
     known.fingerprint = fp;
-    known.endpoint = parsed ? node.endpoint : 0;
-    known.protocol = parsed ? (uint8_t)node.protocol : 0;
     known.last_check = now_s();
     if (!ni_store_node_get(fp, &known)) {
         /* The row vanished (web delete) between reload and check: drop it. */
@@ -640,12 +632,10 @@ static void run_one(int index)
     ni_sched_complete(s_queue, s_queue_len, index, out.result, &s_cfg, now_s());
     unlock();
 
-    ESP_LOGI(TAG, "%08x %s -> %s (reach %s, %u ms lat / %u ms total, %s)",
-             (unsigned)fp, parsed ? ni_protocol_name(node.protocol) : "?",
-             ni_result_name(out.result), ni_check_reach_name(out.reach),
+    ESP_LOGI(TAG, "%08x -> %s (reach %s, %u ms lat / %u ms total, %s)",
+             (unsigned)fp, ni_result_name(out.result), ni_check_reach_name(out.reach),
              (unsigned)effective_ms, (unsigned)elapsed, out.reason);
-    clog("%08x %s：%s（%s，延迟 %u ms，用时 %u ms）%s%s", (unsigned)fp,
-         parsed ? ni_protocol_name(node.protocol) : "未知协议",
+    clog("%08x：%s（%s，延迟 %u ms，用时 %u ms）%s%s", (unsigned)fp,
          result_cn(out.result), reach_cn(out.reach), (unsigned)effective_ms,
          (unsigned)elapsed, out.reason[0] != '\0' ? "，原因：" : "",
          out.reason);

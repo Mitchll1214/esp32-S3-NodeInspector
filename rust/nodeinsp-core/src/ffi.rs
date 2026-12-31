@@ -20,8 +20,8 @@ use crate::check::{apply_outcome, CheckResult, Outcome, State, Via};
 use crate::handshake::{
     http_connect, judge_http_ip, parse_exit_body, parse_http_status, parse_socks4_reply,
     parse_socks5_method_reply, parse_socks5_reply, parse_socks5_userpass_reply, socks4_connect,
-    socks5_connect, socks5_greeting, socks5_reply_len, socks5_userpass, Exit, HttpReply, Plan,
-    Step, Target,
+    socks5_connect_after_greeting, socks5_greeting, socks5_reply_len, Exit, HttpReply, Plan, Step,
+    Target,
 };
 use crate::proxy::{parse_line, Kind, Proxy};
 
@@ -82,6 +82,25 @@ pub extern "C" fn ni_proxy_status_ok(status_code: u8) -> bool {
     status_code == 0
 }
 
+/// Parse one proxy line into `*out`: the full [`Proxy`], so the device sees
+/// the host and credential it must connect with, not just a hash.
+///
+/// `*out` is written on success — including for a line that parsed but is
+/// unusable (`out.status` says why, `out.host` stays empty). Returns `false`
+/// only when the text itself could not be read (`NULL` pointer / NULL `out`).
+#[no_mangle]
+pub unsafe extern "C" fn ni_proxy_load(
+    line: *const u8,
+    len: usize,
+    default_kind: u8,
+    out: *mut Proxy,
+) -> bool {
+    let Some(l) = (unsafe { bytes(line, len) }) else { return false };
+    let Some(o) = (unsafe { out.as_mut() }) else { return false };
+    *o = parse_line(l, Kind::from_code(default_kind));
+    true
+}
+
 impl Proxy {
     /// The [`crate::proxy::ProxyStatus`] as a stable code for the C side.
     pub fn status_code(&self) -> u8 {
@@ -95,15 +114,15 @@ impl Proxy {
 
 /// Build the bytes that open a tunnel to `target` through `proxy`.
 ///
-/// Returns the number of bytes written, `NI_STEP_NEED_MORE` (see below) is not
-/// used here; every refusal is `0` with `*step` set. A SOCKS5 proxy needs two
-/// round trips, so call this once, read the greeting reply, then call again —
-/// the caller's state machine owns the sequencing, this module owns the bytes.
+/// Returns the number of bytes written; every refusal is `0` with `*step` set.
+/// The caller's state machine owns the sequencing — this module owns the bytes.
 ///
 /// `stage`:
-///   0  first bytes (HTTP CONNECT / SOCKS4 / SOCKS5 greeting)
-///   1  SOCKS5 RFC 1929 user/pass (only after the server chose method 2)
-///   2  SOCKS5 CONNECT request (after a successful greeting)
+///   0  first bytes on the wire (HTTP CONNECT, SOCKS4/4a request, or the
+///      SOCKS5 greeting — nothing else for HTTP/SOCKS4)
+///   1  SOCKS5 only, after the method reply: the RFC 1929 credentials (when
+///      there are any) immediately followed by CONNECT, in one buffer, so the
+///      device sends a client-auth proxy in two writes instead of three
 #[no_mangle]
 pub unsafe extern "C" fn ni_handshake_build(
     proxy: Proxy,
@@ -129,6 +148,9 @@ pub unsafe extern "C" fn ni_handshake_build(
         return 0;
     };
     let n = match stage {
+        // First bytes on the wire. SOCKS5 and HTTP send a request that already
+        // embeds the target, so stage 0 is the whole handshake for them; only
+        // SOCKS4* and the SOCKS5 greeting stop here and wait for a reply.
         0 => match proxy.kind {
             k if k.is_http() => http_connect(&proxy, &t, buf),
             Kind::Socks4 | Kind::Socks4a => match socks4_connect(&proxy, &t, buf) {
@@ -144,14 +166,11 @@ pub unsafe extern "C" fn ni_handshake_build(
                 0
             }
         },
-        1 => {
-            if proxy.kind == Kind::Socks5 && !proxy.credential.user.is_empty() {
-                socks5_userpass(&proxy, buf)
-            } else {
-                0
-            }
-        }
-        2 => match socks5_connect(&t, buf) {
+        // SOCKS5 after the method reply: credentials (when the server chose
+        // RFC 1929) immediately followed by CONNECT. Written in one call so
+        // the device sends both in one go. The auth reply in between is read
+        // but does not change what follows, so one buffer covers both.
+        1 => match socks5_connect_after_greeting(&proxy, &t, buf) {
             Ok(n) => n,
             Err(o) => {
                 unsafe { *step = step_of(o) };
@@ -298,6 +317,32 @@ fn finish_reply(v: Option<(Step, u16)>, step: *mut u8, code: *mut u8) -> Option<
             Some(false)
         }
     }
+}
+
+/// `Kind` as text for a device log ("socks5", "https").
+#[no_mangle]
+pub extern "C" fn ni_kind_name(kind: u8) -> *const core::ffi::c_char {
+    Kind::from_code(kind).name().as_ptr() as *const core::ffi::c_char
+}
+
+/// `ProxyStatus` as text for a device log ("OK", "CONFIG_ERROR", ...).
+#[no_mangle]
+pub extern "C" fn ni_proxy_status_name(
+    status: u8,
+    len: *mut usize,
+) -> *const core::ffi::c_char {
+    let name = match status {
+        0 => "OK",
+        1 => "UNSUPPORTED",
+        2 => "CONFIG_ERROR",
+        3 => "NOT_TARGET",
+        4 => "BAD_ADDRESS",
+        _ => "UNKNOWN",
+    };
+    if !len.is_null() {
+        unsafe { *len = name.len() };
+    }
+    name.as_ptr() as *const core::ffi::c_char
 }
 
 /// Judge an exit-IP echo reply. Returns the [`Exit`] code; writes the packed

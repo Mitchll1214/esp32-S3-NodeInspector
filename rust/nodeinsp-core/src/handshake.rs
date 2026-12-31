@@ -413,19 +413,47 @@ pub fn parse_socks5_method_reply(buf: &[u8], auth: bool) -> Option<(u8, Step)> {
     Some((method, step))
 }
 
-/// The RFC 1929 sub-negotiation: `0x01 | ulen | user | plen | pass`.
-pub fn socks5_userpass(p: &Proxy, out: &mut [u8]) -> usize {
-    let mut body = Body::new(out);
+/// The RFC 1929 sub-negotiation: `0x01 | ulen | user | plen | pass`. The bytes
+/// are written into `body` so a caller can glue them to a following request
+/// (see [`socks5_connect_after_greeting`]).
+fn put_userpass(p: &Proxy, body: &mut Body<'_>) {
     let u = p.credential.user.as_bytes();
     let pw = p.credential.pass.as_bytes();
     if u.len() > 255 || pw.len() > 255 {
-        return 0;
+        body.poison();
+        return;
     }
     body.put(&[0x01, u.len() as u8]);
     body.put(u);
     body.put(&[pw.len() as u8]);
     body.put(pw);
+}
+
+/// The RFC 1929 sub-negotiation on its own.
+pub fn socks5_userpass(p: &Proxy, out: &mut [u8]) -> usize {
+    let mut body = Body::new(out);
+    put_userpass(p, &mut body);
     body.len
+}
+
+/// Everything the server sees after it chose a method: the RFC 1929 exchange
+/// (when one is needed) immediately followed by CONNECT.
+///
+/// The device writes the whole greeting exchange in one go, so this is what it
+/// actually sends once the greeting is answered. With a credential the bytes
+/// are RFC 1929 credentials *and* CONNECT; the server's auth status is still a
+/// separate reply the device reads before the CONNECT reply, so the order on
+/// the wire stays `greeting → method reply → credentials → auth reply →
+/// CONNECT → CONNECT reply`. Without a credential it is CONNECT alone.
+pub fn socks5_connect_after_greeting(p: &Proxy, target: &Target, out: &mut [u8]) -> Result<usize, Outcome> {
+    let mut body = Body::new(out);
+    if !p.credential.user.is_empty() {
+        put_userpass(p, &mut body);
+    }
+    match put_socks5_connect(target, &mut body) {
+        Some(()) if body.len > 0 => Ok(body.len),
+        _ => Err(Outcome::Unsupported),
+    }
 }
 
 /// RFC 1929 reply: `0x01 | status`; status 0 is success.
@@ -439,8 +467,17 @@ pub fn parse_socks5_userpass_reply(buf: &[u8]) -> Option<Step> {
 /// SOCKS5 CONNECT to the target. A literal address is sent as IPv4/IPv6, a
 /// name as ATYP 3 — never a name for a literal, which some servers reject.
 pub fn socks5_connect(target: &Target, out: &mut [u8]) -> Result<usize, Outcome> {
-    let host = target.host();
     let mut body = Body::new(out);
+    match put_socks5_connect(target, &mut body) {
+        Some(()) => Ok(body.len),
+        None => Err(Outcome::Unsupported),
+    }
+}
+
+/// Append the CONNECT request to `body`. `None` when the target cannot be
+/// expressed in SOCKS5 (a name longer than 255 bytes).
+fn put_socks5_connect(target: &Target, body: &mut Body<'_>) -> Option<()> {
+    let host = target.host();
     body.put(&[SOCKS5_VERSION, SOCKS5_CMD_CONNECT, 0x00]);
     match parse_ip(host) {
         Some(IpAddr::V4(v4)) => {
@@ -453,14 +490,14 @@ pub fn socks5_connect(target: &Target, out: &mut [u8]) -> Result<usize, Outcome>
         }
         None => {
             if host.len() > 255 {
-                return Err(Outcome::Unsupported);
+                return None;
             }
             body.put(&[SOCKS5_ATYP_NAME, host.len() as u8]);
             body.put(host);
         }
     }
     body.put_u16(target.port);
-    Ok(body.len)
+    Some(())
 }
 
 /// The CONNECT reply: `VER REP RSV ATYP [BND.ADDR] [BND.PORT]`.
@@ -616,6 +653,13 @@ impl<'a> Body<'a> {
 
     fn put_u16(&mut self, v: u16) {
         self.put(&v.to_be_bytes());
+    }
+
+    /// Refuse the whole request: a body that cannot be completed must reach
+    /// the caller as `len == 0`, never as a prefix of itself.
+    fn poison(&mut self) {
+        self.len = 0;
+        self.overflow = true;
     }
 
     /// USERID: NUL-terminated, never split.

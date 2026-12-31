@@ -76,19 +76,30 @@ bool ni_proxy_parse(const uint8_t * line, size_t len, uint8_t default_kind, uint
  */
 bool ni_proxy_status_ok(uint8_t status_code);
 
+/* --- ni_proxy_load --- */
+/**
+ * Parse one proxy line into `*out`: the full Proxy, so the device sees
+ * the host and credential it must connect with, not just a hash.
+ *
+ * `*out` is written on success — including for a line that parsed but is
+ * unusable (`out.status` says why, `out.host` stays empty). Returns `false`
+ * only when the text itself could not be read (`NULL` pointer / NULL `out`).
+ */
+bool ni_proxy_load(const uint8_t * line, size_t len, uint8_t default_kind, ni_proxy_t * out);
+
 /* --- ni_handshake_build --- */
 /**
  * Build the bytes that open a tunnel to `target` through `proxy`.
  *
- * Returns the number of bytes written, `NI_STEP_NEED_MORE` (see below) is not
- * used here; every refusal is `0` with `*step` set. A SOCKS5 proxy needs two
- * round trips, so call this once, read the greeting reply, then call again —
- * the caller's state machine owns the sequencing, this module owns the bytes.
+ * Returns the number of bytes written; every refusal is `0` with `*step` set.
+ * The caller's state machine owns the sequencing — this module owns the bytes.
  *
  * `stage`:
- *   0  first bytes (HTTP CONNECT / SOCKS4 / SOCKS5 greeting)
- *   1  SOCKS5 RFC 1929 user/pass (only after the server chose method 2)
- *   2  SOCKS5 CONNECT request (after a successful greeting)
+ *   0  first bytes on the wire (HTTP CONNECT, SOCKS4/4a request, or the
+ *      SOCKS5 greeting — nothing else for HTTP/SOCKS4)
+ *   1  SOCKS5 only, after the method reply: the RFC 1929 credentials (when
+ *      there are any) immediately followed by CONNECT, in one buffer, so the
+ *      device sends a client-auth proxy in two writes instead of three
  */
 size_t ni_handshake_build(ni_proxy_t proxy, const uint8_t * host, size_t host_len, uint16_t port, const uint8_t * path, size_t path_len, uint8_t stage, uint8_t * out_ptr, size_t out_cap, uint8_t * step);
 
@@ -101,6 +112,18 @@ size_t ni_handshake_build(ni_proxy_t proxy, const uint8_t * host, size_t host_le
  * calls again. `true` when the reply is complete and `step` is final.
  */
 bool ni_handshake_judge(uint8_t kind, uint8_t stage, bool auth, const uint8_t * buf, size_t len, bool eof, uint8_t * step, uint8_t * code);
+
+/* --- ni_kind_name --- */
+/**
+ * `Kind` as text for a device log ("socks5", "https").
+ */
+const char * ni_kind_name(uint8_t kind);
+
+/* --- ni_proxy_status_name --- */
+/**
+ * `ProxyStatus` as text for a device log ("OK", "CONFIG_ERROR", ...).
+ */
+const char * ni_proxy_status_name(uint8_t status, size_t * len);
 
 /* --- ni_exit_judge --- */
 /**
