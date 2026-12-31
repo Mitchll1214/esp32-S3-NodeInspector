@@ -5,7 +5,7 @@
  *   body bytes ──► ni_subparse (container: TXT/BASE64/JSON/YAML, streaming)
  *                 └─► ni_node_parse_line (URI → ni_node_t)
  *                     └─► ingest callback (dedup against what we already saw,
- *                          then one ni_known_node_t row)
+ *                          then one ni_proxy_row_t row)
  *
  * Everything here is pure C and allocation-free: the caller owns the body, the
  * line buffer and the sink, so the device layer can put all three in PSRAM and

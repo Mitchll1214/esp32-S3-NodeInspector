@@ -259,7 +259,7 @@ static int build_insert_sql(ni_cloud_rec_kind_t kind, uint16_t max_records,
         return -1;
     }
     char sql[NI_CLOUD_UPLOAD_MAX_BYTES];
-    const bool nodes = kind == NI_CLOUD_REC_NODE;
+    const bool nodes = kind == NI_CLOUD_REC_STATS;
     int o = snprintf(sql, sizeof(sql), "INSERT INTO %s_%s (",
                      c->sqlpub_table, nodes ? "nodes" : "checks");
     if (o <= 0) {
@@ -290,16 +290,16 @@ static int build_insert_sql(ni_cloud_rec_kind_t kind, uint16_t max_records,
             rn = snprintf(row, sizeof(row),
                           "%s('%s','%08x','%s','%s',%u,%u,%u,%u,%u,%u,%u,%u)",
                           n == 0 ? "" : ",", c->device_name,
-                          (unsigned)r->node.fingerprint,
-                          ni_protocol_name((ni_protocol_t)r->node.protocol),
-                          ni_check_state_name((ni_check_state_t)r->node.state),
-                          (unsigned)r->node.latency_ms,
-                          (unsigned)r->node.success_count,
-                          (unsigned)r->node.fail_count,
-                          (unsigned)r->node.source_id,
-                          (unsigned)r->node.first_seen,
-                          (unsigned)r->node.last_seen,
-                          (unsigned)r->node.last_check,
+                          (unsigned)r->stats.fingerprint,
+                          ni_protocol_name((ni_protocol_t)r->stats.kind),
+                          ni_check_state_name((ni_check_state_t)r->stats.state),
+                          (unsigned)r->stats.latency_ms,
+                          (unsigned)r->stats.success_count,
+                          (unsigned)r->stats.fail_count,
+                          (unsigned)r->stats.source_id,
+                          (unsigned)r->stats.first_seen,
+                          (unsigned)r->stats.last_seen,
+                          (unsigned)r->stats.last_check,
                           (unsigned)now_s());
         } else {
             rn = snprintf(row, sizeof(row),
@@ -361,7 +361,7 @@ static int build_insert_sql(ni_cloud_rec_kind_t kind, uint16_t max_records,
 static bool send_batch(ni_cloud_rec_kind_t kind, uint32_t now)
 {
     const ni_cfg_t *c = ni_cfg_get();
-    const char *name = kind == NI_CLOUD_REC_NODE ? "nodes" : "checks";
+    const char *name = kind == NI_CLOUD_REC_STATS ? "nodes" : "checks";
     const uint16_t threshold = c != NULL ? c->batch_upload_size : 20u;
     const uint32_t gap = c != NULL ? c->upload_min_interval_s : 0u;
 
@@ -439,7 +439,7 @@ static bool send_batch(ni_cloud_rec_kind_t kind, uint32_t now)
  * interval gate stops the loop on its own (and a deferral stops it too). */
 static void flush_queues(uint32_t now)
 {
-    (void)send_batch(NI_CLOUD_REC_NODE, now);
+    (void)send_batch(NI_CLOUD_REC_STATS, now);
     (void)send_batch(NI_CLOUD_REC_CHECK, now);
 }
 
@@ -600,7 +600,7 @@ void ni_cloud_stats(ni_cloud_stats_t *out)
     out->sent_records = s_cloud.sent_records;
     out->failed = s_cloud.failed;
     out->queued = ni_cloud_queue_len(&s_cloud.q);
-    out->pending_nodes = ni_cloud_queue_has(&s_cloud.q, NI_CLOUD_REC_NODE) ? 1 : 0;
+    out->pending_nodes = ni_cloud_queue_has(&s_cloud.q, NI_CLOUD_REC_STATS) ? 1 : 0;
     out->last_sync = s_cloud.last_sync;
     out->next_due = s_cloud.q.next_due;
     out->streak = s_cloud.q.streak;
@@ -625,12 +625,12 @@ void ni_cloud_report_check(const ni_check_record_t *rec)
     }
 }
 
-void ni_cloud_report_node(const ni_known_node_t *known)
+void ni_cloud_report_proxy(const ni_proxy_row_t *known)
 {
     if (known == NULL) {
         return;
     }
-    ni_cloud_queue_node(&s_cloud.q, known, now_s());
+    ni_cloud_queue_stats(&s_cloud.q, known, now_s());
 }
 
 void ni_cloud_note_stale(uint32_t fingerprint, uint32_t before)

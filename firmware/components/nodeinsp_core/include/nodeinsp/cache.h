@@ -183,7 +183,7 @@ bool ni_cache_header_ok(const char *line, size_t len, const char *tag);
 int ni_source_encode(const ni_source_t *s, char *out, size_t cap);
 bool ni_source_decode(const char *line, size_t len, ni_source_t *out);
 
-/* --- nodes.dat: one ni_known_node_t line --- */
+/* --- nodes.dat: one ni_proxy_row_t line --- */
 
 /* Check status (PRD §6.3). Values are persisted and reported in JSON, so they
  * are stable. UNSUPPORTED is deliberately *not* a kind of INVALID: a mode the
@@ -227,9 +227,6 @@ typedef struct {
     uint16_t source_id;
     uint32_t config_crc;       /* crc32 of the line text, for change detection */
 } ni_proxy_row_t;
-
-/* Convenience alias: the row used to be called a "known node". */
-typedef ni_proxy_row_t ni_known_node_t;
 
 /* Encode/decode the statistic record. The proxy's identity and config live in
  * seen.dat as the raw line, so it is not duplicated here. */

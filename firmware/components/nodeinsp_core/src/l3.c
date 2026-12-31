@@ -47,6 +47,43 @@ bool ni_l3_default_target(ni_l3_target_t *out)
     return true;
 }
 
+bool ni_l3_target_from(const char *host, const char *path, ni_l3_target_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    /* No host: the operator has not overridden anything, so the built-in
+     * target stands (never an empty Host header). */
+    if (host == NULL || host[0] == '\0') {
+        return ni_l3_default_target(out);
+    }
+    if (path == NULL || path[0] == '\0') {
+        path = NI_L3_DEFAULT_PATH;
+    }
+    const size_t hlen = strlen(host);
+    const size_t plen = strlen(path);
+    /* Refuse anything that would not fit or would inject a header: a Host or
+     * request line containing CR/LF/space is never a legitimate target. */
+    if (hlen >= sizeof(out->host) || plen >= sizeof(out->path) || path[0] != '/') {
+        return false;
+    }
+    for (const char *p = host; *p; p++) {
+        if ((unsigned char)*p <= 0x20 || *p == 0x7F) {
+            return false;
+        }
+    }
+    for (const char *p = path; *p; p++) {
+        if ((unsigned char)*p <= 0x20 || *p == 0x7F) {
+            return false;
+        }
+    }
+    memset(out, 0, sizeof(*out));
+    memcpy(out->host, host, hlen);
+    memcpy(out->path, path, plen);
+    out->proof = NI_L3_PROOF_NO_CONTENT;
+    return true;
+}
+
 size_t ni_l3_build_request_for(const ni_l3_target_t *target, const char *req_id,
                                uint8_t *out, size_t cap)
 {

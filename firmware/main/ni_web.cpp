@@ -405,7 +405,8 @@ static esp_err_t api_config_get(httpd_req_t *req)
              "\"wifi_ssid\":\"%s\",\"wifi_pass_set\":%s,\"admin_pass_set\":%s,"
              "\"batch_size\":%u,\"check_concurrency\":%u,\"check_timeout_ms\":%u,"
              "\"retest_interval_min\":%u,\"batch_upload_size\":%u,\"max_retry\":%u,"
-             "\"retest_on_fail\":%s,\"cloud_enabled\":%s,"
+             "\"retest_on_fail\":%s,\"probe_host\":\"%s\",\"probe_path\":\"%s\","
+             "\"cloud_enabled\":%s,"
              "\"sqlpub_key_set\":%s,\"sqlpub_db\":\"%s\","
              "\"sqlpub_table\":\"%s\",\"sync_interval_s\":%lu,"
              "\"upload_min_interval_s\":%lu,\"cloud_heartbeat_enabled\":%s}}",
@@ -414,6 +415,7 @@ static esp_err_t api_config_get(httpd_req_t *req)
              (unsigned)c->check_concurrency, (unsigned)c->check_timeout_ms,
              (unsigned)c->retest_interval_min, (unsigned)c->batch_upload_size,
              (unsigned)c->max_retry, c->retest_on_fail ? "true" : "false",
+             c->probe_host, c->probe_path,
              c->cloud_enabled ? "true" : "false",
              c->sqlpub_key[0] ? "true" : "false", c->sqlpub_db, c->sqlpub_table,
              (unsigned long)c->sync_interval_s,
@@ -476,6 +478,10 @@ static esp_err_t api_config_post(httpd_req_t *req)
                &overflow);
     copy_field(next.sqlpub_db, sizeof(next.sqlpub_db), root, "sqlpub_db", &overflow);
     copy_field(next.sqlpub_table, sizeof(next.sqlpub_table), root, "sqlpub_table",
+               &overflow);
+    copy_field(next.probe_host, sizeof(next.probe_host), root, "probe_host",
+               &overflow);
+    copy_field(next.probe_path, sizeof(next.probe_path), root, "probe_path",
                &overflow);
     if (overflow) {
         free(bufp);
@@ -764,9 +770,9 @@ static esp_err_t api_sources_local_del(httpd_req_t *req)
 
 /* POST /api/sources/local/ingest: feed every stored paste through the
  * collector again. A local source has no fetch path (the scheduler never picks
- * it), so this is the only way a saved paste reaches the node table after the
+ * it), so this is the only way a saved paste reaches the proxy table after the
  * operator clears the table or changes the parser. It is refused while the
- * device is armed, like every other table edit, because it writes node rows
+ * device is armed, like every other table edit, because it writes proxy rows
  * that the running job is counting. */
 static esp_err_t api_sources_local_ingest(httpd_req_t *req)
 {
@@ -837,7 +843,7 @@ static esp_err_t api_collect(httpd_req_t *req)
 /* ------------------------------------------------------------------------- */
 
 /* Longest URIs /api/nodes returns per row. Longer rows are truncated and
- * flagged, never dropped: the UI can still show the node. */
+ * flagged, never dropped: the UI can still show the proxy. */
 #define NI_WEB_NODE_URI_MAX 512
 #define NI_WEB_NODES_BODY_MAX (16 * 1024)
 /* Body of /api/nodes POST (delete / recheck requests). */
@@ -845,12 +851,12 @@ static esp_err_t api_collect(httpd_req_t *req)
 
 /* Large response buffers for /api/sources and /api/nodes, plus the row scratch
  * behind them: everything is written and drained within one request. Both are
- * 16 KB and 4096 x sizeof(ni_known_node_t) (~112 KB), which internal DRAM on the
+ * 16 KB and 4096 x sizeof(ni_proxy_row_t) (~112 KB), which internal DRAM on the
  * S3 cannot spare next to the TLS and Wi-Fi stacks, so they go to .ext_ram_bss
  * via EXT_RAM_BSS_ATTR (expands to nothing without PSRAM: still links in DRAM). */
 static EXT_RAM_BSS_ATTR char s_nodes_json[NI_WEB_NODES_BODY_MAX];
 static char s_nodes_req[NI_NODES_REQ_MAX + 1];
-static EXT_RAM_BSS_ATTR ni_known_node_t s_nodes_rows[NI_CHECKER_QUEUE_MAX];
+static EXT_RAM_BSS_ATTR ni_proxy_row_t s_nodes_rows[NI_CHECKER_QUEUE_MAX];
 
 /* Rows are rendered in insertion order; `offset`/`limit` bound the work so a
  * full 4096-row table cannot exceed the server's send timeout in one call. */
@@ -902,7 +908,7 @@ static esp_err_t api_nodes_get(httpd_req_t *req)
                              "\"limit\":%d,\"nodes\":[",
                              total, offset, limit);
     for (int i = offset; i < end && used + 1 < sizeof(s_nodes_json); i++) {
-        const ni_known_node_t *k = &s_nodes_rows[i];
+        const ni_proxy_row_t *k = &s_nodes_rows[i];
         char uri[NI_WEB_NODE_URI_MAX + 1];
         size_t uri_len = 0;
         const bool has_uri =
@@ -931,7 +937,7 @@ static esp_err_t api_nodes_get(httpd_req_t *req)
             "\"first_seen\":%u,\"last_seen\":%u,\"last_check\":%u,"
             "\"has_uri\":%s,\"uri\":\"%s\"}",
             emitted ? "," : "", (unsigned)k->fingerprint,
-            ni_protocol_name((ni_protocol_t)k->protocol),
+            ni_protocol_name((ni_protocol_t)k->kind),
             ni_check_state_name((ni_check_state_t)k->state),
             (unsigned)k->latency_ms, (unsigned)k->success_count,
             (unsigned)k->fail_count, (unsigned)k->source_id,
@@ -1378,11 +1384,11 @@ static const char NI_INDEX_HTML[] =
     "vWifi></div></div><div class=card><div class=kv id=ovKv></div></div><div class=card><h3 style='m"
     "argin:0 0 8px'>检测</h3><div class=kv id=ckKv></div><div class=row style='margin-top:12px'><bu"
     "tton class=act id=btnRunAll>全部重新检测</button><button class=act id=btnRefNodes>刷新"
-    "节点</button><span class=dim id=ckStatus></span></div></div><div class=card><div class=row><h3 "
+    "代理</button><span class=dim id=ckStatus></span></div></div><div class=card><div class=row><h3 "
     "style='margin:0'>状态变化</h3><span class=grow></span><button class=act mini id=btnClrLog>"
     "清空</button></div><div class=log id=ovLog></div></div></section><section id=p-nd class=h"
-    "ide><div class=card><div class=row><div class=grow><label>筛选（服务器 / 指纹）</label><inpu"
-    "t id=ndFilter placeholder='例如 1.2.3.4 或 1a2b3c4d'></div><div><label>协议</label><selec"
+    "ide><div class=card><div class=row><div class=grow><label>筛选（代理地址 / 出口 IP）</label><inpu"
+    "t id=ndFilter placeholder='例如 1.2.3.4:8080 或 1a2b3c4d'></div><div><label>协议</label><selec"
     "t id=ndProto><option value=''>全部</option><option value=vless>vless</option><option v"
     "alue=vmess>vmess</option><option value=trojan>trojan</option><option value=ss>ss</option>"
     "<option value=hysteria2>hysteria2</option><option value=socks>socks</option><option value"
@@ -1396,7 +1402,7 @@ static const char NI_INDEX_HTML[] =
     "elect></div></div><div class=row style='margin-top:10px'><span class=dim id=ndInfo></span><spa"
     "n class=grow></span><button class=act id=btnCopyNd>复制结果</button><button class=act id=n"
     "dPrev>上一页</button><button class=act id=ndNext>下一页</button></div></div><"
-    "div class=card><table><thead><tr><th>服务器</th><th>协议</th><th>状态</th><th>延迟</th>"
+    "div class=card><table><thead><tr><th>代理地址</th><th>协议</th><th>状态</th><th>延迟</th>"
     "<th>成败</th><th style='cursor:pointer;white-space:nowrap' id=thLastCheck title='点击按最后检测"
     "时间排序'>最后检测 <span class=dim id=ndSortMark></span></th><th></th></tr></thead><tbody i"
     "d=ndBody></tbody></table></div>"
@@ -1424,10 +1430,13 @@ static const char NI_INDEX_HTML[] =
     "id=cfPass type=password></div></div><div class=dim style='margin-top:10px'>热点名固定为 NodeIn"
     "spector-XXXX，后四位由设备名推导，改名保存后立即生效。</div></div><div class=card><h3>检测配置</h3><div class=gri"
     "d2><div><label>批量大小 50-500</label><input id=cfBatch type=number min=50 max=500></div><di"
-    "v><label>并发 1-2</label><input id=cfConc type=number min=1 max=2></div><div><label>单节点超时 "
+    "v><label>并发 1-2</label><input id=cfConc type=number min=1 max=2></div><div><label>单个代理超时 "
     "ms</label><input id=cfTo type=number></div><div><label>复检间隔 分钟</label><input id=cfRet ty"
     "pe=number></div><div><label>上传条数阈值 1-100</label><input id=cfUp type=number></div><div><l"
-    "abel>最大重试 0-5</label><input id=cfRetry type=number min=0 max=5></div></div></div><div cl"
+    "abel>最大重试 0-5</label><input id=cfRetry type=number min=0 max=5></div><di"
+    "v><label>检测目标 Host（留空=内置 204）</label><input id=cfProbeHost maxlength=80 placeholder='www"
+    ".gstatic.com'></div><div><label>检测目标 路径</label><input id=cfProbePath maxlength=64 placeholder="
+    "'/generate_204'></div></div></div><div cl"
     "ass=card><h3>同步配置 <span class=help id=cfHelpBtn title='帮助：获取方式与建表语句'>?</span></h3><div c"
     "lass=grid2><div><label>云 写入地址</label><select id=cfCloud><option value=0>关闭</option><opti"
     "on value=1>SQLPUB</option></select></div><div><label>API Key（留空=不改）</label><input id=cfK"
@@ -1448,7 +1457,7 @@ static const char NI_INDEX_HTML[] =
     "\n"
     "  device      VARCHAR(32)      NOT NULL COMMENT '设备名（基础配置里的设备名）',"
     "\n"
-    "  fingerprint CHAR(8)          NOT NULL COMMENT '节点指纹，8 位十六进制',"
+    "  fingerprint CHAR(8)          NOT NULL COMMENT '代理指纹，8 位十六进制（出口地址 crc32）',"
     "\n"
     "  protocol    VARCHAR(16)      NOT NULL COMMENT '协议：vmess/vless/trojan/ss/hysteria2/"
     "tuic 等',"
@@ -1480,7 +1489,7 @@ static const char NI_INDEX_HTML[] =
     "\n"
     "  KEY idx_fp_time (fingerprint, checked_at)"
     "\n"
-    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='节点检测流水，追"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='代理出口检测流水，追"
     "加写';"
     "\n"
     "\n"
@@ -1488,7 +1497,7 @@ static const char NI_INDEX_HTML[] =
     "\n"
     "  device        VARCHAR(32)  NOT NULL COMMENT '设备名',"
     "\n"
-    "  fingerprint   CHAR(8)      NOT NULL COMMENT '节点指纹，8 位十六进制',"
+    "  fingerprint   CHAR(8)      NOT NULL COMMENT '代理指纹，8 位十六进制（出口地址 crc32）',"
     "\n"
     "  protocol      VARCHAR(16)  NOT NULL COMMENT '协议',"
     "\n"
@@ -1514,7 +1523,7 @@ static const char NI_INDEX_HTML[] =
     "\n"
     "  KEY idx_device_state (device, state)"
     "\n"
-    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='节点最新状态，按"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='代理最新出口状态，按"
     "指纹覆盖';"
     "\n"
     "\n"
@@ -1536,9 +1545,9 @@ static const char NI_INDEX_HTML[] =
     "\n"
     "  heap_kb     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '当前空闲堆（KB）',"
     "\n"
-    "  nodes_total INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地节点总数',"
+    "  nodes_total INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地代理条目总数',"
     "\n"
-    "  nodes_valid INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地有效节点数',"
+    "  nodes_valid INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地出口有效条目数',"
     "\n"
     "  queue       INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '尚未上传的记录条数',"
     "\n"
@@ -1567,7 +1576,7 @@ static const char NI_INDEX_HTML[] =
     "'域名解析失败',tls_handshake:'TLS 握手失败',tls_verify:'证书校验失败',tls_config"
     ":'TLS 配置错误',oom:'内存不足',config:'配置错误','ws upgrade':'WebSocket 握手失"
     "败','device offline':'设备离线',mode:'该协议模式不支持',unsupported:'不支持','no"
-    " node':'没有节点配置'};var WS={off:'未开启',connecting:'连接中',connected:'已连接"
+    " proxy':'没有代理配置'};var WS={off:'未开启',connecting:'连接中',connected:'已连接"
     "',ap:'仅热点'};var SSTM={BOOT:'启动',IDLE:'空闲',READY:'就绪',RUNNING:'运行中',PAUSI"
     "NG:'暂停中',RUN:'运行',STOPPED:'已停止',SYNCING:'同步中',ERROR:'错误'};var REACH={n"
     "one:'未建立连接',dns:'已解析域名',tcp:'已建立连接',tls:'TLS 已握手',auth:'已"
@@ -1595,7 +1604,7 @@ static const char NI_INDEX_HTML[] =
     "var m=Math.floor(s/60);if(m<60)return m+' 分 '+(s%60)+' 秒';"
     "var h=Math.floor(m/60);if(h<24)return h+' 小时 '+(m%60)+' 分';"
     "return Math.floor(h/24)+' 天 '+(h%24)+' 小时'}"
-    "var TABS=[['ov','概览'],['nd','节点'],['hi',"
+    "var TABS=[['ov','概览'],['nd','代理'],['hi',"
     "'检测历史'],['sr','数据源'],['cf','配置']];function renderNav(){var n=$('#nav');n.inner"
     "HTML='';TABS.forEach(function(t){var b=el('button',t[0]===tab?'on':'',t[1]);b.type='button';b.se"
     "tAttribute('aria-current',t[0]===tab?'page':'false');b.onclick=function(){tab=t[0];renderNav();T"
@@ -1636,7 +1645,7 @@ static const char NI_INDEX_HTML[] =
     "function loadNodes(){var q='/api/nodes?offset='+ndOff+'&limit='+NDN;return api(q).then(function(j){ndTotal=j.total;"
     "var rows=ndFilterRows(j.nodes),tb=$('#ndBody');"
     "$('#ndSortMark').textContent=ndSort==='desc'?'▼':(ndSort==='asc'?'▲':'');"
-    "$('#ndInfo').textContent='共 '+j.total+' 个节点，本页 '+(j.nodes.length?ndOff+1:0)+'-'"
+    "$('#ndInfo').textContent='共 '+j.total+' 个代理，本页 '+(j.nodes.length?ndOff+1:0)+'-'"
     "+(ndOff+j.nodes.length)+(rows.length!==j.nodes.length?'，筛选出 '+rows.length+' 个':'')"
     ";tb.innerHTML='';rows.forEach(function(n){var tr=el('tr','','<td><code>'+esc(ndHost(n))+"
     "'</code><br><span class=dim>'+n.fp+'</span></td>'+'<td>'+esc(n.proto)+'</td><td>'+pill(n.state)+"
@@ -1644,15 +1653,15 @@ static const char NI_INDEX_HTML[] =
     "td>'+tsAgo(n.last_check)+'</td>');var td=el('td','');var b1=el('button','act','重检');b1.onclick"
     "=function(){api('/api/nodes',{method:'POST',body:{action:'recheck',fp:n.fp}}).then(function(){to"
     "ast('已排队 '+n.fp,'ok')}).catch(function(e){toast(e.message,'bad')})};var b2=el('button','ac"
-    "t danger','删除');b2.style.marginLeft='6px';b2.onclick=function(){if(!confirm('删除节点 '+"
+    "t danger','删除');b2.style.marginLeft='6px';b2.onclick=function(){if(!confirm('删除代理 '+"
     "n.fp+' ?'))return;api('/api/nodes',{method:'POST',body:{action:'delete',fp:n.fp}}).then(function"
     "(){toast('已删除','ok');loadNodes()}).catch(function(e){toast(e.message,'bad')})};td.appendCh"
     "ild(b1);td.appendChild(b2);tr.appendChild(td);tb.appendChild(tr)});$('#ndPrev').disabled=ndOff<="
     "0;$('#ndNext').disabled=ndOff+NDN>=j.total;if(!rows.length)tb.innerHTML='<tr><td colspan=7 class"
-    "=dim>没有匹配的节点</td></tr>'}).catch(function(e){toast('节点读取失败: '+e.message"
+    "=dim>没有匹配的代理</td></tr>'}).catch(function(e){toast('代理读取失败: '+e.message"
     ",'bad')})}"
     "/* 一键复制当前查询结果：按与表格相同的筛选/排序拉全部页，导出为每行一个 URI 的"
-    " * 清单（无 URI 的行退化为协议+指纹），方便直接粘进客户端。 */"
+    " * 清单（无 URI 的行退化为协议+出口 IP），方便直接粘进客户端。 */"
     "function ndFetchAll(){var out=[],off=0,step=128;"
     "function page(){return api('/api/nodes?offset='+off+'&limit='+step).then(function(j){"
     "var ns=j.nodes||[];out=out.concat(ns);off+=step;"
@@ -1667,9 +1676,9 @@ static const char NI_INDEX_HTML[] =
     "done?ok():bad(new Error('浏览器不允许复制，请手动选择'))})}"
     "function copyNodes(){var btn=$('#btnCopyNd');btn.disabled=true;"
     "return ndFetchAll().then(function(all){var rows=ndFilterRows(all);"
-    "if(!rows.length)throw new Error('当前筛选没有节点');"
+    "if(!rows.length)throw new Error('当前筛选没有代理');"
     "return copyText(rows.map(ndLine).join('\\n')).then(function(){"
-    "toast('已复制 '+rows.length+' 个节点','ok')})"
+    "toast('已复制 '+rows.length+' 个代理','ok')})"
     "}).catch(function(e){toast('复制失败: '+e.message,'bad')})"
     ".then(function(){btn.disabled=false})}"
     "function loadHistory(){return api('/api/checks').then(function(j){var tb=$('#hiBody');"
@@ -1709,7 +1718,7 @@ static const char NI_INDEX_HTML[] =
     "s||300)+' 秒拉取'));"
     "if(!local&&s.url)lo.appendChild(el('div','srcUrl','<code>'+esc(s.url)+'</code>'));"
     "var meta=[probeVerdict(s)];"
-    "if(s.nodes_last)meta.push('<span class=dim>'+s.nodes_last+' 节点</span>');"
+    "if(s.nodes_last)meta.push('<span class=dim>'+s.nodes_last+' 个代理</span>');"
     "if(s.probe_at)meta.push('<span class=dim>'+ago(s.probe_at)+'</span>');"
     "if(s.error)meta.push('<span class=dim>'+esc(s.error)+'</span>');"
     "lo.appendChild(el('div','srcMeta',meta.join(' ')));card.appendChild(lo);"
@@ -1737,10 +1746,10 @@ static const char NI_INDEX_HTML[] =
     "if(local){var pw=el('div','srcPasteRow');pw.appendChild(srcPaste(s,srcLocked));card.appendChild(pw)}"
     "return [card]}"
     "function srcPaste(s,locked){var w=el('div','');w.style.marginTop='10px';"
-    "w.appendChild(el('label','','粘贴节点列表（每行一个，或 vless:// / ss:// 订阅原"
+    "w.appendChild(el('label','','粘贴代理列表（每行一个，或 vless:// / ss:// 订阅原"
     "文）'));"
     "var ta=document.createElement('textarea');ta.rows=5;ta.style.width='100%';"
-    "ta.style.fontFamily='ui-monospace,Menlo,Consolas,monospace';ta.placeholder='vless://...#节点1'"
+    "ta.style.fontFamily='ui-monospace,Menlo,Consolas,monospace';ta.placeholder='vless://...#代理1'"
     ";"
     "ta.disabled=locked||!s.source_id;if(!s.source_id)ta.placeholder='先保存，再粘贴';w.append"
     "Child(ta);"
@@ -1834,7 +1843,8 @@ static const char NI_INDEX_HTML[] =
     "function loadConfig(){return api('/api/config').then(function(j){var c=j.config;$('#cfName').val"
     "ue=c.device_name||'';$('#cfSsid').value=c.wifi_ssid||'';$('#cfBatch').value=c.batch_size;$('#cfC"
     "onc').value=c.check_concurrency;$('#cfTo').value=c.check_timeout_ms;$('#cfRet').value=c.retest_i"
-    "nterval_min;$('#cfUp').value=c.batch_upload_size;$('#cfRetry').value=c.max_retry;$('#cfCloud').val"
+    "nterval_min;$('#cfUp').value=c.batch_upload_size;$('#cfRetry').value=c.max_retry;"
+    "$('#cfProbeHost').value=c.probe_host||'';$('#cfProbePath').value=c.probe_path||'';$('#cfCloud').val"
     "ue=c.cloud_enabled?'1':'0';$('#cfDb').value=c.sqlpub_db||'';$('#cfTable').value=c.sqlpub_table||'';$('#cfSync').value=c.sync_interval_s;$('#cfGap').value=c.upload_min_in"
     "terval_s;$('#cfHb').value=c.cloud_heartbeat_enabled?'1':'0';$('#cfMsg').textContent='Wi-Fi '+(c."
     "wifi_pass_set?'已设置':'未设置')})}function wifiHint(w,target){if(!w||typeof w!=='object')"
@@ -1852,7 +1862,8 @@ static const char NI_INDEX_HTML[] =
     "');return}var ssid=$('#cfSsid').value;var pass=$('#cfWifi').value;var b={device_name:$('#cfName'"
     ").value,wifi_ssid:ssid,batch_size:+$('#cfBatch').value,check_concurrency:+$('#cfConc').value,che"
     "ck_timeout_ms:+$('#cfTo').value,retest_interval_min:+$('#cfRet').value,batch_upload_size:+$('#cf"
-    "Up').value,max_retry:+$('#cfRetry').value,cloud_enabled:$('#cfCloud').value==='1',sqlpub_db:$('#cfDb').value.trim(),sqlpub_table:$('#cfTable').value.trim(),sync_interval_s:+$("
+    "Up').value,max_retry:+$('#cfRetry').value,probe_host:$('#cfProbeHost').value.trim(),probe_p"
+    "ath:$('#cfProbePath').value.trim(),cloud_enabled:$('#cfCloud').value==='1',sqlpub_db:$('#cfDb').value.trim(),sqlpub_table:$('#cfTable').value.trim(),sync_interval_s:+$("
     "'#cfSync').value,upload_min_interval_s:+$('#cfGap').value,cloud_heartbeat_enabled:$('#cfHb').val"
     "ue==='1'};if($('#cfKey').value)b.sqlpub_key=$('#cfKey').value;if(pass)b.wifi_pass=pass;if($('#cfP"
     "ass').value)b.admin_pass=$('#cfPass').value;/* A password containing surrounding spaces is almos"

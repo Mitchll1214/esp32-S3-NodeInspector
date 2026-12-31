@@ -92,6 +92,14 @@ typedef struct {
  * (a build-time bug, asserted in tests). */
 bool ni_l3_default_target(ni_l3_target_t *out);
 
+/* Fill `out` from an operator-configured host/path. NULL or empty `host`
+ * means "no override": the built-in target is used. An empty `path` keeps
+ * NI_L3_DEFAULT_PATH. Returns false when the pair cannot be a valid request
+ * (too long, path not starting with '/', or a character that would inject a
+ * header), so the caller can fall back to the built-in target instead of
+ * sending a malformed probe. */
+bool ni_l3_target_from(const char *host, const char *path, ni_l3_target_t *out);
+
 /* Fill `out` with the L3 test request for `target` (NULL: the default one):
  * GET the probe path with Connection: close and a bounded read. Returns the
  * length, or 0 when the buffer is too small. `req_id` is sent as

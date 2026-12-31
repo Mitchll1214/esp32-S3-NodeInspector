@@ -138,7 +138,7 @@ Accept: application/json
 | `v` | int | 协议版本，恒为 `2`。以后不兼容变更会变成 3，你可以直接拒绝 |
 | `device` | string | 设备名，即 `devices.name` |
 | `seq` | int | **单次请求**的序号，1 起单调递增，和 `records[].seq` 不是一回事 |
-| `kind` | string | `checks`（检测记录）或 `nodes`（节点最新状态）。**一次请求只有一个 kind** |
+| `kind` | string | `checks`（检测记录）或 `nodes`（代理最新出口状态）。**一次请求只有一个 kind** |
 | `count` | int | `records` 的长度，方便你先校验再解析 |
 | `records` | array | 本批**要保存**的数据，1..100 条 |
 | `delete` | array | 本批**要删除**的旧记录，可以缺省或为空数组 |
@@ -149,14 +149,14 @@ Accept: application/json
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `fingerprint` | string | 8 位十六进制（节点 URI 的 crc32） |
-| `before` | int | unix 秒。**删除该节点 `checked_at < before` 的旧记录** |
+| `fingerprint` | string | 8 位十六进制（代理条目指纹，出口地址 + 协议参数的 crc32） |
+| `before` | int | unix 秒。**删除该代理 `checked_at < before` 的旧记录** |
 
 处理方式建议（顺序很重要）：**先执行 `delete`，再 upsert `records`**。
 这样即使同一条记录同时出现在两边，也是新的留下。
 
-`delete` 只对 `checks`（历史表）生效；`nodes` 是「每节点一行」的最新状态表，永远用更新覆盖，
-不需要删除通知——设备删掉的节点会通过 `records` 里的 `state:"invalid"` 或你侧的超时任务清理。
+`delete` 只对 `checks`（历史表）生效；`nodes` 是「每代理一行」的最新状态表，永远用更新覆盖，
+不需要删除通知——设备删掉的代理会通过 `records` 里的 `state:"invalid"` 或你侧的超时任务清理。
 
 ### `records[]` 字段
 
@@ -165,7 +165,7 @@ Accept: application/json
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `seq` | int | 设备侧记录序号，**(device, seq) 主键**，重放幂等 |
-| `fingerprint` | string | 8 位十六进制，节点 URI 的 crc32；**设备从不上传 URI 或凭据** |
+| `fingerprint` | string | 8 位十六进制，代理指纹；**设备从不上传代理地址或凭据** |
 | `protocol` | string | `vless` / `trojan` / `vmess` / `hysteria2` |
 | `state` | string | 见下方取值表 |
 | `latency_ms` | int | 本次耗时，0 = 未知 |
@@ -180,7 +180,7 @@ Accept: application/json
 `pending, checking, valid, retest, invalid, unsupported, config_error, network_error,
 auth_failed, timeout, tls_error, remote_error`
 
-**`kind == "nodes"`（该节点最新状态，一个指纹一行）**
+**`kind == "nodes"`（该代理最新出口状态，一个指纹一行）**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -195,7 +195,7 @@ auth_failed, timeout, tls_error, remote_error`
 | `first_seen` | int | unix 秒 |
 | `last_seen` | int | unix 秒 |
 | `last_check` | int | unix 秒 |
-| `config_crc` | string | 配置指纹（8 位十六进制），用于判断节点配置是否变过 |
+| `config_crc` | string | 配置指纹（8 位十六进制），用于判断代理配置是否变过 |
 | `checked_at` | int | 等价于 `last_check`，方便统一排序 |
 
 ### 响应
@@ -239,7 +239,7 @@ auth_failed, timeout, tls_error, remote_error`
 }
 ```
 
-不含任何密钥（无令牌、无 Wi-Fi 密码、无节点 URI）。
+不含任何密钥（无令牌、无 Wi-Fi 密码、无代理地址或凭据）。
 
 ---
 
@@ -375,13 +375,13 @@ export default {
 | v1 | v2 |
 | --- | --- |
 | `api_base_url` + 固定路径 `/api/v1/device/{nodes,checks,config,heartbeat}` | `api_upload_url` 自定义 |
-| 节点与检测分开两个 POST | 一个写入地址，`kind` 区分；**一次只发一种 kind** |
+| 代理状态与检测分开两个 POST | 一个写入地址，`kind` 区分；**一次只发一种 kind** |
 | 达阈值必发 | 阈值 + 最小间隔双闸门（`upload_min_interval_s`） |
 | 2xx 即成功 | 2xx **且** `ok:true` 才算成功，失败批次一律保留 |
 | 无删除通道 | `delete[]` 通知云端清掉被淘汰的历史 |
 | 上传请求体 `{"device","kind","nodes"/"checks"}` | 改为 `{"v","device","seq","kind","count","records","delete"}` |
 | 心跳与数据一起/独立 POST `/heartbeat` | 心跳默认**关闭**；开启后向写入地址单独 POST（占额度） |
-| 可拉取云端配置下发参数 | **不再拉取**：���数只在设备 Web 后台配置；`max_retry` 次连续失败即删除本地节点 |
+| 可拉取云端配置下发参数 | **不再拉取**：���数只在设备 Web 后台配置；`max_retry` 次连续失败即删除本地代理条目 |
 
 旧的 `api_base_url` 字段保留兼容：填了它而 `api_upload_url` 为空时，设备自动拼出
 `<base>/api/v1/device/upload`（写入）。

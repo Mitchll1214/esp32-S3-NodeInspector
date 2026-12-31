@@ -225,7 +225,7 @@ bool ni_check_state_terminal(uint8_t state)
     return state == NI_CHECK_UNSUPPORTED || state == NI_CHECK_CONFIG_ERROR;
 }
 
-void ni_check_apply(ni_known_node_t *known, ni_result_t r, uint32_t now,
+void ni_check_apply(ni_proxy_row_t *known, ni_result_t r, uint32_t now,
                     uint32_t latency_ms)
 {
     if (known == NULL) {

@@ -1,13 +1,13 @@
 # ESP32-S3 Node Inspector
 
-把代理节点体检这件事，交给一个常年插在桌上、用浏览器管理的小盒子。
+把代理出口体检这件事，交给一个常年插在桌上、用浏览器管理的小盒子。
 
-设备连上 Wi-Fi 后，从你配置的数据源（在线订阅 URL，或直接粘贴的节点列表）采集公开节点，
+设备连上 Wi-Fi 后，从你配置的数据源（在线订阅 URL，或直接粘贴的代理列表）采集公开代理条目，
 解析并按协议分类，在**真实连接**层面做分层检测——DNS → TCP → TLS/协议认证 → **经该代理真的
 发出一次请求并校验响应**——把结论和失败原因写进板载 8 MB LittleFS，通过设备自带的 Web 后台
 查看和管理，可选同步到你自己的云端 API。
 
-> 一句话：**一个自己会定期体检代理节点、结论留在本地、管理入口就在设备上的固件。**
+> 一句话：**一个自己会定期体检代理出口、结论留在本地、管理入口就在设备上的固件。**
 
 ---
 
@@ -40,30 +40,30 @@
 
 | | |
 | --- | --- |
-| **是** | 运行在 ESP32-S3 上的节点采集 + 检测固件，含板载 Web 后台、本地持久化、可选云端同步 |
+| **是** | 运行在 ESP32-S3 上的代理采集 + 出口检测固件，含板载 Web 后台、本地持久化、可选云端同步 |
 | **是** | 一个可以被证明的判定系统：核心逻辑零 ESP-IDF 依赖，判定规则在 PC 上逐条断言 |
 | **不是** | 代理软件。它不转发流量、不做分流、不提供可导出的订阅 |
 | **不是** | 云端图形后台。云端只保留 API 契约 + 建表 SQL + 一个 Workers/D1 参考实现 |
-| **不是** | 通用测速工具。它关心的是「这个节点现在能不能真的用」，不是带宽跑分 |
+| **不是** | 通用测速工具。它关心的是「这条代理现在能不能真的用、出口 IP 是不是预期的那个」，不是带宽跑分 |
 
 和手机客户端里一个个点「延迟测试」相比，区别在于：**它常开、自动、分层、留证据**。
-一次超时不会让节点消失，一次握手成功也不会被当成节点有效。
+一次超时不会让代理条目消失，一次握手成功也不会被当成出口有效。
 
 ---
 
 ## 它解决什么问题
 
-一个订阅动辄几百上千个节点，哪个还活着、哪个 TLS 握手就挂、哪个只是 DNS 不通、
+一个订阅动辄几百上千条代理，哪个还活着、哪个 TLS 握手就挂、哪个只是 DNS 不通、
 哪个是客户端不支持的传输方式——在客户端里只能靠反复点点点，还得开着电脑。
 
 这个固件把体检放到一个常开的设备里：
 
 - **自己按间隔去抓订阅**，不需要电脑在线；
-- **对每个节点分层检测**：解析 → TCP → TLS/认证 → 真实请求，逐级留证据；
+- **对每条代理分层检测**：解析 → TCP → TLS/认证 → 真实请求，逐级留证据；
 - **结论落到本地**：`VALID` / `TIMEOUT` / `AUTH_FAILED` / `TLS_ERROR` / `UNSUPPORTED` 等状态和失败原因，断电不丢；
-- **失败节点进复检队列**，不是一次超时就永久删除，后续成功可以恢复；
+- **失败条目进复检队列**，不是一次超时就永久删除，后续成功可以恢复；
 - **配置和查询都在板子自己的 Web 页面**上，不依赖任何第三方面板；
-- **本机做不到的模式明确标 `UNSUPPORTED`**，不会把「我测不了」伪装成「节点已死」。
+- **本机做不到的模式明确标 `UNSUPPORTED`**，不会把「我测不了」伪装成「出口已死」。
 
 ---
 
@@ -75,24 +75,24 @@
 | --- | --- |
 | 多源采集 | 数据源全部在后台配置，固件不写死任何地址；在线订阅自动识别 TXT / Base64 / JSON / YAML |
 | 增量抓取 | 用 ETag、Last-Modified、内容哈希判断是否变化，单源失败不影响其他源 |
-| 指纹去重 | `protocol + server + port + credential + transport + security + path` 的 CRC32，跨源同一节点只留一份 |
+| 指纹去重 | `protocol + server + port + credential + transport + security + path` 的 CRC32，跨源同一条代理只留一份 |
 | 分层检测 | L1 连通性 → L2 协议握手/TLS/认证 → L3 经代理真实请求，**只有通过 L3 才是 `VALID`** |
-| 失败复检 | 失败节点按周期重回队列，连续失败达阈值才转 `INVALID` |
-| 本地持久化 | 节点表、检测历史、待同步队列落在 8 MB LittleFS，断电保留 |
-| 板载 Web 后台 | 概览 / 节点 / 检测历史 / 数据源 / 配置五页，登录鉴权，离线可用 |
+| 失败复检 | 失败条目按周期重回队列，连续失败达阈值才转 `INVALID` |
+| 本地持久化 | 代理表、检测历史、待同步队列落在 8 MB LittleFS，断电保留 |
+| 板载 Web 后台 | 概览 / 代理列表 / 检测历史 / 数据源 / 配置五页，登录鉴权，离线可用 |
 | 手动启停 | **默认 IDLE**，重启后仍回到 IDLE，必须手动点「开始」才采集检测 |
 | 数据源探测 | 每个在线数据源可单独测一次「能不能取到内容」，结论落盘、重启可见 |
-| 本地粘贴源 | 不想让它抓网络时，直接把节点文本贴进后台作为一个 `local` 源，保存后立即解析并显示条数 |
-| 云端同步（可选） | **单向**上报节点状态、检测记录与心跳，断网暂存补传；「云 写入地址」选 `关闭` 即完全停用 |
+| 本地粘贴源 | 不想让它抓网络时，直接把代理文本贴进后台作为一个 `local` 源，保存后立即解析并显示条数 |
+| 云端同步（可选） | **单向**上报代理出口状态、检测记录与心跳，断网暂存补传；「云 写入地址」选 `关闭` 即完全停用 |
 | 镜像自证身份 | 启动首行打印版本/编译时间/提交号，并提供免登录 `GET /api/version` |
 
 **不做**
 
-- **不做代理**。只检测节点，不转发流量，不保存可导出的完整订阅。
+- **不做代理**。只通过代理测出口，不转发流量，不保存可导出的完整订阅。
 - **不支持 5 GHz Wi-Fi**（ESP32-S3 只有 2.4 GHz）。
-- **QUIC 系协议本机不检测**。Hysteria2 等 QUIC 节点一律标 `UNSUPPORTED`，本机不给结论。
+- **QUIC 系协议本机不检测**。Hysteria2 等 QUIC 条目一律标 `UNSUPPORTED`，本机不给结论。
 - **不支持 OTA 升级**。分区表只有一个 `factory` 应用槽，升级只能用 USB 重烧整片镜像。
-- **默认不校验节点证书**：按 SNI 正常握手，证书状态作为独立字段记录，后台可切严格模式。
+- **默认不校验代理出口证书**：按 SNI 正常握手，证书状态作为独立字段记录，后台可切严格模式。
 
 ---
 
@@ -145,8 +145,8 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 1. 「数据源」页 → **新增数据源**，在弹窗里选类型：**在线（远程拉取）** 填 URL，
    或 **本地（粘贴列表）** 留空 URL；
-2. **在线源**：点该卡片「检测」确认地址能取到内容；**本地源**：在卡片下方文本框粘贴节点，点「上传」；
-3. 回「节点」页看解析结果与分类；
+2. **在线源**：点该卡片「检测」确认地址能取到内容；**本地源**：在卡片下方文本框粘贴代理文本，点「上传」；
+3. 回「代理列表」页看解析结果与分类；
 4. 点「开始」，设备进入采集与检测循环。
 
 **上电永远是 IDLE**，不会自己开始。这是刻意的：无人值守的设备不应该在你不知情时开始发请求。
@@ -166,9 +166,9 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 | 页签 | 内容 |
 | --- | --- |
 | **概览** | 运行状态（IDLE / RUNNING）、IP、RSSI、固件版本与提交、采集/检测统计、内存 |
-| **节点** | 节点表分页（状态、协议、地址、延迟、成功/失败次数），筛选与手动重检 |
+| **代理列表** | 代理表分页（状态、协议、地址、延迟、成功/失败次数），筛选与手动重检 |
 | **检测历史** | 按时间的检测记录，含 `via`（`device` 本机检测；`cloud` 为云端来源预留）与失败原因 |
-| **数据源** | 逐条卡片：启用开关、名称、类型（在线/本地）、探测结论、节点数；编辑弹窗里改类型/URL/间隔，单源探测、本地粘贴、排序、删除 |
+| **数据源** | 逐条卡片：启用开关、名称、类型（在线/本地）、探测结论、条目数；编辑弹窗里改类型/URL/间隔，单源探测、本地粘贴、排序、删除 |
 | **配置** | Wi-Fi、后台密码、批次大小、并发、超时、复检周期、云端地址与令牌 |
 
 ### 数据源页操作要点
@@ -177,7 +177,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 - **编辑弹窗**里只有「类型」一项会改变行为：`online` 要填 `http(s)://` 开头的 URL，`local` 不需要 URL；
   格式（TXT / Base64 / JSON / YAML）一律由固件自动识别，**不再有解析器选项**。
 - 已保存的在线源**不能改成**本地源（旧订阅会丢），需要时新增一个本地源。
-- 本地源保存后自动走一遍解析并入节点表，卡片上直接显示解析出的节点数。
+- 本地源保存后自动走一遍解析并入代理表，卡片上直接显示解析出的条目数。
 - **运行中数据源不可编辑**（卡片与按钮变灰），先点「停止」。
 
 ### HTTP API
@@ -203,12 +203,12 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 | `GET` | `/api/sources/local?id=<n>` | 读取某个本地粘贴源的内容 |
 | `POST` | `/api/sources/local?id=<n>` | 写入某个本地粘贴源的内容（空正文即清空） |
 | `DELETE` | `/api/sources/local?id=<n>` | 清空某个本地粘贴源 |
-| `POST` | `/api/sources/local/ingest` | 把该粘贴源的内容重新走一遍解析并入节点表 |
-| `GET` | `/api/collect` | 下载器状态、解析计数、节点表规模 |
-| `GET` | `/api/nodes` | 节点表分页 |
-| `POST` | `/api/nodes` | 节点表操作（筛选、手动重检、清理等） |
+| `POST` | `/api/sources/local/ingest` | 把该粘贴源的内容重新走一遍解析并并入代理表 |
+| `GET` | `/api/collect` | 下载器状态、解析计数、代理表规模 |
+| `GET` | `/api/nodes` | 代理表分页（每条含代理地址与出口 IP） |
+| `POST` | `/api/nodes` | 代理表操作（筛选、手动重检、清理等） |
 | `GET` | `/api/checks` | 调度状态、计数与最近检测历史 |
-| `POST` | `/api/checks/run` | 立即排队检测全部节点 |
+| `POST` | `/api/checks/run` | 立即排队检测全部条目 |
 | `GET` | `/api/cloud` | 云端同步状态与统计 |
 | `POST` | `/api/cloud/sync` | 立即触发一次同步 |
 | `GET` | `/api/wifi/scan` | 扫描附近 2.4 GHz 热点 |
@@ -245,9 +245,9 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
   强制门户、只回一个 `200` 的错误页都过不了这一关。核心同时保留 nonce token 强判据接口，
   用于需要「响应体必须是这一次请求的应答」的场合。
 - **`UNSUPPORTED ≠ INVALID`。** 本机做不到的模式（REALITY、gRPC、XHTTP、KCP、QUIC、
-  chacha20 系 SS、流加密 SS）标为不支持，不算节点失效，也不会被删除。
-- **设备侧的失败不算节点的错。** 设备自身断网 / 内存不足时，节点计数不动、状态不变，
-  绝不因为「设备掉线」把节点判死。
+  chacha20 系 SS、流加密 SS）标为不支持，不算出口失效，也不会被删除。
+- **设备侧的失败不算出口的错。** 设备自身断网 / 内存不足时，代理计数不动、状态不变，
+  绝不因为「设备掉线」把出口判死。
 - **TLS 证书状态是独立结论。** 握手完成但证书链不被信任，记 `TLS_ERROR` 状态但 `reach = TLS`——
   它确实跑完了一次 TLS 会话，不能和「对端根本不是 TLS」混为一谈。
 - **分段计时。** 执行器分别记录首字节时间（TTFB）与总耗时，能区分「连不上」和「连上了很慢」。
@@ -266,7 +266,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 | `RETEST` | 失败但未达阈值，等待复检 |
 | `INVALID` | 连续失败达阈值 |
 | `UNSUPPORTED` | 本机不支持该模式，不给结论 |
-| `CONFIG_ERROR` | 节点配置本身不可用 |
+| `CONFIG_ERROR` | 代理条目配置本身不可用 |
 | `NETWORK_ERROR` | DNS / 连接失败，或设备侧断网 |
 | `AUTH_FAILED` | 协议拒绝了凭据 |
 | `TIMEOUT` | 超时 |
@@ -277,14 +277,14 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 | 参数 | 默认 | 可调范围 |
 | --- | --- | --- |
-| 每批节点数 | 100 | 50 – 500 |
+| 每批条目数 | 100 | 50 – 500 |
 | 检测并发 | 1 | 1 – 2 |
-| 单节点超时 | 12 s | 3 – 30 s |
+| 单条代理超时 | 12 s | 3 – 30 s |
 | 失败复检间隔 | 45 min | 5 – 1440 min |
 | 连续失败阈值 | 3 | 判定核心固定 3 次 |
 | 上传批量 | 按配置 | 1 – 100 条 / 批 |
 
-采集与检测是分离的：检测器有独立任务循环，单个节点超时只影响它自己，不拖住整批。
+采集与检测是分离的：检测器有独立任务循环，单条代理超时只影响它自己，不拖住整批。
 
 ---
 
@@ -302,7 +302,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 任何 QUIC 传输、`chacha20-ietf-poly1305` / `xchacha20`、SS 的所有流加密（`rc4-md5`、`aes-*-cfb` 等，
 它们根本没有认证）、非 AEAD 的 VMess。
 
-这些节点的**解析信息仍会保存**，只是本机不给结论——你可以从「节点」页看到它们，
+这些条目的**解析信息仍会保存**，只是本机不给结论——你可以从「代理列表」页看到它们，
 并知道它们需要别的手段去验证。
 
 ---
@@ -314,7 +314,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 | 类型 | 说明 |
 | --- | --- |
 | `online` | **在线**：给一个能取到订阅正文的 `http(s)://` URL（GitHub Raw / 任意托管 TXT / Base64 / JSON / YAML 订阅都算），按 `fetch_interval_s` 定期拉取 |
-| `local` | **本地**：不联网，把节点文本直接贴在后台，作为一个源参与解析 |
+| `local` | **本地**：不联网，把代理文本直接贴在后台，作为一个源参与解析 |
 
 > 早期版本把在线源细分为 `raw` / `repo` / `api` / `http` 四种，现已合并为一种：正文格式总是
 > 自动识别，URL 是什么形式不再影响行为。旧固件里保存的这几类在升级后**按在线读取**，
@@ -324,13 +324,13 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 | 格式 | 识别方式 |
 | --- | --- |
-| `TXT` / `LIST` | 一行一个节点 URI；以 `#` 开头的配置行被忽略；代码围栏内的内容照常解析 |
+| `TXT` / `LIST` | 一行一个代理 URI；以 `#` 开头的配置行被忽略；代码围栏内的内容照常解析 |
 | `BASE64` | 整个正文是 TXT 正文的 base64（容忍空白与缺失填充） |
 | `JSON` | URI 数组、`{"nodes":[...]}`、或 Clash 风格的 `{"outbounds":[{...}]}` |
 | `YAML` | `proxies:` / `proxy:` 列表，或裸列表，每项以 `-` 起始 |
 
 格式判断是**严格**的：遇到认不出的字段或层会被拒绝（报 `PARSE_ERROR` 并给出原因），
-不会被宽松地猜成别的格式后悄悄解析出错误的节点。单行解析失败不会中断整个源：
+不会被宽松地猜成别的格式后悄悄解析出错误的条目。单行解析失败不会中断整个源：
 坏行计入 `ignored`，其余照常入库。JSON / YAML 的正文有独立上限，命中上限会被记录
 （`body_capped`），不会静默截断成假结果。
 
@@ -353,15 +353,15 @@ Flash 布局见 [`firmware/partitions.csv`](firmware/partitions.csv)：
 | `nvs` | 0x9000 | 24 KB | Wi-Fi、后台密码、数据源表、协议开关、云端设置 |
 | `phy_init` | 0x11000 | 4 KB | RF 校准 |
 | `factory` | 0x20000 | 7 MB | 唯一应用槽（固件 + 内嵌前端），不支持 OTA |
-| `storage` | 0x720000 | 8.81 MB | LittleFS：节点表、检测历史、同步队列 |
+| `storage` | 0x720000 | 8.81 MB | LittleFS：代理表、检测历史、同步队列 |
 
-`storage` 里放的是「能被重建、但重建很贵」的东西：节点原始 URI、每个节点的统计记录
+`storage` 里放的是「能被重建、但重建很贵」的东西：代理原始 URI、每个条目的统计记录
 （首次/最近出现、最近检测、成功与连续失败次数、延迟、状态、来源）、检测历史环、
 抓取断点与待上传队列。整片重烧会清掉它们。
 
 落盘文件带格式版本号，版本不对的行**丢弃而不是强行解读**：`sources.dat` / `progress.dat`
 保持 v1（升级后运营者配置的数据源不会丢）；`nodes.dat` / `seen.dat` 为 v2，因为指纹算法在
-v2 中把每个影响线路的字段都算进去了，旧指纹在新固件里永远不会再命中，留着只会占满节点表。
+v2 中把每个影响线路的字段都算进去了，旧指纹在新固件里永远不会再命中，留着只会占满代理表。
 
 NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密会让 IDF 的
 `nvs_sec_provider.c` 直接编译失败（`HMAC_EFUSE_KEY_ID out of range`）。
@@ -378,7 +378,7 @@ NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密�
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `POST` | `/api/v1/databases/{database_name}/execute` | 批量 `INSERT` 检测记录 / 节点最新状态 / 心跳 |
+| `POST` | `/api/v1/databases/{database_name}/execute` | 批量 `INSERT` 检测记录 / 代理最新出口状态 / 心跳 |
 
 - 请求头 `Authorization: Bearer <API Key>` + `Content-Type: application/json`
 - 请求体只有一个字段：`{"sql":"<完整 SQL 语句>"}`
@@ -403,7 +403,7 @@ NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密�
 在 SQLPub 控制台「Web SQL 客户端」里执行。下面的 `node_checks` 是**表名前缀**，
 对应后台「同步配置 → 表名」；改前缀就整段替换掉前缀。
 
-设备会写三张表：`<表名>_checks`（检测流水）、`<表名>_nodes`（节点最新状态）、`<表名>_status`（设备心跳）。
+设备会写三张表：`<表名>_checks`（检测流水）、`<表名>_nodes`（代理最新出口状态）、`<表名>_status`（设备心跳）。
 
 ```sql
 -- 1. 检测流水：一台设备每完成一次检测就追加一行
@@ -411,7 +411,7 @@ NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密�
 CREATE TABLE IF NOT EXISTS node_checks_checks (
   id          BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '自增主键',
   device      VARCHAR(32)      NOT NULL COMMENT '设备名，来自后台「基础配置 → 设备名」',
-  fingerprint CHAR(8)          NOT NULL COMMENT '节点指纹，节点 URI 的 crc32，8 位十六进制；不是 URI 本身',
+  fingerprint CHAR(8)          NOT NULL COMMENT '代理指纹，出口地址 + 协议参数的 crc32，8 位十六进制；不是 URI 本身',
   protocol    VARCHAR(16)      NOT NULL COMMENT '协议：vmess / vless / trojan / ss / hysteria2 / tuic 等',
   state       VARCHAR(16)      NOT NULL COMMENT '检测状态：valid / invalid / retest / timeout / auth_failed 等',
   latency_ms  INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '本次检测耗时（毫秒）',
@@ -425,25 +425,25 @@ CREATE TABLE IF NOT EXISTS node_checks_checks (
   UNIQUE KEY uk_device_fp_time (device, fingerprint, checked_at),
   KEY idx_device_time (device, checked_at),
   KEY idx_fp_time (fingerprint, checked_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='节点检测流水，只追加不修改';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='代理出口检测流水，只追加不修改';
 
--- 2. 节点最新状态：每个指纹一行，设备用 ON DUPLICATE KEY UPDATE 覆盖
+-- 2. 代理最新出口状态：每个指纹一行，设备用 ON DUPLICATE KEY UPDATE 覆盖
 CREATE TABLE IF NOT EXISTS node_checks_nodes (
   device        VARCHAR(32)  NOT NULL COMMENT '设备名',
-  fingerprint   CHAR(8)      NOT NULL COMMENT '节点指纹，8 位十六进制',
+  fingerprint   CHAR(8)      NOT NULL COMMENT '代理指纹，8 位十六进制',
   protocol      VARCHAR(16)  NOT NULL COMMENT '协议',
   state         VARCHAR(16)  NOT NULL COMMENT '最近一次检测状态',
   latency_ms    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次延迟（毫秒）',
   success_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计成功次数',
-  fail_count    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计失败次数，达到后台「最大重试」后节点会被本地删除',
+  fail_count    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '累计失败次数，达到后台「最大重试」后条目会被本地删除',
   source_id     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '来源数据源 id',
-  first_seen    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '首次发现该节点的时间（Unix 秒）',
+  first_seen    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '首次发现该条目的时间（Unix 秒）',
   last_seen     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次仍出现在订阅里的时间（Unix 秒）',
   last_check    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '最近一次检测时间（Unix 秒）',
   updated_at    INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '云端该行最后更新时间（Unix 秒）',
   PRIMARY KEY (device, fingerprint),
   KEY idx_device_state (device, state)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='节点最新状态，按指纹覆盖';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci COMMENT='代理最新出口状态，按指纹覆盖';
 
 -- 3. 设备心跳：一台设备一行；run_s 是累计「实际检测运行时长」，不含通电空转
 CREATE TABLE IF NOT EXISTS node_checks_status (
@@ -455,8 +455,8 @@ CREATE TABLE IF NOT EXISTS node_checks_status (
   state       VARCHAR(16)  NOT NULL DEFAULT '' COMMENT '状态机状态：IDLE / READY / RUNNING / ERROR 等',
   rssi        INT          NOT NULL DEFAULT 0 COMMENT 'Wi-Fi 信号强度（dBm，负数）',
   heap_kb     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '当前空闲堆（KB）',
-  nodes_total INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地节点总数',
-  nodes_valid INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地有效节点数',
+  nodes_total INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地代理条目总数',
+  nodes_valid INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本地出口有效条目数',
   queue       INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '尚未上传的记录条数',
   sources     INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '已配置的数据源数量',
   updated_at  INT UNSIGNED NOT NULL DEFAULT 0 COMMENT '该行最后更新时间（Unix 秒）',
@@ -469,10 +469,10 @@ CREATE TABLE IF NOT EXISTS node_checks_status (
 | 表 | 写入方式 | 幂等键 | 增长 |
 | --- | --- | --- | --- |
 | `<表名>_checks` | `INSERT`，只追加 | `(device, fingerprint, checked_at)` 唯一 | 随检测次数线性增长，需定期清理 |
-| `<表名>_nodes` | `INSERT … ON DUPLICATE KEY UPDATE` | `(device, fingerprint)` 主键 | 收敛于节点数 |
+| `<表名>_nodes` | `INSERT … ON DUPLICATE KEY UPDATE` | `(device, fingerprint)` 主键 | 收敛于条目数 |
 | `<表名>_status` | `INSERT … ON DUPLICATE KEY UPDATE` | `device` 主键 | 收敛于设备数 |
 
-- 指纹是节点 URI 的 `crc32`，**不是 URI，也不含任何凭据**；云端因此拿不到订阅内容。
+- 指纹是代理条目（出口地址 + 协议参数）的 `crc32`，**不是 URI，也不含任何凭据**；云端因此拿不到订阅内容。
 - `checked_at` / `first_seen` 等时间列统一用 Unix 秒（`INT UNSIGNED`），
   查询时用 `FROM_UNIXTIME(checked_at)` 转成可读时间。
 - 清理旧流水（保留 30 天）：
@@ -552,7 +552,7 @@ idf.py -p <PORT> flash monitor
 ```
 
 > 重烧 factory 合并镜像会覆盖 `nvs`（Wi-Fi、后台密码、数据源、云端设置）与
-> `storage`（节点表、检测历史、同步队列），等于恢复出厂。
+> `storage`（代理表、检测历史、同步队列），等于恢复出厂。
 
 ### 关键 sdkconfig 选择（`firmware/sdkconfig.defaults`）
 
@@ -561,7 +561,7 @@ idf.py -p <PORT> flash monitor
 | `CONFIG_ESPTOOLPY_FLASHSIZE_16MB` | 开 | 分区表按 16 MB 规划 |
 | `CONFIG_SPIRAM_MODE_OCT` | 开 | R8 是 Octal PSRAM，Quad 会识别不到 |
 | `CONFIG_SPIRAM_SPEED_120M` | 120 MHz | 订阅解析要跨 PSRAM 总线扫多 MB 正文 |
-| `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` | 开 | 检测队列与节点表暂存必须落在 PSRAM，否则链接时 `dram0_0_seg` 溢出 |
+| `CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY` | 开 | 检测队列与代理表暂存必须落在 PSRAM，否则链接时 `dram0_0_seg` 溢出 |
 | `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` | 4 KB | 网络栈与 TLS 缓冲不能跨 PSRAM 总线 |
 | `CONFIG_LWIP_MAX_SOCKETS` | 16 | 后台 + 下载器 + 检测器 + 云上传 + DNS 并发 |
 | `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240` | 240 | 显式固定，不依赖 Kconfig 默认值 |
@@ -594,7 +594,7 @@ CC=/path/to/gcc sh tools/host_test.sh # 指定编译器
 | `test_vmess` | VMess AEAD 帧、响应流校验 |
 | `test_check` | 结果映射、reach、node-fault 判定、复检与阈值 |
 | `test_subparse` | TXT / Base64 / JSON / YAML 解析 |
-| `test_cache` | 数据源/节点/统计/断点的编码与解码 |
+| `test_cache` | 数据源/代理/统计/断点的编码与解码 |
 | `test_corpus` | `tests/corpus/` 真实语料对照 |
 | `test_node` | URI 解析、指纹、UUID、base64 |
 | `test_ss` | Shadowsocks AEAD 请求封装 |
@@ -693,16 +693,16 @@ docs/
 
 - **只支持 2.4 GHz Wi-Fi**（硬件限制）。
 - **QUIC 未在本机实现**：Hysteria2 等一律标 `UNSUPPORTED`。固件是单向上报，没有云端拉取
-  链路，所以这类节点在本机上不会出现 `VALID`——这是设计选择，不是 bug。
+  链路，所以这类条目在本机上不会出现 `VALID`——这是设计选择，不是 bug。
 - **REALITY / gRPC / XHTTP / KCP / chacha20 系 SS 不检测**：解析保留，检测标 `UNSUPPORTED`。
 - **不支持 OTA**：只有一个 `factory` 应用槽，升级只能 USB 重烧。
-- **节点证书默认不校验**：按 SNI 正确握手即可，证书状态单独记录，可切严格模式。
+- **代理出口证书默认不校验**：按 SNI 正确握手即可，证书状态单独记录，可切严格模式。
 - **L3 的请求是 HTTP over tunnel**，不是 HTTPS-over-CONNECT。这样同一条判据能覆盖 TCP / TLS / WS
   全部分支，且不需要在一次检测预算里再套一层握手。隧道本身若带 TLS，流量仍在该层内加密。
 - **在线数据源不支持在后台改成本地源**：避免误把旧订阅的内容清掉，需要就新建一个本地源。
 - **最多 16 个数据源**，单个在线源正文有独立上限。
-- **真机端到端验收依赖真实活跃节点与联网环境**：离线环境只能证明「机制正确」，
-  不能证明「节点有效」。真机检查清单见 [`docs/testing/phase-5-tests.md`](docs/testing/phase-5-tests.md)。
+- **真机端到端验收依赖真实活跃代理与联网环境**：离线环境只能证明「机制正确」，
+  不能证明「出口有效」。真机检查清单见 [`docs/testing/phase-5-tests.md`](docs/testing/phase-5-tests.md)。
 - **检测并发最大 2**：受内存与射频时间片限制，不是可任意调大的参数。
 
 ---
@@ -718,9 +718,9 @@ docs/
 | 数据源一直 `PARSE_ERROR` | 正文里有认不出的字段/层，看该源的 `error`；改到在线源或改用 `local` 手动整理 |
 | 改了数据源没生效 | 运行中数据源只读，先在「概览」点「停止」 |
 | 旧固件升级后数据源类型 | 旧的 `raw` / `repo` / `api` / `http` 一律按「在线」读入，无需重配 |
-| 节点全是 `UNSUPPORTED` | 该订阅多为 REALITY / gRPC / QUIC / chacha20 节点，本机按设计不给结论 |
+| 条目全是 `UNSUPPORTED` | 该订阅多为 REALITY / gRPC / QUIC / chacha20 条目，本机按设计不给结论 |
 | Hysteria2 永远没结论 | 设计如此：QUIC 本机不检测，设备也没有云端结果拉取链路 |
-| 节点全是 `TIMEOUT` | 先确认设备自己能上网，再看 L3 目标是否可达 |
+| 条目全是 `TIMEOUT` | 先确认设备自己能上网，再看 L3 目标是否可达 |
 | 后台某页 404 或空 | 先「停止」，再回到该页刷新 |
 | CI 构建失败 | [`docs/testing/gha-build.md`](docs/testing/gha-build.md) |
 | 崩溃需要反解地址 | 用同一版本的 `nodeinspector.elf` / `.map` |
@@ -729,19 +729,19 @@ docs/
 
 ## 安全说明
 
-这套固件处理的是节点凭据，因此边界要说清楚：
+这套固件处理的是代理凭据，因此边界要说清楚：
 
 - **配网热点是开放的、无密码**，仅在未配置 Wi-Fi 时存在，配网成功即关闭。首次配网请在可信环境完成。
 - **管理后台只有密码，没有 HTTPS**（明文 HTTP + 会话 Cookie），默认只应在内网使用；
   不要把管理端口映射到公网。
 - **`nvs` 不加密**：Wi-Fi 密码、后台密码、云端令牌以明文形式存放于 Flash。能物理接触设备的人
   可以读出它们。这是当前布局的取舍，不是疏忽。
-- **日志与失败原因里不写凭据**：`reason` 字段是日志安全的短字符串，节点 URI 的敏感部分不进日志；
+- **日志与失败原因里不写凭据**：`reason` 字段是日志安全的短字符串，代理 URI 的敏感部分不进日志；
   云端参考实现也不把 token 或请求体写进日志。
 - **服务端只存 `sha256(token)`**：数据库泄露不等于设备令牌泄露。
-- **节点证书默认不校验**：这是被测节点的属性，不代表对你的云端 API 的连接也不校验——
+- **代理出口证书默认不校验**：这是被测代理出口的属性，不代表对你的云端 API 的连接也不校验——
   出站 API / 传输 TLS 始终校验。
-- **仓库与文档中不含真实节点凭据**：`tests/corpus/` 里是脱敏语料。
+- **仓库与文档中不含真实代理凭据**：`tests/corpus/` 里是脱敏语料。
 
 ---
 
@@ -754,7 +754,7 @@ docs/
 | --- | --- |
 | D1 | 管理后台从「云端 Web 后台」改为**设备本地 Web 后台**（访问设备 IP） |
 | D2 | 云端只交付 **API 契约 + 建表 SQL + Workers/D1 参考实现**，不做独立图形后台 |
-| D4 | 节点 TLS 证书**默认不校验**，证书状态单独记录，可切严格 |
+| D4 | 代理出口 TLS 证书**默认不校验**，证书状态单独记录，可切严格 |
 | D5 | **纯 C 核心 + ESP-IDF 设备层**两层结构，核心可主机测试 |
 | D7 | Hysteria2 的 QUIC 评估后不本机实现，改标 `UNSUPPORTED`，本机不给结论 |
 | D8 | 增加阶段 5.5 端到端验证与质量闸门 |

@@ -42,7 +42,7 @@ static const char *TAG = "ni_checker";
  * table is the source of truth, this is the scheduler's view of it.
  *
  * Table placement: the queue (4096 x sizeof(ni_sched_entry_t), ~96 KB) and the
- * reload scratch rows (4096 x sizeof(ni_known_node_t), ~112 KB) are large and
+ * reload scratch rows (4096 x sizeof(ni_proxy_row_t), ~112 KB) are large and
  * only touched row-by-row, so they live in PSRAM (.ext_ram_bss). Internal DRAM
  * on the S3 is the scarce resource (TLS buffers, the network stacks); static
  * tables that size there overflow dram0_0_seg at link time.
@@ -118,9 +118,9 @@ void ni_checker_reload(void)
 
     /* Snapshot the table outside the lock: ni_store_nodes() copies from the
      * store's own RAM view and must not hold the checker lock while doing it.
-     * Static scratch rather than a stack frame: 4096 x sizeof(ni_known_node_t)
+     * Static scratch rather than a stack frame: 4096 x sizeof(ni_proxy_row_t)
      * will not fit in the task stack, and PSRAM placement keeps it out of DRAM. */
-    static EXT_RAM_BSS_ATTR ni_known_node_t rows[NI_CHECKER_QUEUE_MAX];
+    static EXT_RAM_BSS_ATTR ni_proxy_row_t rows[NI_CHECKER_QUEUE_MAX];
     const int n = ni_store_nodes(rows, NI_CHECKER_QUEUE_MAX);
 
     lock();
@@ -128,12 +128,12 @@ void ni_checker_reload(void)
     const int prev_len = s_queue_len;
     s_queue_len = 0;
     for (int i = 0; i < n && s_queue_len < NI_CHECKER_QUEUE_MAX; i++) {
-        const ni_known_node_t *k = &rows[i];
+        const ni_proxy_row_t *k = &rows[i];
         ni_sched_entry_t *e = &s_queue[s_queue_len++];
         memset(e, 0, sizeof(*e));
         e->fingerprint = k->fingerprint;
         e->endpoint = k->endpoint;
-        e->protocol = k->protocol;
+        e->kind = k->kind;
         e->queued_at = k->last_seen;
         e->last_attempt = k->last_check;
         if (ni_check_state_terminal(k->state)) {
@@ -553,8 +553,23 @@ static void run_one(int index)
     /* The stored line is the whole truth about a proxy: scheme, address and
      * credential are all in it. The executor parses it again (ni_proxy_load)
      * so a line that parses but cannot be checked still gets a verdict rather
-     * than a "not a node" answer. */
-    ni_exec_check(s_uri, uri_len, online, timeout_ms, &out);
+     * than a "not a node" answer.
+     *
+     * The L3 target is the operator's (PRD §6.2 "指定测试地址"); an empty
+     * probe_host keeps the built-in public 204 endpoint, so a stock device
+     * still works. A configured host without a path gets the default path. */
+    const ni_cfg_t *pcfg = ni_cfg_get();
+    ni_l3_target_t target;
+    const ni_l3_target_t *tptr = NULL;
+    if (pcfg != NULL && pcfg->probe_host[0] != '\0') {
+        if (ni_l3_target_from(pcfg->probe_host, pcfg->probe_path, &target)) {
+            tptr = &target;
+        } else {
+            ESP_LOGW(TAG, "probe target unusable, using the built-in one");
+        }
+    }
+    ni_exec_check_line(s_uri, uri_len, NI_KIND_UNKNOWN, tptr, NULL, online,
+                       timeout_ms, &out);
 
     const uint32_t elapsed = ni_check_elapsed_ms(started_ms, now_ms());
     /* `elapsed` is the wall time of the whole L1..L3 attempt (DNS+TCP+TLS+WS
@@ -566,7 +581,7 @@ static void run_one(int index)
 
     /* Apply the verdict to the persisted record. Device-side failures must not
      * touch the counters (§6.3), which ni_check_apply already enforces. */
-    ni_known_node_t known;
+    ni_proxy_row_t known;
     memset(&known, 0, sizeof(known));
     known.fingerprint = fp;
     known.last_check = now_s();
@@ -599,7 +614,7 @@ static void run_one(int index)
     ni_check_record_t rec;
     memset(&rec, 0, sizeof(rec));
     rec.fingerprint = fp;
-    rec.protocol = known.protocol;
+    rec.kind = known.kind;
     rec.checked_at = now_s();
     rec.latency_ms = effective_ms;
     rec.state = known.state;
@@ -618,7 +633,7 @@ static void run_one(int index)
      * report never blocks and never fails: an offline device just accumulates
      * records (bounded ring) and flushes them later. */
     if (!drop && known.state == NI_CHECK_VALID) {
-        ni_cloud_report_node(&known);
+        ni_cloud_report_proxy(&known);
         ni_cloud_report_check(&rec);
     }
 

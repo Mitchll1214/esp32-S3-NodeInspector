@@ -151,7 +151,7 @@ uint32_t ni_retest_interval_clamp(uint32_t configured_s);
  *   - UNSUPPORTED / CONFIG_ERROR: terminal states, never counted as INVALID
  * `latency_ms` is only stored on success; a failure must not erase a known
  * good latency. */
-void ni_check_apply(ni_known_node_t *known, ni_result_t r, uint32_t now,
+void ni_check_apply(ni_proxy_row_t *known, ni_result_t r, uint32_t now,
                     uint32_t latency_ms);
 
 /* True when the node's state means "do not check again". */

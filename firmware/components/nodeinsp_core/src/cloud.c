@@ -69,12 +69,12 @@ static void remove_at(ni_cloud_queue_t *q, uint16_t offset)
 
 /* Drop every queued node record for `fp`: the cloud only needs the latest
  * statistics for a node, so a fresh record supersedes the pending one. */
-static void drop_node_records(ni_cloud_queue_t *q, uint32_t fp)
+static void drop_stats_records(ni_cloud_queue_t *q, uint32_t fp)
 {
     for (uint16_t i = 0; i < q->count;) {
         const ni_cloud_rec_t *r = cslot_at(q, i);
-        if (r != NULL && r->kind == NI_CLOUD_REC_NODE &&
-            r->node.fingerprint == fp) {
+        if (r != NULL && r->kind == NI_CLOUD_REC_STATS &&
+            r->stats.fingerprint == fp) {
             remove_at(q, i);
             continue; /* the shifted record now sits at i */
         }
@@ -101,19 +101,19 @@ static bool push(ni_cloud_queue_t *q, const ni_cloud_rec_t *rec)
     return true;
 }
 
-bool ni_cloud_queue_node(ni_cloud_queue_t *q, const ni_known_node_t *node,
-                         uint32_t now_s)
+bool ni_cloud_queue_stats(ni_cloud_queue_t *q, const ni_proxy_row_t *row,
+                          uint32_t now_s)
 {
-    if (q == NULL || node == NULL) {
+    if (q == NULL || row == NULL) {
         return false;
     }
-    drop_node_records(q, node->fingerprint);
+    drop_stats_records(q, row->fingerprint);
     ni_cloud_rec_t rec;
     memset(&rec, 0, sizeof(rec));
-    rec.kind = NI_CLOUD_REC_NODE;
+    rec.kind = NI_CLOUD_REC_STATS;
     rec.queued_at = now_s;
     rec.seq = ++q->seq;
-    rec.node = *node;
+    rec.stats = *row;
     return push(q, &rec);
 }
 
@@ -341,10 +341,10 @@ static int put_fmt(char *out, size_t cap, size_t at, const char *fmt, ...)
     return (int)(at + (size_t)n);
 }
 
-static int encode_node(char *out, size_t cap, size_t at,
+static int encode_stats(char *out, size_t cap, size_t at,
                        const ni_cloud_rec_t *r, bool first)
 {
-    const ni_known_node_t *k = &r->node;
+    const ni_proxy_row_t *k = &r->stats;
     int o = put_fmt(out, cap, at,
                     "%s{\"fingerprint\":\"%08x\",\"protocol\":\"%s\","
                     "\"state\":\"%s\",\"latency_ms\":%u,\"success\":%u,"
@@ -352,7 +352,7 @@ static int encode_node(char *out, size_t cap, size_t at,
                     "\"last_seen\":%u,\"last_check\":%u,\"config_crc\":\"%08x\","
                     "\"seq\":%u}",
                     first ? "" : ",", (unsigned)k->fingerprint,
-                    ni_protocol_name((ni_protocol_t)k->protocol),
+                    ni_protocol_name((ni_protocol_t)k->kind),
                     ni_check_state_name((ni_check_state_t)k->state),
                     (unsigned)k->latency_ms, (unsigned)k->success_count,
                     (unsigned)k->fail_count, (unsigned)k->source_id,
@@ -407,7 +407,7 @@ int ni_cloud_encode_batch(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
         return -1;
     }
 
-    const char *key = kind == NI_CLOUD_REC_NODE ? "nodes" : "checks";
+    const char *key = kind == NI_CLOUD_REC_STATS ? "nodes" : "checks";
     int o = put_fmt(out, cap, 0, "{\"device\":");
     if (o < 0) {
         return -1;
@@ -427,7 +427,7 @@ int ni_cloud_encode_batch(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
         if (r == NULL || r->kind != (uint8_t)kind) {
             continue;
         }
-        const int w = kind == NI_CLOUD_REC_NODE ? encode_node(out, cap, (size_t)o, r, n == 0)
+        const int w = kind == NI_CLOUD_REC_STATS ? encode_stats(out, cap, (size_t)o, r, n == 0)
                                                 : encode_check(out, cap, (size_t)o, r, n == 0);
         if (w < 0) {
             /* This record does not fit. Stop here and send what we have; the
@@ -481,7 +481,7 @@ int ni_cloud_encode_write(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
     }
     const size_t rec_cap = cap - del_cap;
 
-    const char *key = kind == NI_CLOUD_REC_NODE ? "nodes" : "checks";
+    const char *key = kind == NI_CLOUD_REC_STATS ? "nodes" : "checks";
     int o = put_fmt(out, rec_cap, 0,
                     "{\"v\":2,\"device\":");
     if (o < 0) {
@@ -510,7 +510,7 @@ int ni_cloud_encode_write(const ni_cloud_queue_t *q, ni_cloud_rec_kind_t kind,
         if (r == NULL || r->kind != (uint8_t)kind) {
             continue;
         }
-        const int w = kind == NI_CLOUD_REC_NODE ? encode_node(out, rec_cap, (size_t)o, r, n == 0)
+        const int w = kind == NI_CLOUD_REC_STATS ? encode_stats(out, rec_cap, (size_t)o, r, n == 0)
                                                 : encode_check(out, rec_cap, (size_t)o, r, n == 0);
         if (w < 0) {
             break; /* this record does not fit; send what we have */

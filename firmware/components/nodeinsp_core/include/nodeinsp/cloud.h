@@ -35,7 +35,7 @@ extern "C" {
  * is the record itself, not a rendered string, so batching happens at send
  * time and nothing is pre-rendered for a batch that may never be sent. */
 typedef enum {
-    NI_CLOUD_REC_NODE = 0,   /* a node's statistics (upload /nodes) */
+    NI_CLOUD_REC_STATS = 0,   /* one proxy row's statistics (upload /nodes) */
     NI_CLOUD_REC_CHECK,      /* one completed check (upload /checks) */
 } ni_cloud_rec_kind_t;
 
@@ -45,7 +45,7 @@ typedef struct {
     uint16_t reserved;
     uint32_t queued_at;           /* unix seconds */
     uint32_t seq;                 /* monotonic id, gives server idempotency */
-    ni_known_node_t node;         /* valid when kind == NODE */
+    ni_proxy_row_t stats;        /* valid when kind == STATS */
     ni_check_record_t check;      /* valid when kind == CHECK */
 } ni_cloud_rec_t;
 
@@ -85,10 +85,10 @@ typedef struct {
 
 void ni_cloud_queue_init(ni_cloud_queue_t *q);
 
-/* Queue a node's statistics. A newer record for the same fingerprint replaces
- * the older one (the cloud only needs the latest state; PRD §7 "去重"). */
-bool ni_cloud_queue_node(ni_cloud_queue_t *q, const ni_known_node_t *node,
-                         uint32_t now_s);
+/* Queue one proxy row's statistics. A newer record for the same fingerprint
+ * replaces the older one (the cloud only needs the latest state; §7 "去重"). */
+bool ni_cloud_queue_stats(ni_cloud_queue_t *q, const ni_proxy_row_t *row,
+                          uint32_t now_s);
 
 /* Queue one completed check. Checks are never merged: history is the point. */
 bool ni_cloud_queue_check(ni_cloud_queue_t *q, const ni_check_record_t *rec,

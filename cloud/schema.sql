@@ -5,7 +5,8 @@
 --
 -- Design notes that the firmware depends on (see docs/api/CLOUD_API.md):
 --   * records are keyed by (device, seq) so a replayed batch is idempotent
---   * a fingerprint is a crc32 of the node URI: never a raw URI, never a
+--   * a fingerprint is a crc32 of the proxy entry (endpoint + protocol
+--     parameters): never a raw URI, never a
 --     credential. The device never uploads a secret.
 --   * nothing here stores a token in plain text except the device row's hash
 --
@@ -95,9 +96,10 @@ CREATE TABLE IF NOT EXISTS protocol_configs (
 /* Nodes and checks                                                           */
 /* ------------------------------------------------------------------------- */
 
-/* Latest state of a node, as reported by its device. One row per
- * (device, fingerprint): the same node seen by two devices is two rows, which
- * is what makes "this device can reach it, that one cannot" visible. */
+/* Latest egress state of one proxy entry, as reported by its device. One row
+ * per (device, fingerprint): the same proxy seen by two devices is two rows,
+ * which is what makes "this device reaches that egress IP, that one cannot"
+ * visible. */
 CREATE TABLE IF NOT EXISTS nodes (
     device         TEXT NOT NULL REFERENCES devices(name) ON DELETE CASCADE,
     fingerprint    TEXT NOT NULL,              -- 8 hex chars (crc32)
@@ -118,7 +120,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 CREATE INDEX IF NOT EXISTS idx_nodes_state ON nodes(state);
 CREATE INDEX IF NOT EXISTS idx_nodes_check ON nodes(last_check);
 
-/* One row per completed check. `seq` is the device's monotonic record id: the
+/* One row per completed egress check. `seq` is the device's monotonic record id: the
  * primary key therefore makes a replayed batch a no-op (server idempotency). */
 CREATE TABLE IF NOT EXISTS node_checks (
     device         TEXT NOT NULL,

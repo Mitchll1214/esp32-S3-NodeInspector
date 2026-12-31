@@ -11,9 +11,9 @@
 
 #include "nodeinsp/check.h"
 
-static ni_known_node_t fresh_node(void)
+static ni_proxy_row_t fresh_node(void)
 {
-    ni_known_node_t k;
+    ni_proxy_row_t k;
     memset(&k, 0, sizeof(k));
     k.state = NI_CHECK_PENDING;
     return k;
@@ -130,7 +130,7 @@ static void test_clamps(void)
 
 static void test_apply_success(void)
 {
-    ni_known_node_t k = fresh_node();
+    ni_proxy_row_t k = fresh_node();
     k.fail_count = 2;
     k.state = NI_CHECK_RETEST;
 
@@ -145,7 +145,7 @@ static void test_apply_success(void)
 static void test_apply_single_timeout_does_not_delete(void)
 {
     /* PRD §6.5: "不得因一次临时超时就永久删除节点". */
-    ni_known_node_t k = fresh_node();
+    ni_proxy_row_t k = fresh_node();
     k.state = NI_CHECK_VALID;
     k.latency_ms = 90;
 
@@ -159,7 +159,7 @@ static void test_apply_single_timeout_does_not_delete(void)
 
 static void test_apply_repeated_output(void)
 {
-    ni_known_node_t k = fresh_node();
+    ni_proxy_row_t k = fresh_node();
     for (unsigned i = 1; i < NI_CHECK_FAIL_THRESHOLD; i++) {
         ni_check_apply(&k, NI_RESULT_PROXY_ERROR, 100u * i, 0);
         NI_CHECK(k.state == NI_CHECK_RETEST);
@@ -174,7 +174,7 @@ static void test_apply_device_offline_never_invalidates(void)
 {
     /* The device loses Wi-Fi: no node may be marked INVALID for that, however
      * many attempts fail (§6.3/§12.1). */
-    ni_known_node_t k = fresh_node();
+    ni_proxy_row_t k = fresh_node();
     k.state = NI_CHECK_VALID;
     for (int i = 0; i < 50; i++) {
         ni_check_apply(&k, NI_RESULT_DEVICE_OFFLINE, (uint32_t)i, 0);
@@ -186,7 +186,7 @@ static void test_apply_device_offline_never_invalidates(void)
 
 static void test_apply_oom_keeps_state(void)
 {
-    ni_known_node_t k = fresh_node();
+    ni_proxy_row_t k = fresh_node();
     k.state = NI_CHECK_RETEST;
     k.fail_count = 1;
     ni_check_apply(&k, NI_RESULT_TOO_MANY, 10, 0);
@@ -198,7 +198,7 @@ static void test_apply_terminal_states(void)
 {
     /* Unsupported / config error come from the node's own config, so they are
      * terminal verdicts — but they are never INVALID. */
-    ni_known_node_t k = fresh_node();
+    ni_proxy_row_t k = fresh_node();
     ni_check_apply(&k, NI_RESULT_UNSUPPORTED, 10, 0);
     NI_CHECK(k.state == NI_CHECK_UNSUPPORTED);
     NI_CHECK(k.fail_count == 0);
@@ -217,7 +217,7 @@ static void test_apply_terminal_states(void)
 static void test_apply_recovery(void)
 {
     /* A node that went RETEST can come back to VALID (§6.5 recovery). */
-    ni_known_node_t k = fresh_node();
+    ni_proxy_row_t k = fresh_node();
     ni_check_apply(&k, NI_RESULT_TIMEOUT, 10, 0);
     NI_CHECK(k.state == NI_CHECK_RETEST);
     ni_check_apply(&k, NI_RESULT_OK, 20, 77);

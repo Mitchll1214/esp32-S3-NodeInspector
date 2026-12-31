@@ -47,7 +47,7 @@ static uint32_t s_save_errors;
 static ni_source_t *s_sources;   /* NI_MAX_SOURCES rows */
 static int s_source_n;
 
-static ni_known_node_t *s_nodes; /* s_node_cap rows (PSRAM preferred) */
+static ni_proxy_row_t *s_nodes; /* s_node_cap rows (PSRAM preferred) */
 static int s_node_cap;           /* allocated capacity, <= NI_STORE_MAX_NODES */
 static int s_node_n;
 
@@ -555,7 +555,7 @@ static bool flush_nodes(uint32_t *gen_out)
             off = (size_t)h;
             buf[off++] = '\n';
             for (int i = 0; i < n && ok; i++) {
-                const int wrote = ni_known_node_encode(&s_nodes[i], buf + off, cap - off);
+                const int wrote = ni_proxy_row_encode(&s_nodes[i], buf + off, cap - off);
                 if (wrote < 0 || off + (size_t)wrote + 2 > cap) {
                     ok = false;
                     break;
@@ -756,9 +756,9 @@ static bool load_source_row(void *ud, const char *line, size_t len)
 static bool load_node_row(void *ud, const char *line, size_t len)
 {
     int *n = (int *)ud;
-    ni_known_node_t k;
+    ni_proxy_row_t k;
     if (s_nodes == NULL || *n >= s_node_cap ||
-        !ni_known_node_decode(line, len, &k)) {
+        !ni_proxy_row_decode(line, len, &k)) {
         return true;
     }
     s_nodes[(*n)++] = k;
@@ -873,12 +873,12 @@ void ni_store_init(void)
     }
 
     s_nodes = static_cast<decltype(s_nodes)>(
-        heap_caps_calloc(NI_STORE_MAX_NODES, sizeof(ni_known_node_t),
+        heap_caps_calloc(NI_STORE_MAX_NODES, sizeof(ni_proxy_row_t),
                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if (s_nodes != NULL) {
         s_node_cap = NI_STORE_MAX_NODES;
     } else {
-        s_nodes = static_cast<decltype(s_nodes)>(calloc(NI_NODES_FALLBACK, sizeof(ni_known_node_t)));
+        s_nodes = static_cast<decltype(s_nodes)>(calloc(NI_NODES_FALLBACK, sizeof(ni_proxy_row_t)));
         if (s_nodes != NULL) {
             s_node_cap = NI_NODES_FALLBACK;
         }
@@ -1125,7 +1125,7 @@ uint16_t ni_store_source_next_id(void)
 /* nodes + progress                                                           */
 /* ------------------------------------------------------------------------- */
 
-bool ni_store_node_put(const ni_known_node_t *k)
+bool ni_store_node_put(const ni_proxy_row_t *k)
 {
     if (k == NULL || k->fingerprint == 0 || s_nodes == NULL) {
         return false;
@@ -1151,7 +1151,7 @@ bool ni_store_node_put(const ni_known_node_t *k)
     return true;
 }
 
-bool ni_store_node_get(uint32_t fingerprint, ni_known_node_t *out)
+bool ni_store_node_get(uint32_t fingerprint, ni_proxy_row_t *out)
 {
     if (out == NULL || fingerprint == 0 || s_nodes == NULL) {
         return false;
@@ -1168,7 +1168,7 @@ bool ni_store_node_get(uint32_t fingerprint, ni_known_node_t *out)
     return false;
 }
 
-int ni_store_nodes(ni_known_node_t *out, int max)
+int ni_store_nodes(ni_proxy_row_t *out, int max)
 {
     if (out == NULL || max <= 0 || s_nodes == NULL) {
         return 0;

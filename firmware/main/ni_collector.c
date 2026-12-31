@@ -50,7 +50,7 @@ static bool known_cb(void *ud, uint32_t fingerprint, uint32_t config_crc,
         *changed = true;
         return true;
     }
-    ni_known_node_t row;
+    ni_proxy_row_t row;
     if (ni_store_node_get(fingerprint, &row)) {
         *is_new = false;
         /* A row whose URI never reached the ring cannot be re-checked at all;
@@ -83,7 +83,7 @@ static bool sink_cb(void *ud, const ni_node_t *node, const char *uri,
         ni_store_seen_add(fp, uri, uri_len);
     }
 
-    ni_known_node_t row;
+    ni_proxy_row_t row;
     const bool existed = ni_store_node_get(fp, &row);
     const uint32_t t = stamp();
     if (!existed) {
@@ -93,7 +93,7 @@ static bool sink_cb(void *ud, const ni_node_t *node, const char *uri,
         row.state = NI_CHECK_PENDING;
     }
     row.endpoint = node->endpoint;
-    row.protocol = (uint8_t)node->protocol;
+    row.kind = (uint8_t)node->protocol;
     row.last_seen = t;
     row.source_id = c->source_id;
     row.config_crc = c->last_crc;

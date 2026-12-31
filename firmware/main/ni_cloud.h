@@ -81,7 +81,7 @@ void ni_cloud_report_check(const ni_check_record_t *rec);
 
 /* Called after a node's statistics changed (verdict applied). The newest
  * record for a fingerprint supersedes the older pending one (§7 去重). */
-void ni_cloud_report_node(const ni_known_node_t *known);
+void ni_cloud_report_proxy(const ni_proxy_row_t *known);
 
 /* Note that a node's check history older than `before` is gone from local
  * storage, so the next upload can ask the server to drop its copies too. The

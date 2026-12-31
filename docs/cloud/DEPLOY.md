@@ -32,7 +32,7 @@ npx wrangler d1 execute nodeinspector --file=../schema.sql --remote
 | `system_configs` | 下发设备的配置（可空字段 = 不动设备） |
 | `github_sources` | 数据源表（设备整表替换） |
 | `protocol_configs` | 协议开关：本机检测 / 云端检测 / 模式 / 超时 |
-| `nodes` | 每个节点最新统计（按 device+fingerprint） |
+| `nodes` | 每条代理最新出口统计（按 device+fingerprint） |
 | `node_checks` | 检测历史（`(device, seq)` 主键 = 幂等） |
 | `sync_logs` | 同步审计（只记条数与状态，不记 body） |
 | `collection_tasks` | 下发给设备的采集/检测任务 |

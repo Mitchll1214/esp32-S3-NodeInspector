@@ -585,12 +585,12 @@ bool ni_source_decode(const char *line, size_t len, ni_source_t *out)
 /* Order: fingerprint endpoint protocol first_seen last_seen last_check
  *        latency success fail state source_id config_crc           (11 cols) */
 
-int ni_known_node_encode(const ni_known_node_t *k, char *out, size_t cap)
+int ni_proxy_row_encode(const ni_proxy_row_t *k, char *out, size_t cap)
 {
     if (k == NULL || out == NULL || cap == 0) {
         return -1;
     }
-    const uint32_t nums[] = {k->fingerprint, k->endpoint, k->protocol,
+    const uint32_t nums[] = {k->fingerprint, k->endpoint, k->kind,
                              k->first_seen, k->last_seen, k->last_check,
                              k->latency_ms, k->success_count, k->fail_count,
                              k->state, k->source_id, k->config_crc};
@@ -608,13 +608,13 @@ int ni_known_node_encode(const ni_known_node_t *k, char *out, size_t cap)
     return (int)pos;
 }
 
-bool ni_known_node_decode(const char *line, size_t len, ni_known_node_t *out)
+bool ni_proxy_row_decode(const char *line, size_t len, ni_proxy_row_t *out)
 {
     if (line == NULL || out == NULL) {
         return false;
     }
     cur_t c = {line, len};
-    ni_known_node_t k;
+    ni_proxy_row_t k;
     memset(&k, 0, sizeof(k));
     uint32_t fp, ep, proto, first, last, check, lat, ok, fail, st, src, crc;
     if (!cur_u32(&c, &fp) || fp == 0) return false;
@@ -632,7 +632,7 @@ bool ni_known_node_decode(const char *line, size_t len, ni_known_node_t *out)
     if (!cur_end(&c)) return false;
     k.fingerprint = fp;
     k.endpoint = ep;
-    k.protocol = (uint8_t)proto;
+    k.kind = (uint8_t)proto;
     k.first_seen = first;
     k.last_seen = last;
     k.last_check = check;

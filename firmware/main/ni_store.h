@@ -89,13 +89,13 @@ uint32_t ni_store_source_count(void);
 
 /* Insert or update a node's statistics row keyed by fingerprint. Returns false
  * only when the table is full and the fingerprint is new. Marks dirty. */
-bool ni_store_node_put(const ni_known_node_t *k);
+bool ni_store_node_put(const ni_proxy_row_t *k);
 
 /* Look up one node's statistics. */
-bool ni_store_node_get(uint32_t fingerprint, ni_known_node_t *out);
+bool ni_store_node_get(uint32_t fingerprint, ni_proxy_row_t *out);
 
 /* Iterate stored node rows (insertion order). Returns the number copied. */
-int ni_store_nodes(ni_known_node_t *out, int max);
+int ni_store_nodes(ni_proxy_row_t *out, int max);
 
 /* Remove a row (web "delete node"). Returns true when it existed. */
 bool ni_store_node_del(uint32_t fingerprint);

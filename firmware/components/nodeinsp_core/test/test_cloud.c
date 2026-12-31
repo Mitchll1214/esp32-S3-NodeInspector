@@ -14,13 +14,13 @@
 
 #include "nodeinsp/cloud.h"
 
-static ni_known_node_t mk_node(uint32_t fp, uint8_t state)
+static ni_proxy_row_t mk_node(uint32_t fp, uint8_t state)
 {
-    ni_known_node_t k;
+    ni_proxy_row_t k;
     memset(&k, 0, sizeof(k));
     k.fingerprint = fp;
     k.endpoint = 1234;
-    k.protocol = NI_PROTO_VLESS;
+    k.kind = NI_PROTO_VLESS;
     k.first_seen = 100;
     k.last_seen = 200;
     k.last_check = 200;
@@ -70,17 +70,17 @@ static void test_node_dedup(void)
     ni_cloud_queue_t q;
     ni_cloud_queue_init(&q);
 
-    ni_known_node_t a = mk_node(0x1111, NI_CHECK_VALID);
-    ni_cloud_queue_node(&q, &a, 100);
+    ni_proxy_row_t a = mk_node(0x1111, NI_CHECK_VALID);
+    ni_cloud_queue_stats(&q, &a, 100);
     a.latency_ms = 999;
-    ni_cloud_queue_node(&q, &a, 200);
+    ni_cloud_queue_stats(&q, &a, 200);
     /* Only the newest statistics for a fingerprint stay queued. */
     NI_CHECK(ni_cloud_queue_len(&q) == 1);
-    NI_CHECK(q.recs[q.head].node.latency_ms == 999);
+    NI_CHECK(q.recs[q.head].stats.latency_ms == 999);
     NI_CHECK(q.recs[q.head].queued_at == 200);
 
-    ni_known_node_t b = mk_node(0x2222, NI_CHECK_VALID);
-    ni_cloud_queue_node(&q, &b, 300);
+    ni_proxy_row_t b = mk_node(0x2222, NI_CHECK_VALID);
+    ni_cloud_queue_stats(&q, &b, 300);
     NI_CHECK(ni_cloud_queue_len(&q) == 2);
 
     /* Checks are history: they are never merged away. */
@@ -89,7 +89,7 @@ static void test_node_dedup(void)
     ni_cloud_queue_check(&q, &c, 401);
     NI_CHECK(ni_cloud_queue_len(&q) == 4);
     NI_CHECK(ni_cloud_queue_has(&q, NI_CLOUD_REC_CHECK));
-    NI_CHECK(ni_cloud_queue_has(&q, NI_CLOUD_REC_NODE));
+    NI_CHECK(ni_cloud_queue_has(&q, NI_CLOUD_REC_STATS));
 }
 
 static void test_batch_size(void)
@@ -105,7 +105,7 @@ static void test_batch_size(void)
     /* 0 is clamped up to the minimum, never to "send nothing". */
     NI_CHECK(ni_cloud_batch_size(&q, NI_CLOUD_REC_CHECK, 0, 1000) == 1);
     /* No node records queued. */
-    NI_CHECK(ni_cloud_batch_size(&q, NI_CLOUD_REC_NODE, 10, 1000) == 0);
+    NI_CHECK(ni_cloud_batch_size(&q, NI_CLOUD_REC_STATS, 10, 1000) == 0);
 }
 
 static void test_backoff(void)
@@ -152,15 +152,15 @@ static void test_success_and_permanent(void)
     ni_cloud_queue_t q;
     ni_cloud_queue_init(&q);
     for (uint32_t i = 0; i < 3; i++) {
-        ni_known_node_t k = mk_node(i + 1, NI_CHECK_VALID);
-        ni_cloud_queue_node(&q, &k, 100);
+        ni_proxy_row_t k = mk_node(i + 1, NI_CHECK_VALID);
+        ni_cloud_queue_stats(&q, &k, 100);
     }
     /* Two sent successfully: removed, order of the rest preserved. */
     q.streak = 3;
     q.next_due = 5000;
-    NI_CHECK(ni_cloud_queue_result(&q, NI_CLOUD_REC_NODE, 2, true, true, 1000) == 2);
+    NI_CHECK(ni_cloud_queue_result(&q, NI_CLOUD_REC_STATS, 2, true, true, 1000) == 2);
     NI_CHECK(ni_cloud_queue_len(&q) == 1);
-    NI_CHECK(q.recs[q.head].node.fingerprint == 3);
+    NI_CHECK(q.recs[q.head].stats.fingerprint == 3);
     /* Success clears the backoff. */
     NI_CHECK(q.streak == 0);
     NI_CHECK(q.next_due == 0);
@@ -170,11 +170,11 @@ static void test_success_and_permanent(void)
     /* A 4xx rejection also removes the record: retrying it would never work. */
     NI_CHECK(ni_cloud_queue_result(&q, NI_CLOUD_REC_CHECK, 1, false, false, 1000) == 1);
     NI_CHECK(ni_cloud_queue_len(&q) == 1);
-    NI_CHECK(ni_cloud_queue_result(&q, NI_CLOUD_REC_NODE, 5, true, true, 1000) == 1);
+    NI_CHECK(ni_cloud_queue_result(&q, NI_CLOUD_REC_STATS, 5, true, true, 1000) == 1);
 
     /* Nothing queued: no result to account for. */
-    NI_CHECK(ni_cloud_queue_result(&q, NI_CLOUD_REC_NODE, 1, true, true, 1000) == 0);
-    ni_cloud_queue_result(&q, NI_CLOUD_REC_NODE, 0, true, true, 1000);
+    NI_CHECK(ni_cloud_queue_result(&q, NI_CLOUD_REC_STATS, 1, true, true, 1000) == 0);
+    ni_cloud_queue_result(&q, NI_CLOUD_REC_STATS, 0, true, true, 1000);
 }
 
 static void test_classify(void)
@@ -201,12 +201,12 @@ static void test_encode_nodes(void)
 {
     ni_cloud_queue_t q;
     ni_cloud_queue_init(&q);
-    ni_known_node_t a = mk_node(0xabc12345, NI_CHECK_VALID);
-    ni_cloud_queue_node(&q, &a, 100);
+    ni_proxy_row_t a = mk_node(0xabc12345, NI_CHECK_VALID);
+    ni_cloud_queue_stats(&q, &a, 100);
 
     char buf[512];
     uint16_t sent = 0;
-    const int n = ni_cloud_encode_batch(&q, NI_CLOUD_REC_NODE, 10, "ni-one",
+    const int n = ni_cloud_encode_batch(&q, NI_CLOUD_REC_STATS, 10, "ni-one",
                                         buf, sizeof(buf), &sent);
     NI_CHECK(n > 0);
     NI_CHECK(sent == 1);
@@ -521,7 +521,7 @@ static void test_batch_ready_threshold(void)
     NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_CHECK, 0, 0, 1000) == 10);
 
     /* Record (10, ...) does not exist, but the kinds are independent. */
-    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_NODE, 1, 0, 1000) == 0);
+    NI_CHECK(ni_cloud_batch_ready(&q, NI_CLOUD_REC_STATS, 1, 0, 1000) == 0);
 }
 
 static void test_batch_ready_interval(void)
@@ -603,9 +603,9 @@ static void test_encode_write(void)
     NI_CHECK(strstr(buf, "\"count\":2") != NULL);
 
     /* Nodes go through the same envelope. */
-    ni_known_node_t k = mk_node(0xdeadbeefu, NI_CHECK_VALID);
-    ni_cloud_queue_node(&q, &k, 300);
-    const int w = ni_cloud_encode_write(&q, NI_CLOUD_REC_NODE, 1, "ni-one", 43, NULL, 0,
+    ni_proxy_row_t k = mk_node(0xdeadbeefu, NI_CHECK_VALID);
+    ni_cloud_queue_stats(&q, &k, 300);
+    const int w = ni_cloud_encode_write(&q, NI_CLOUD_REC_STATS, 1, "ni-one", 43, NULL, 0,
                                         buf, sizeof(buf), &sent);
     NI_CHECK(w > 0 && sent == 1);
     NI_CHECK(strstr(buf, "\"kind\":\"nodes\"") != NULL);

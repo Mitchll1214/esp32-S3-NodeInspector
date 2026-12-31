@@ -235,11 +235,11 @@ static void test_names(void)
 
 static void test_known_node_roundtrip(void)
 {
-    ni_known_node_t k;
+    ni_proxy_row_t k;
     memset(&k, 0, sizeof(k));
     k.fingerprint = 0x12345678u;
     k.endpoint = 0xABCDEF01u;
-    k.protocol = 1;
+    k.kind = 1;
     k.first_seen = 1700000000u;
     k.last_seen = 1700000100u;
     k.last_check = 1700000200u;
@@ -251,13 +251,13 @@ static void test_known_node_roundtrip(void)
     k.config_crc = 0xFEEDFACEu;
 
     char line[NI_CACHE_LINE_MAX];
-    const int n = ni_known_node_encode(&k, line, sizeof(line));
+    const int n = ni_proxy_row_encode(&k, line, sizeof(line));
     NI_CHECK(n > 0);
-    ni_known_node_t back;
-    NI_CHECK(ni_known_node_decode(line, (size_t)n, &back));
+    ni_proxy_row_t back;
+    NI_CHECK(ni_proxy_row_decode(line, (size_t)n, &back));
     NI_CHECK(back.fingerprint == k.fingerprint);
     NI_CHECK(back.endpoint == k.endpoint);
-    NI_CHECK(back.protocol == k.protocol);
+    NI_CHECK(back.kind == k.kind);
     NI_CHECK(back.first_seen == k.first_seen);
     NI_CHECK(back.last_check == k.last_check);
     NI_CHECK(back.latency_ms == k.latency_ms);
@@ -268,11 +268,11 @@ static void test_known_node_roundtrip(void)
     NI_CHECK(back.config_crc == k.config_crc);
 
     /* Fingerprint 0 is not a valid identity. */
-    NI_CHECK(!ni_known_node_decode("0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0", 30, &back));
+    NI_CHECK(!ni_proxy_row_decode("0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0", 30, &back));
     /* Overflowing a 16-bit column is refused rather than truncated. */
-    NI_CHECK(!ni_known_node_decode("1\t1\t1\t0\t0\t0\t0\t70000\t0\t0\t1\t0", 33, &back));
+    NI_CHECK(!ni_proxy_row_decode("1\t1\t1\t0\t0\t0\t0\t70000\t0\t0\t1\t0", 33, &back));
     /* Missing columns. */
-    NI_CHECK(!ni_known_node_decode("1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1", 21, &back));
+    NI_CHECK(!ni_proxy_row_decode("1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1", 21, &back));
 }
 
 static void test_seen_roundtrip(void)
