@@ -254,6 +254,14 @@ static bool emit_entry(ni_subparse_t *s, const char *l, size_t n)
     while (n > 0 && is_space(l[n - 1])) {
         n--;
     }
+    if (n == 0) {
+        /* A blank line is read and deliberately not a node. Comment lines are
+         * *not* counted here: a subscription's "#profile" header block is
+         * boilerplate, not an ignored entry, and counting it would make
+         * `ignored` depend on how chatty the publisher is. */
+        s->stats.ignored++;
+        return true;
+    }
     if (is_fence_line(l, n)) {
         s->in_fence = !s->in_fence;
         s->stats.ignored++;

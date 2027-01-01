@@ -257,109 +257,15 @@ void ni_mask_secret(const char *secret, char *out, size_t cap)
 /* URI fields                                                                 */
 /* ------------------------------------------------------------------------- */
 
-/* "socks5://user:pass@host:port?query#name" handled generically. The userinfo
- * is everything before the last '@' so credentials may contain '@' in theory.
- * IPv6 targets are bracketed. */
+/* A URI query / port view. The authority itself is cut out by
+ * uri_authority() + split_hostport(); these two fields are all the query and
+ * port helpers need to see. */
 typedef struct {
-    const char *userinfo;
-    size_t userinfo_len;
-    const char *host;
-    size_t host_len;
-    const char *port;      /* digits only */
+    const char *port;      /* digits only, NULL when absent */
     size_t port_len;
-    const char *query;
+    const char *query;     /* without the leading '?' */
     size_t query_len;
-    const char *frag;
-    size_t frag_len;
 } uri_t;
-
-static bool parse_uri(const char *s, size_t len, const char *scheme,
-                      size_t *scheme_len, uri_t *u)
-{
-    memset(u, 0, sizeof(*u));
-    /* `scheme` is the prefix the caller matched, not a canonical name: socks://
-     * and socks5:// have different lengths than the canonical spellings, so
-     * the only thing checked here is the "://" that must follow it. */
-    const size_t sl = strlen(scheme);
-    if (len <= sl + 3 || !ieq_n(s, sl, scheme) ||
-        !(s[sl] == ':' && s[sl + 1] == '/' && s[sl + 2] == '/')) {
-        return false;
-    }
-    *scheme_len = sl;
-    const char *rest = s + sl + 3;
-    size_t rlen = len - sl - 3;
-
-    /* fragment first: the name may contain '/' and '?' */
-    for (size_t i = 0; i < rlen; i++) {
-        if (rest[i] == '#') {
-            u->frag = rest + i + 1;
-            u->frag_len = rlen - i - 1;
-            rlen = i;
-            break;
-        }
-    }
-    for (size_t i = 0; i < rlen; i++) {
-        if (rest[i] == '?') {
-            u->query = rest + i + 1;
-            u->query_len = rlen - i - 1;
-            rlen = i;
-            break;
-        }
-    }
-    /* authority [userinfo@]host[:port] */
-    size_t at = rlen;
-    for (size_t i = rlen; i > 0; i--) {
-        if (rest[i - 1] == '@') {
-            at = i - 1;
-            break;
-        }
-    }
-    const char *auth = rest;
-    size_t alen = rlen;
-    if (at != rlen) {
-        /* userinfo may be absent: the proxy needs no auth */
-        u->userinfo = rest;
-        u->userinfo_len = at;
-        auth = rest + at + 1;
-        alen = rlen - at - 1;
-    }
-    if (alen == 0) {
-        return false;
-    }
-    if (auth[0] == '[') {
-        size_t close = 0;
-        for (size_t i = 1; i < alen; i++) {
-            if (auth[i] == ']') {
-                close = i;
-                break;
-            }
-        }
-        if (close == 0) {
-            return false;
-        }
-        u->host = auth + 1;
-        u->host_len = close - 1;
-        if (close + 1 < alen && auth[close + 1] == ':') {
-            u->port = auth + close + 2;
-            u->port_len = alen - close - 2;
-        }
-    } else {
-        size_t colon = alen;
-        for (size_t i = alen; i > 0; i--) {
-            if (auth[i - 1] == ':') {
-                colon = i - 1;
-                break;
-            }
-        }
-        u->host = auth;
-        u->host_len = colon == alen ? alen : colon;
-        if (colon != alen) {
-            u->port = auth + colon + 1;
-            u->port_len = alen - colon - 1;
-        }
-    }
-    return u->host_len > 0;
-}
 
 /* Read the +3-byte UTF-8 in %XX form, else the raw byte. */
 static size_t pct_decode(const char *s, size_t len, char *out, size_t cap)
@@ -568,145 +474,34 @@ static ni_node_status_t node_finish(ni_node_status_t st, ni_node_t *n)
     return st;
 }
 
-/* An HTTP/HTTPS/SOCKS proxy URI:
- *
- *   socks5://user:pass@host:1080#name
- *   http://user:pass@host:8080?sni=x.example&tls=true#name
- *   host:1080                      (bare endpoint, `kind` from the caller)
- *
- * The userinfo is the proxy credential: `user:pass`, percent-decoded. A URI
- * without one is legal for HTTP proxies (and for SOCKS servers that need no
- * auth), so it is not an error.
- */
-static ni_node_status_t parse_proxy_uri(const char *line, size_t len, size_t slen,
-                                        ni_node_t *n, ni_protocol_t kind)
+/* ------------------------------------------------------------------------- */
+/* scheme detection                                                           */
+/* ------------------------------------------------------------------------- */
+
+/* A scheme is "letters, digits, '+' '-' '.'" starting with a letter (RFC 3986).
+ * The test is applied to the text *before* the ':' so `198.51.100.7:3128` (a
+ * bare endpoint) and `[2001:db8::1]:8080` (a bracketed IPv6 literal) are never
+ * mistaken for one. */
+static bool scheme_token(const char *s, size_t slen)
 {
-    /* The scheme text is a view into `line`, so parse_uri() gets it bracketed
-     * by the caller-matched length rather than through strlen: aliases such
-     * as `socks://` are shorter than the canonical `socks5`. */
-    char scheme[16];
-    if (slen == 0 || slen >= sizeof(scheme)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "uri");
-        return n->status;
+    if (slen == 0 || slen > 16) {
+        return false;
     }
-    memcpy(scheme, line, slen);
-    scheme[slen] = '\0';
-    /* The protocol is known even when the authority is unusable: a
-     * CONFIG_ERROR node must stay attributable to its protocol. */
-    n->protocol = kind;
-
-    uri_t u;
-    size_t sl = 0;
-    if (!parse_uri(line, len, scheme, &sl, &u)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "uri");
-        return n->status;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z'))) {
+        return false;
     }
-    set_str(n->server, sizeof(n->server), u.host, u.host_len);
-    /* Percent-decode the credential: proxy passwords legally contain '@', ':'
-     * and '/'. The userinfo is *not* split at ':': the whole thing is one
-     * credential, and the checker splits user/pass when it answers a 407 or a
-     * SOCKS5 auth request. */
-    if (u.userinfo_len > 0) {
-        pct_decode(u.userinfo, u.userinfo_len, n->credential, sizeof(n->credential));
-    }
-    pct_decode(u.frag, u.frag_len, n->name, sizeof(n->name));
-
-    /* `tls=1` / `sni=` turn a plain http:// (or socks5://) line into a TLS
-     * tunnel; an https:// scheme does that on its own. A transport the URI
-     * names (ws, grpc, ...) is one the device does not speak for a proxy. */
-    char type[16];
-    char sec[8];
-    q_str(&u, "type", type, sizeof(type));
-    n->transport = type[0] ? parse_transport(type) : NI_TRANSPORT_NONE;
-    q_str(&u, "security", sec, sizeof(sec));
-    if (sec[0] != '\0') {
-        n->security = parse_security(sec);
-    } else {
-        n->security = q_bool(&u, "tls", false) || kind == NI_PROTO_HTTPS ? NI_SECURITY_TLS
-                                                                         : NI_SECURITY_NONE;
-    }
-    q_str(&u, "sni", n->sni, sizeof(n->sni));
-    if (n->sni[0] == '\0') {
-        q_str(&u, "serverName", n->sni, sizeof(n->sni));
-    }
-    if (n->sni[0] == '\0') {
-        q_str(&u, "peer", n->sni, sizeof(n->sni));
-    }
-    q_str(&u, "alpn", n->alpn, sizeof(n->alpn));
-    n->allow_insecure = q_bool(&u, "allowInsecure", false) ||
-                        q_bool(&u, "insecure", false);
-    if (!parse_port(&u, default_port(kind, n->security), &n->port)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "bad port");
-        return n->status;
-    }
-    if (n->server[0] == '\0') {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "missing host");
-        return n->status;
-    }
-    return node_finish(classify(n), n);
-}
-
-/* A bare `host:port` line: the shape a plain exported proxy list has, with no
- * scheme on any line. Defaults to HTTP because that is what such a list is
- * when the source does not say otherwise (the caller may pass another kind). */
-static ni_node_status_t parse_bare(const char *line, size_t len, ni_node_t *n,
-                                   ni_protocol_t kind)
-{
-    n->protocol = kind;
-    /* IPv6 literals are bracketed in this shape: [::1]:3128 */
-    const char *host = line;
-    size_t host_len = len;
-    const char *port = NULL;
-    size_t port_len = 0;
-    if (len > 0 && line[0] == '[') {
-        for (size_t i = 1; i < len; i++) {
-            if (line[i] == ']') {
-                host = line + 1;
-                host_len = i - 1;
-                if (i + 1 < len && line[i + 1] == ':') {
-                    port = line + i + 2;
-                    port_len = len - i - 2;
-                }
-                break;
-            }
-        }
-    } else {
-        for (size_t i = len; i > 0; i--) {
-            if (line[i - 1] == ':') {
-                host = line;
-                host_len = i - 1;
-                port = line + i;
-                port_len = len - i;
-                break;
-            }
+    for (size_t i = 1; i < slen; i++) {
+        const char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) {
+            return false;
         }
     }
-    set_str(n->server, sizeof(n->server), host, host_len);
-    uri_t u;
-    memset(&u, 0, sizeof(u));
-    u.port = port;
-    u.port_len = port_len;
-    if (n->server[0] == '\0' || port_len == 0) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "bad address");
-        return n->status;
-    }
-    if (!parse_port(&u, 0, &n->port)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "bad port");
-        return n->status;
-    }
-    n->security = kind == NI_PROTO_HTTPS ? NI_SECURITY_TLS : NI_SECURITY_NONE;
-    n->transport = NI_TRANSPORT_NONE;
-    return node_finish(classify(n), n);
+    return true;
 }
 
-/* Scheme → protocol. `None` means "not a scheme this device speaks": the line
- * is classified NOT_TARGET and only its endpoint is recorded. */
+/* Scheme → protocol. `false` means "a scheme, but not one this device
+ * speaks": the line is counted NOT_TARGET and never checked. */
 static bool scheme_protocol(const char *s, size_t slen, ni_protocol_t *out)
 {
     if (ieq_n(s, slen, "http")) {
@@ -726,34 +521,242 @@ static bool scheme_protocol(const char *s, size_t slen, ni_protocol_t *out)
     return true;
 }
 
-static ni_node_status_t parse_other(const char *line, size_t len, ni_node_t *n,
-                                    const char *scheme, size_t slen)
+/* ------------------------------------------------------------------------- */
+/* authority                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* Split `host[:port]` out of an authority with the userinfo already removed.
+ * A bracketed IPv6 literal keeps its brackets off the stored host. `port`
+ * stays NULL when the authority carries none. */
+static void split_hostport(const char *auth, size_t alen, const char **host,
+                           size_t *host_len, const char **port, size_t *port_len)
+{
+    *host = auth;
+    *host_len = alen;
+    *port = NULL;
+    *port_len = 0;
+    if (alen > 0 && auth[0] == '[') {
+        for (size_t i = 1; i < alen; i++) {
+            if (auth[i] == ']') {
+                *host = auth + 1;
+                *host_len = i - 1;
+                if (i + 1 < alen && auth[i + 1] == ':') {
+                    *port = auth + i + 2;
+                    *port_len = alen - i - 2;
+                }
+                return;
+            }
+        }
+        return; /* no closing bracket: one malformed host, rejected downstream */
+    }
+    for (size_t i = alen; i > 0; i--) {
+        if (auth[i - 1] == ':') {
+            *host_len = i - 1;
+            *port = auth + i;
+            *port_len = alen - i;
+            return;
+        }
+    }
+}
+
+/* The authority of a scheme URI: everything after `scheme://`, minus the query
+ * and the fragment (the name may legally contain '/' and '?', so the fragment
+ * is cut first). `*userinfo` stays NULL when there is no '@'. */
+static bool uri_authority(const char *line, size_t len, size_t slen, const char **auth,
+                          size_t *alen, const char **userinfo, size_t *ulen)
+{
+    *userinfo = NULL;
+    *ulen = 0;
+    const char *rest = line + slen + 3;
+    size_t rlen = len - slen - 3;
+    for (size_t i = 0; i < rlen; i++) {
+        if (rest[i] == '#') {
+            rlen = i;
+            break;
+        }
+    }
+    for (size_t i = 0; i < rlen; i++) {
+        if (rest[i] == '?') {
+            rlen = i;
+            break;
+        }
+    }
+    /* The *last* '@' separates the userinfo: proxy passwords may contain one. */
+    size_t at = rlen;
+    for (size_t i = rlen; i > 0; i--) {
+        if (rest[i - 1] == '@') {
+            at = i - 1;
+            break;
+        }
+    }
+    if (at != rlen) {
+        *userinfo = rest;
+        *ulen = at;
+        rest += at + 1;
+        rlen -= at + 1;
+    }
+    *auth = rest;
+    *alen = rlen;
+    return rlen > 0;
+}
+
+/* Store `userinfo` as the credential when the URI carries one. The whole text
+ * is one credential, not split at ':': the checker splits user/pass when it
+ * answers a 407 or a SOCKS5 auth request. */
+static void take_credential(ni_node_t *n, const char *userinfo, size_t ulen)
+{
+    if (userinfo != NULL && ulen > 0) {
+        pct_decode(userinfo, ulen, n->credential, sizeof(n->credential));
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* parsing                                                                    */
+/* ------------------------------------------------------------------------- */
+
+/* An HTTP / HTTPS / SOCKS proxy URI:
+ *
+ *   socks5://user:pass@host:1080#name
+ *   http://host:8080?tls=1&sni=x.example#name
+ *
+ * A missing userinfo is legal: HTTP proxies and SOCKS servers may need no
+ * auth at all. */
+static ni_node_status_t parse_proxy_uri(const char *line, size_t len, size_t slen,
+                                        ni_node_t *n, ni_protocol_t kind)
+{
+    /* The protocol is known even when the authority is unusable: a
+     * CONFIG_ERROR node must stay attributable to its protocol. */
+    n->protocol = kind;
+    const char *auth;
+    size_t alen;
+    const char *userinfo;
+    size_t ulen;
+    if (!uri_authority(line, len, slen, &auth, &alen, &userinfo, &ulen)) {
+        set_reason(n, "missing host");
+        return n->status;
+    }
+    const char *host;
+    size_t host_len;
+    const char *port;
+    size_t port_len;
+    split_hostport(auth, alen, &host, &host_len, &port, &port_len);
+    set_str(n->server, sizeof(n->server), host, host_len);
+    take_credential(n, userinfo, ulen);
+    if (n->server[0] == '\0') {
+        set_reason(n, "missing host");
+        return n->status;
+    }
+
+    /* The query carries the transport and TLS knobs; nothing else in it is
+     * identity. It is read through the whole raw line because it sits after
+     * the authority that was just cut out. */
+    char type[16] = {0};
+    char sec[16] = {0};
+    char sni[80] = {0};
+    char alpn[32] = {0};
+    bool tls = false;
+    bool insecure = false;
+    const char *q = memchr(line, '?', len);
+    const char *hash = memchr(line, '#', len);
+    if (q != NULL && (hash == NULL || q < hash)) {
+        uri_t u = {0};
+        u.query = q + 1;
+        u.query_len = (size_t)((hash != NULL ? hash : line + len) - (q + 1));
+        q_str(&u, "type", type, sizeof(type));
+        q_str(&u, "security", sec, sizeof(sec));
+        q_str(&u, "sni", sni, sizeof(sni));
+        q_str(&u, "alpn", alpn, sizeof(alpn));
+        tls = q_bool(&u, "tls", false);
+        insecure = q_bool(&u, "allowInsecure", false) || q_bool(&u, "insecure", false);
+    }
+    n->transport = type[0] != '\0' ? parse_transport(type) : NI_TRANSPORT_NONE;
+    /* An explicit `security=` wins; otherwise https:// is a TLS tunnel on its
+     * own and `tls=1` asks for one explicitly. */
+    n->security = sec[0] != '\0'
+                      ? parse_security(sec)
+                      : (tls || kind == NI_PROTO_HTTPS ? NI_SECURITY_TLS : NI_SECURITY_NONE);
+    set_str(n->sni, sizeof(n->sni), sni, strlen(sni));
+    set_str(n->alpn, sizeof(n->alpn), alpn, strlen(alpn));
+    n->allow_insecure = insecure;
+
+    uri_t port_u = {0};
+    port_u.port = port;
+    port_u.port_len = port_len;
+    if (!parse_port(&port_u, default_port(kind, n->security), &n->port)) {
+        set_reason(n, "bad port");
+        return n->status;
+    }
+    if (hash != NULL) {
+        pct_decode(hash + 1, len - (size_t)(hash + 1 - line), n->name, sizeof(n->name));
+    }
+    return node_finish(classify(n), n);
+}
+
+/* A bare `host:port` line: the shape a plain exported proxy list has, with no
+ * scheme on any line. Defaults to HTTP because that is what such a list is
+ * when the source does not say otherwise (the caller may pass another kind). */
+static ni_node_status_t parse_bare(const char *line, size_t len, ni_node_t *n,
+                                   ni_protocol_t kind)
+{
+    n->protocol = kind;
+    const char *host;
+    size_t host_len;
+    const char *port;
+    size_t port_len;
+    split_hostport(line, len, &host, &host_len, &port, &port_len);
+    set_str(n->server, sizeof(n->server), host, host_len);
+    if (n->server[0] == '\0' || port_len == 0) {
+        set_reason(n, "bad address");
+        return n->status;
+    }
+    uri_t u = {0};
+    u.port = port;
+    u.port_len = port_len;
+    if (!parse_port(&u, 0, &n->port)) {
+        set_reason(n, "bad port");
+        return n->status;
+    }
+    n->security = kind == NI_PROTO_HTTPS ? NI_SECURITY_TLS : NI_SECURITY_NONE;
+    n->transport = NI_TRANSPORT_NONE;
+    return node_finish(classify(n), n);
+}
+/* A scheme this device does not speak (vless, trojan, ss, hysteria2, ...).
+ * The line is counted, never checked: its authority section is not ours to
+ * validate. Server/port are still recorded when the shape allows, because
+ * endpoint reuse is worth counting even for lines that never reach the queue;
+ * they are deliberately *not* classified, since a native protocol carries its
+ * own transport and security vocabulary and a verdict here would be a guess. */
+static ni_node_status_t parse_other(const char *line, size_t len, size_t slen,
+                                    ni_node_t *n)
 {
     n->protocol = NI_PROTO_OTHER;
     n->status = NI_NODE_NOT_TARGET;
-    snprintf(n->reason, sizeof(n->reason), "%.8s", scheme);
-    /* Server/port are still extracted when the shape allows: statistics on
-     * endpoint reuse are useful even for lines we never check.
-     *
-     * `scheme` is a view into `line`, not NUL-terminated, so the scheme is
-     * copied out before handing it to parse_uri() (which does strlen). A line
-     * like tuic://user@host:443 hides the host behind userinfo, which
-     * parse_uri already handles. */
-    char name[16];
-    if (slen == 0 || slen >= sizeof(name)) {
-        return n->status;
-    }
-    memcpy(name, scheme, slen);
-    name[slen] = '\0';
-    uri_t u;
-    size_t dummy = 0;
-    if (parse_uri(line, len, name, &dummy, &u)) {
-        set_str(n->server, sizeof(n->server), u.host, u.host_len);
+    snprintf(n->reason, sizeof(n->reason), "%.8s", line);
+    const char *auth;
+    size_t alen;
+    const char *userinfo;
+    size_t ulen;
+    if (uri_authority(line, len, slen, &auth, &alen, &userinfo, &ulen)) {
+        const char *host;
+        size_t host_len;
+        const char *port;
+        size_t port_len;
+        split_hostport(auth, alen, &host, &host_len, &port, &port_len);
+        set_str(n->server, sizeof(n->server), host, host_len);
+        take_credential(n, userinfo, ulen);
+        uri_t u = {0};
+        u.port = port;
+        u.port_len = port_len;
         uint16_t p = 0;
         if (parse_port(&u, 0, &p)) {
             n->port = p;
         }
     }
+    const char *hash = memchr(line, '#', len);
+    if (hash != NULL) {
+        pct_decode(hash + 1, len - (size_t)(hash + 1 - line), n->name, sizeof(n->name));
+    }
+    finalize(n);
     return n->status;
 }
 
@@ -767,9 +770,16 @@ ni_node_status_t ni_node_parse_line(const char *line, size_t len, ni_node_t *out
     if (line == NULL) {
         return out->status;
     }
+    /* A UTF-8 BOM is tolerated at the very front (Windows-saved lists). The
+     * check is on the byte triplet, not on each byte separately, so a line
+     * legitimately starting with a Latin-1 character keeps it. */
+    if (len >= 3 && (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB &&
+        (unsigned char)line[2] == 0xBF) {
+        line += 3;
+        len -= 3;
+    }
     while (len > 0 && (line[0] == ' ' || line[0] == '\t' || line[0] == '\r' ||
-                       line[0] == '\n' || line[0] == '\xEF' || line[0] == '\xBB' ||
-                       line[0] == '\xBF')) {
+                       line[0] == '\n')) {
         line++;
         len--;
     }
@@ -783,30 +793,21 @@ ni_node_status_t ni_node_parse_line(const char *line, size_t len, ni_node_t *out
 
     const char *colon = memchr(line, ':', len);
     if (colon == NULL) {
-        /* No scheme at all: `host:port` is the bare shape. A line with no
-         * colon cannot be a proxy endpoint. */
+        /* No ':' at all: not a URI and not a `host:port` endpoint. */
         set_reason(out, "no scheme");
         return out->status;
     }
     const size_t slen = (size_t)(colon - line);
-
+    /* Only a token that can be a scheme, followed by "//", is a URI. Everything
+     * else is a bare endpoint: `198.51.100.7:3128` and `[2001:db8::1]:8080`
+     * both carry a ':' long before any port. */
+    if (!scheme_token(line, slen) || len <= slen + 2 || line[slen + 1] != '/' ||
+        line[slen + 2] != '/') {
+        return parse_bare(line, len, out, NI_PROTO_HTTP);
+    }
     ni_protocol_t kind = NI_PROTO_HTTP;
     if (scheme_protocol(line, slen, &kind)) {
-        if (!(len > slen + 2 && line[slen + 1] == '/' && line[slen + 2] == '/')) {
-            set_reason(out, "uri");
-            return out->status;
-        }
         return parse_proxy_uri(line, len, slen, out, kind);
     }
-    /* Anything else that claims a scheme is a protocol this device does not
-     * speak: counted as NOT_TARGET, never checked. A line whose prefix is not
-     * a scheme at all (an IPv4 address, `user:pass@host:port`) is a bare
-     * endpoint. The `user:pass@` form keeps its host behind userinfo, so it is
-     * handled by parse_other() rather than mis-read as host "user". */
-    const bool scheme_like = len > slen + 2 && line[slen + 1] == '/' && line[slen + 2] == '/';
-    if (scheme_like || memchr(line, '@', len) != NULL || memchr(line, '[', len) != NULL ||
-        line[0] < '0' || line[0] > '9') {
-        return parse_other(line, len, out, line, slen);
-    }
-    return parse_bare(line, len, out, kind);
+    return parse_other(line, len, slen, out);
 }

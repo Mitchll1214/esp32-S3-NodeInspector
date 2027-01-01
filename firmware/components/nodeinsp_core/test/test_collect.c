@@ -107,13 +107,13 @@ static void test_txt_body(void)
     };
     ni_collect_stats_t st;
     NI_CHECK(ni_collect_body(&cfg, TXT_BODY, strlen(TXT_BODY), &st));
-    /* VLESS, Trojan and the (valid) VMess payload parse OK; ss is
-     * recognised-but-not-target; prose is never a candidate; the repeated
-     * VLESS line is counted once as an intra-source duplicate. */
+    /* Every line of TXT_BODY is now a supported proxy: four OK nodes, the
+     * repeated one counted as an intra-source duplicate, the prose dropped and
+     * the foreign scheme counted NOT_TARGET. */
     NI_CHECK(st.parse.format == NI_SUB_FMT_TXT);
     NI_CHECK(st.parse.ok == 4);
-    NI_CHECK(st.parse.not_target == 0);
-    NI_CHECK(st.parse.ignored >= 3); /* header + prose + intra-source dup */
+    NI_CHECK(st.parse.not_target == 1); /* vless:// */
+    NI_CHECK(st.parse.ignored == 3);    /* header + prose + intra-source dup */
     NI_CHECK(st.parse.duplicates == 1); /* the repeated VLESS line */
     NI_CHECK(st.ingested == 4);
     NI_CHECK(sink.calls == 4);
@@ -149,10 +149,10 @@ static void test_known_suppresses(void)
     /* Seed the memo with the exact entries TXT_BODY carries (fragments
      * included: config_crc is over the raw line). */
     const char *seeds[] = {
-        "vless://" UUID1 "@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#Tokyo",
-        "trojan://pass@trojan.example.net:443?sni=trojan.example.net#TR",
-        "ss://aes-128-gcm:0123456789abcdef@1.2.3.4:8388#SS",
-        "vmess://eyJ2IjoiMiIsInBzIjoiVk0iLCJhZGQiOiJ2bWVzcy5leGFtcGxlLm9yZyIsInBvcnQiOiI0NDMiLCJpZCI6IjExMTExMTExLTExMTEtMTExMS0xMTExLTExMTExMTExMTExMSIsIm5ldCI6IndzIiwidGxzIjoidGxzIn0=",
+        "http://user:pass@proxy.example.com:8080#Tokyo",
+        "socks5://user:pass@socks.example.net:1080#SOCKS",
+        "https://secure.example.org:443#TLS",
+        "198.51.100.7:3128",
     };
     ni_node_t n;
     for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); i++) {
@@ -160,10 +160,10 @@ static void test_known_suppresses(void)
         memo_add(&memo, n.fingerprint, ni_collect_config_crc(seeds[i], strlen(seeds[i])));
     }
     /* A different fragment name must not change the fingerprint. */
-    const char *vless_named =
-        "vless://" UUID1 "@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#other";
+    const char *named =
+        "http://user:pass@proxy.example.com:8080#other";
     ni_node_t n2;
-    NI_CHECK(ni_node_parse_line(vless_named, strlen(vless_named), &n2) == NI_NODE_OK);
+    NI_CHECK(ni_node_parse_line(named, strlen(named), &n2) == NI_NODE_OK);
     NI_CHECK(memo.fp[0] == n2.fingerprint);
 
     /* A re-fetch of the same body is fully suppressed. */

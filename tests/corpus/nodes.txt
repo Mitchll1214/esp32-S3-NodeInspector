@@ -13,13 +13,13 @@ http://user:pass@http-auth.example.com:8080#HTTP-AUTH
 http://http-plain.example.net:3128#HTTP-PLAIN
 http://user:pass@http-tls.example.com:8443?tls=1&sni=http-tls.example.com#HTTP-TLS
 http://http-insecure.example.com:8080?tls=1&allowInsecure=1&alpn=h2#HTTP-TLS-INSECURE
-# Bare `host:port` lines are the plain proxy-list shape and default to HTTP.
-198.51.100.7:3128
-[2001:db8::1]:8080
 
 # --- HTTPS: the scheme implies the TLS tunnel ----------------------------
 https://user:pass@https-proxy.example.com:443#HTTPS
 https://https-default.example.com#HTTPS-DEFAULT-PORT
+# Bare `host:port` lines are the plain proxy-list shape and default to HTTP.
+198.51.100.7:3128
+[2001:db8::1]:8080
 
 # --- SOCKS: supported set ------------------------------------------------
 socks5://user:pass@198.51.100.20:1080#SOCKS5
