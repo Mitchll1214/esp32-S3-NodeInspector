@@ -144,12 +144,6 @@ static void set_reason(ni_node_t *n, const char *why)
     set_str(n->reason, sizeof(n->reason), why, strlen(why));
 }
 
-/* Set from a NUL-terminated string. */
-static void set_cstr(char *dst, size_t cap, const char *src)
-{
-    set_str(dst, cap, src, src ? strlen(src) : 0);
-}
-
 static bool ieq_n(const char *a, size_t alen, const char *b)
 {
     const size_t blen = strlen(b);
