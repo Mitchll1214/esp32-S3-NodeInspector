@@ -68,9 +68,10 @@ static void check_invariant(const ni_subparse_stats_t *st)
              st->candidates);
 }
 
-/* One OK line per branch: HTTP with auth, HTTPS (TLS implied), SOCKS5, a bare
- * endpoint, an UNSUPPORTED transport, a CONFIG_ERROR, a foreign scheme and a
- * repeat of the first line. */
+/* One OK line per branch: HTTP with auth, HTTPS (TLS implied), SOCKS5, an
+ * UNSUPPORTED transport, a foreign scheme and a repeat of the first line. A
+ * bare `host:port` line carries no scheme, so the container treats it as
+ * prose — it is deliberately here to pin that it is *not* a candidate. */
 static const char *TXT =
     "#profile-title: demo\n"
     "#subscription-userinfo: upload=1; download=2\n"
@@ -90,16 +91,16 @@ static void test_txt(void)
     sink_t s;
     run(TXT, strlen(TXT), NI_SUB_FMT_UNKNOWN, 0, &st, &s);
     NI_CHECK(st.format == NI_SUB_FMT_TXT);
-    NI_CHECK(st.candidates == 8); /* 5 ok + 1 config error + 1 unsupported + 1 foreign */
-    NI_CHECK(st.ok == 5);         /* http, https, socks5, bare endpoint (+ the repeat) */
+    NI_CHECK(st.candidates == 6); /* 4 ok + 1 unsupported + 1 foreign */
+    NI_CHECK(st.ok == 4);         /* http, https, socks5 (+ the repeat) */
     NI_CHECK(st.not_target == 1); /* vless:// */
-    NI_CHECK(st.config_error == 1); /* the prose-ish "garbage line ..." */
+    NI_CHECK(st.config_error == 0); /* the bare line and the prose are both ignored */
     NI_CHECK(st.unsupported == 1);  /* type=ws */
     NI_CHECK(st.duplicates == 0);   /* dedup off in this run */
-    NI_CHECK(st.ignored == 3);      /* 2 headers + 1 blank */
+    NI_CHECK(st.ignored == 4);      /* 1 blank + bare + prose + the repeat */
     NI_CHECK(st.bytes == strlen(TXT));
     check_invariant(&st);
-    NI_CHECK(s.count_total == 6); /* OK, OK, OK, OK, CONFIG_ERROR, UNSUPPORTED, NOT_TARGET */
+    NI_CHECK(s.count_total == 5); /* OK, OK, OK, UNSUPPORTED, NOT_TARGET */
     NI_CHECK(s.proto == NI_PROTO_HTTP);
     /* sink.first holds at most 63 chars, so compare the URI head. */
     NI_CHECK(strncmp(s.first, "http://u:p@a.example:8080", 25) == 0);
@@ -216,9 +217,11 @@ static void test_yaml(void)
     NI_CHECK(st.ok == 1);
     /* "- name: direct" and its continuation "type: direct" are one map
      * entry; "- {name: us1, ...}" is another; the quoted URI is the third.
-     * The map entries carry no scheme, so they end up CONFIG_ERROR; only the
-     * URI entry is forwarded to the sink. */
-    NI_CHECK(st.config_error == 1);
+     * A map entry carries no URI, so it can never be re-checked from the
+     * cache: it is counted UNSUPPORTED, not CONFIG_ERROR. Only the URI entry
+     * is forwarded to the sink. */
+    NI_CHECK(st.unsupported == 1);
+    NI_CHECK(st.config_error == 0);
     NI_CHECK(s.count_total == 1); /* only the URI entry is forwarded */
     check_invariant(&st);
 }
@@ -343,7 +346,9 @@ static void test_empty_and_bad_init(void)
 static void test_foreign_scheme_in_container(void)
 {
     /* A foreign scheme (vless://) is one TXT line and must still be counted
-     * whole, then classified NOT_TARGET by the node parser. */
+     * whole, then classified NOT_TARGET by the node parser. A NOT_TARGET node
+     * *is* handed to the sink (the collector decides what to do with it), so
+     * the sink sees exactly one call and it is the foreign line. */
     const char *body =
         "vless://b831381d-6324-4d53-ad4f-8cda48b30811@a.example:443"
         "?security=tls&type=ws&path=%2Fws#v\n";
@@ -353,7 +358,8 @@ static void test_foreign_scheme_in_container(void)
     NI_CHECK(st.candidates == 1);
     NI_CHECK(st.not_target == 1);
     NI_CHECK(st.ok == 0);
-    NI_CHECK(s.count_total == 0); /* never reaches the ingest sink */
+    NI_CHECK(s.count_total == 1);
+    NI_CHECK(s.last == NI_NODE_NOT_TARGET);
 }
 
 int main(void)

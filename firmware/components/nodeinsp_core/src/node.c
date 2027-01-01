@@ -479,9 +479,8 @@ static ni_node_status_t node_finish(ni_node_status_t st, ni_node_t *n)
 /* ------------------------------------------------------------------------- */
 
 /* A scheme is "letters, digits, '+' '-' '.'" starting with a letter (RFC 3986).
- * The test is applied to the text *before* the ':' so `198.51.100.7:3128` (a
- * bare endpoint) and `[2001:db8::1]:8080` (a bracketed IPv6 literal) are never
- * mistaken for one. */
+ * The test is applied to the text *before* the ':' of a `scheme://` prefix, so
+ * the host part of a URI (`h.example:443`) is never read as a scheme. */
 static bool scheme_token(const char *s, size_t slen)
 {
     if (slen == 0 || slen > 16) {
@@ -656,9 +655,21 @@ static ni_node_status_t parse_proxy_uri(const char *line, size_t len, size_t sle
     char alpn[32] = {0};
     bool tls = false;
     bool insecure = false;
-    const char *q = memchr(line, '?', len);
     const char *hash = memchr(line, '#', len);
-    if (q != NULL && (hash == NULL || q < hash)) {
+    /* The query ends at the fragment when there is one, and the raw line is
+     * cut there too: a name may legally contain '?' or '/' and must not leak
+     * into parsing. */
+    const char *q = NULL;
+    for (size_t i = 0; i < len && (hash == NULL || line + i < hash); i++) {
+        if (line[i] == '?') {
+            q = line + i;
+            break;
+        }
+    }
+    if (hash != NULL) {
+        len = (size_t)(hash - line);
+    }
+    if (q != NULL) {
         uri_t u = {0};
         u.query = q + 1;
         u.query_len = (size_t)((hash != NULL ? hash : line + len) - (q + 1));
@@ -692,34 +703,6 @@ static ni_node_status_t parse_proxy_uri(const char *line, size_t len, size_t sle
     return node_finish(classify(n), n);
 }
 
-/* A bare `host:port` line: the shape a plain exported proxy list has, with no
- * scheme on any line. Defaults to HTTP because that is what such a list is
- * when the source does not say otherwise (the caller may pass another kind). */
-static ni_node_status_t parse_bare(const char *line, size_t len, ni_node_t *n,
-                                   ni_protocol_t kind)
-{
-    n->protocol = kind;
-    const char *host;
-    size_t host_len;
-    const char *port;
-    size_t port_len;
-    split_hostport(line, len, &host, &host_len, &port, &port_len);
-    set_str(n->server, sizeof(n->server), host, host_len);
-    if (n->server[0] == '\0' || port_len == 0) {
-        set_reason(n, "bad address");
-        return n->status;
-    }
-    uri_t u = {0};
-    u.port = port;
-    u.port_len = port_len;
-    if (!parse_port(&u, 0, &n->port)) {
-        set_reason(n, "bad port");
-        return n->status;
-    }
-    n->security = kind == NI_PROTO_HTTPS ? NI_SECURITY_TLS : NI_SECURITY_NONE;
-    n->transport = NI_TRANSPORT_NONE;
-    return node_finish(classify(n), n);
-}
 /* A scheme this device does not speak (vless, trojan, ss, hysteria2, ...).
  * The line is counted, never checked: its authority section is not ours to
  * validate. Server/port are still recorded when the shape allows, because
@@ -792,18 +775,16 @@ ni_node_status_t ni_node_parse_line(const char *line, size_t len, ni_node_t *out
     }
 
     const char *colon = memchr(line, ':', len);
-    if (colon == NULL) {
-        /* No ':' at all: not a URI and not a `host:port` endpoint. */
+    const size_t slen = colon != NULL ? (size_t)(colon - line) : 0;
+    /* Only `scheme://` is a proxy line. A bare `host:port` carries no scheme,
+     * so nothing says what it speaks (or that it is a proxy at all); the
+     * container answers the same way and never forwards one. That verdict is
+     * the same one the Rust core reports, and the two stay interchangeable
+     * only if it is spelled the same on both sides. */
+    if (colon == NULL || !scheme_token(line, slen) || len <= slen + 2 ||
+        line[slen + 1] != '/' || line[slen + 2] != '/') {
         set_reason(out, "no scheme");
         return out->status;
-    }
-    const size_t slen = (size_t)(colon - line);
-    /* Only a token that can be a scheme, followed by "//", is a URI. Everything
-     * else is a bare endpoint: `198.51.100.7:3128` and `[2001:db8::1]:8080`
-     * both carry a ':' long before any port. */
-    if (!scheme_token(line, slen) || len <= slen + 2 || line[slen + 1] != '/' ||
-        line[slen + 2] != '/') {
-        return parse_bare(line, len, out, NI_PROTO_HTTP);
     }
     ni_protocol_t kind = NI_PROTO_HTTP;
     if (scheme_protocol(line, slen, &kind)) {

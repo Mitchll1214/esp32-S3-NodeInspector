@@ -101,10 +101,13 @@ bool ni_uuid_valid(const char *s);
 
 /*
  * Parse one line of a proxy list: an `http://`, `https://`, `socks4://`,
- * `socks4a://`, `socks5://` (or `socks://`, `socks5h://`) URI, or a bare
- * `host:port` endpoint. `line` need not be NUL-terminated; `len` bounds it.
- * Leading/trailing spaces and \r are tolerated. Returns the status stored in
- * `out`.
+ * `socks4a://`, `socks5://` (or `socks://`, `socks5h://`) URI. `line` need not
+ * be NUL-terminated; `len` bounds it. Leading/trailing spaces and \r are
+ * tolerated. Returns the status stored in `out`.
+ *
+ * A line without a `scheme://` prefix — including a bare `host:port` — is a
+ * CONFIG_ERROR named "no scheme": nothing on such a line says what it speaks,
+ * and the container never forwards one.
  *
  * On NI_NODE_OK / NI_NODE_UNSUPPORTED / NI_NODE_NOT_TARGET the identity fields
  * are filled; on CONFIG_ERROR they may be partial.

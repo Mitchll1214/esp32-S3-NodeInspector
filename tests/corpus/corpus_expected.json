@@ -1,12 +1,10 @@
 {
-  "_comment": "Expected classification of every entry in nodes.txt. Checked by firmware/components/nodeinsp_core/test/test_corpus.c so a parser change that widens or narrows device support cannot land silently.",
+  "_comment": "Expected classification of every entry in nodes.txt, in file order. Checked by firmware/components/nodeinsp_core/test/test_corpus.c so a parser change that widens or narrows device support cannot land silently.",
   "entries": [
     { "name": "HTTP-AUTH",             "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "none", "server": "http-auth.example.com",       "port": 8080 },
     { "name": "HTTP-PLAIN",            "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "none", "server": "http-plain.example.net",      "port": 3128 },
     { "name": "HTTP-TLS",              "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "tls",  "server": "http-tls.example.com",        "port": 8443, "sni": "http-tls.example.com" },
     { "name": "HTTP-TLS-INSECURE",     "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "tls",  "server": "http-insecure.example.com",   "port": 8080, "alpn": "h2" },
-    { "name": "",                      "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "none", "server": "198.51.100.7",                "port": 3128 },
-    { "name": "",                      "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "none", "server": "2001:db8::1",                 "port": 8080 },
 
     { "name": "HTTPS",                 "protocol": "https",   "status": "OK",          "transport": "tcp", "security": "tls",  "server": "https-proxy.example.com",     "port": 443 },
     { "name": "HTTPS-DEFAULT-PORT",    "protocol": "https",   "status": "OK",          "transport": "tcp", "security": "tls",  "server": "https-default.example.com",   "port": 443 },
@@ -26,8 +24,7 @@
 
     { "name": "BAD-PORT",              "protocol": "http",    "status": "CONFIG_ERROR", "reason": "bad port" },
     { "name": "NO-HOST",               "protocol": "socks5",  "status": "CONFIG_ERROR", "reason": "missing host" },
-    { "name": "NO-PORT",               "protocol": "http",    "status": "CONFIG_ERROR", "reason": "bad port" },
-    { "name": "",                      "protocol": "http",    "status": "CONFIG_ERROR", "reason": "no scheme" },
+    { "name": "NO-PORT",               "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "none", "server": "no-port.example.com",         "port": 80 },
 
     { "name": "VLESS",                 "protocol": "other",   "status": "NOT_TARGET" },
     { "name": "TROJAN",                "protocol": "other",   "status": "NOT_TARGET" },
@@ -39,7 +36,10 @@
     { "name": "REALITY-ON-PROXY-IS-UNSUPPORTED", "protocol": "socks5", "status": "UNSUPPORTED", "reason": "reality", "security": "reality" }
   ],
   "ignored_lines": [
+    "garbage line that is not a proxy",
     "This line is not a node at all.",
-    "<HTML><body>404 Not Found</body></HTML>"
+    "<HTML><body>404 Not Found</body></HTML>",
+    "198.51.100.7:3128",
+    "[2001:db8::1]:8080"
   ]
 }

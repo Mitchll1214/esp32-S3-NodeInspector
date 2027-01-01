@@ -62,7 +62,7 @@
 
 ## 五、节点解析及统一数据模型
 
-- URI：http:// https:// socks4:// socks4a:// socks5://（含 socks://、socks5h://）与裸 `host:port`。
+- URI：http:// https:// socks4:// socks4a:// socks5://（含 socks://、socks5h://）。裸 `host:port` 行没有 scheme，说明不了它是什么协议，不当作节点。
 - 解析：Base64、URI、JSON、YAML、名称、域名/IP、端口、`user:pass` 凭据、TLS 参数、SNI、ALPN、封装传输、非法配置识别、完整性检查。
 - 非本机协议（vless://、vmess://、trojan://、ss://、hysteria2:// 等）不解析，按 `NOT_TARGET` 计数。
 - 统一节点模型：node_id, protocol, name, server, port, source_id, credential, transport, tls_config, protocol_config, config_fingerprint, first_seen, last_seen, last_check, status, latency, success_count, fail_count。

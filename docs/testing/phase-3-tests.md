@@ -56,7 +56,7 @@ vless: 79 checks, 0 failures
 |---|---|
 | `test_check` | `ni_result_t` → `ni_check_state_t` 一一映射；`UNSUPPORTED` / `CONFIG_ERROR` 永不落入 `INVALID`；设备侧失败（离线 / OOM）不计入节点失败计数；超时与复检间隔被 clamp 到允许区间；失败阈值前节点停在 `RETEST`，不会一次超时就删除 |
 | `test_sched` | 并发 clamp 1..2；离线时不认领任何节点（`BLOCKED_OFFLINE`）；优先级 → 到期的复检 → FIFO → 指纹的稳定选择顺序；看门狗把超期 in-flight 节点交回；空队列返回 `EMPTY` |
-| `test_node` | 代理 URI 解析：http / https / socks4 / socks4a / socks5 与裸 `host:port`；`tls=1` 与 `security=` 的 TLS 判定；`user:pass` 百分号解码；封装传输与 REALITY 标 `UNSUPPORTED`；外来 scheme 标 `NOT_TARGET` |
+| `test_node` | 代理 URI 解析：http / https / socks4 / socks4a / socks5；无 scheme 的行（含裸 `host:port`）判 `CONFIG_ERROR` 并注明 `no scheme`；`tls=1` 与 `security=` 的 TLS 判定；`user:pass` 百分号解码；封装传输与 REALITY 标 `UNSUPPORTED`；外来 scheme 标 `NOT_TARGET` |
 | `test_l3` | 只在「2xx + 正文含 `nodeinsp-ok` + 正文完整」时判 OK；分块编码与 Content-Length 两种长度语义；token 跨 recv 边界仍能匹配；captive portal 的 200、3xx、407、5xx 分别归类；头部超限、非 HTTP 响应判 `PROTOCOL_ERROR`；超预算判 `TIMEOUT` 而不是 OK |
 
 ## 4. 关键判定（锁定在测试里，不是口头承诺）

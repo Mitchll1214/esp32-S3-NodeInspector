@@ -299,7 +299,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 | **HTTPS** | ✅ | ✅ TLS | 与 `http://` 相同的隧道语义，`https://` 直接表示 TLS 承载 |
 | **SOCKS4 / SOCKS4a** | ✅ | ✅ TCP | SOCKS4 仅 IPv4 字面量；SOCKS4a 由代理侧解析域名 |
 | **SOCKS5** | ✅ | ✅ TCP | 无认证或用户名/密码认证（RFC 1929） |
-| **裸 `host:port`** | ✅ | ✅ TCP（按 HTTP 检测） | 纯代理列表的常见形态，默认当 HTTP 代理 |
+| **裸 `host:port`** | ⛔ | ⛔ | 行上没有 scheme，说明不了它是什么协议：不当作节点，按散文计入 `ignored` |
 | **VLESS / VMess / Trojan / SS / Hysteria2 / TUIC 等** | ⛔ | ⛔ | 不识别为本机协议，行被记为 `NOT_TARGET`，只计数不检测 |
 
 **明确判为 `UNSUPPORTED`（不是失效）的模式**：`type=ws` / `grpc` / `xhttp` 等代理不支持的封装

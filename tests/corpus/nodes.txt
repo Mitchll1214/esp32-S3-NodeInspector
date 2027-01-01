@@ -17,9 +17,6 @@ http://http-insecure.example.com:8080?tls=1&allowInsecure=1&alpn=h2#HTTP-TLS-INS
 # --- HTTPS: the scheme implies the TLS tunnel ----------------------------
 https://user:pass@https-proxy.example.com:443#HTTPS
 https://https-default.example.com#HTTPS-DEFAULT-PORT
-# Bare `host:port` lines are the plain proxy-list shape and default to HTTP.
-198.51.100.7:3128
-[2001:db8::1]:8080
 
 # --- SOCKS: supported set ------------------------------------------------
 socks5://user:pass@198.51.100.20:1080#SOCKS5
@@ -56,3 +53,7 @@ socks5://rc.example.com:1080?security=reality#REALITY-ON-PROXY-IS-UNSUPPORTED
 # Just a comment line that must be ignored.
 This line is not a node at all.
 <HTML><body>404 Not Found</body></HTML>
+# A bare `host:port` row carries no scheme, so nothing says what it speaks:
+# the container keeps it out of the candidate list instead of guessing.
+198.51.100.7:3128
+[2001:db8::1]:8080

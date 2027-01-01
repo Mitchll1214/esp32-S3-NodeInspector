@@ -25,7 +25,7 @@
 
 use crate::base64;
 use crate::fixed::FixedStr;
-use crate::proxy::{looks_like_bare_endpoint, parse_line as parse_proxy_line, Kind};
+use crate::proxy::{parse_line as parse_proxy_line, Kind};
 
 /// Largest body the sniffer will look at. Beyond this the publisher is not
 /// shipping proxy lines; the device would rather report "too large" than
@@ -122,22 +122,18 @@ pub fn trim_start(body: &[u8]) -> &[u8] {
 
 /// Does this line look like a proxy entry the parser should see?
 ///
-/// Two shapes count:
+/// One shape counts: `scheme://…`. The test is deliberately loose about the
+/// scheme — any `scheme://` line is a proxy line, and the parser classifies a
+/// scheme the device does not speak `NotTarget` (counted, never dropped).
 ///
-/// * `scheme://…` — deliberately loose: any `scheme://` line is a proxy line;
-///   the parser classifies unknown schemes `NotTarget` and they are counted,
-///   not dropped.
-/// * a bare endpoint (`1.2.3.4:8080`, `u:p@h.example:1080`, `[::1]:3128`) —
-///   a plain exported proxy list has no scheme on any line, and dropping those
-///   lines is what made a pasted list parse as "0 proxies".
+/// A bare `host:port` row is *not* one: nothing on it says what it speaks, so
+/// the C container and this one both leave it as prose rather than guess a
+/// protocol for it.
 ///
 /// What it must never do is call prose a proxy, because then a 404 page would
 /// be reported as a source with zero proxies rather than as a bad source.
 fn starts_like_proxy(line: &[u8]) -> bool {
-    if starts_like_uri(line) {
-        return true;
-    }
-    looks_like_bare_endpoint(line)
+    starts_like_uri(line)
 }
 
 /// `scheme://` prefix check, used by [`starts_like_proxy`].
@@ -162,6 +158,11 @@ fn starts_like_uri(line: &[u8]) -> bool {
 ///
 /// Returns `(line, ignored)` for each line considered. The iterator is over the
 /// body bytes so a caller can parse without copying the whole document.
+///
+/// `ignored` counts what the C container counts: a comment line is a
+/// subscription's boilerplate, not an ignored entry, so it is skipped without
+/// being counted — otherwise `ignored` would depend on how chatty the
+/// publisher is. Blank lines and prose are counted.
 pub struct Lines<'a> {
     rest: &'a [u8],
     pub ignored: u32,
@@ -191,9 +192,8 @@ impl<'a> Iterator for Lines<'a> {
         loop {
             let raw = self.next_raw()?;
             let line = trim_line(raw);
-            if line.is_empty() || line[0] == b'#' {
-                self.ignored += 1;
-                continue;
+            if !line.is_empty() && line[0] == b'#' {
+                continue; // comment: boilerplate, not an ignored entry
             }
             if starts_like_proxy(line) {
                 self.entries += 1;
@@ -462,7 +462,9 @@ pub enum Item {
 }
 
 /// Parse one source line with dedup against `seen`. `default_kind` is what a
-/// bare `host:port` line is taken to speak.
+/// line that carries no scheme of its own would speak if it were parsed as one
+/// (a Clash `type:` field); the TXT scanner never reaches that path, because
+/// only `scheme://` lines are entries.
 pub fn parse_item(line: &[u8], default_kind: Kind, seen: &mut SeenSet) -> Item {
     let t = trim_line(line);
     if t.is_empty() || t[0] == b'#' {
@@ -677,11 +679,14 @@ mod tests {
 
     #[test]
     fn txt_body_counts_entries_and_ignores_prose() {
+        // `ignored` means "read, not a proxy": the blank line and the prose
+        // line. The `#` header is boilerplate and is not counted, exactly as
+        // the C container counts it.
         let body = format!("# header\n{HTTP}\nnot a proxy\n\n{SOCKS5}\n");
         let d = detect(body.as_bytes(), None).unwrap();
         assert_eq!(d.format, Format::Txt);
         assert_eq!(d.entries, 2);
-        assert!(d.ignored >= 2);
+        assert_eq!(d.ignored, 2);
     }
 
     #[test]
@@ -713,32 +718,33 @@ mod tests {
     }
 
     #[test]
-    fn bare_endpoint_list_is_detected() {
-        // A plain exported proxy list carries no scheme on any line. Counting
-        // only `scheme://` lines made a pasted list parse as "0 proxies" and
-        // the source report said the body was empty.
+    fn scheme_less_endpoint_rows_are_not_entries() {
+        // A bare `host:port` row says nothing about what it speaks, so the
+        // container leaves it as prose instead of guessing a protocol — the
+        // same verdict the C container gives it.
         let body = b"# exported list\n1.2.3.4:8080\n\
                      5.6.7.8:1080:user:pass\n\
                      [2001:db8::1]:3128\n\
                      socks5://h.example:1080\n";
         let d = detect(body, None).unwrap();
         assert_eq!(d.format, Format::Txt);
-        assert_eq!(d.entries, 4, "three bare endpoints plus one URI");
+        assert_eq!(d.entries, 1, "only the scheme URI is an entry");
+        assert_eq!(d.ignored, 3, "three scheme-less rows are prose");
 
         let mut seen = SeenSet::new();
         assert!(matches!(
-            parse_item(b"1.2.3.4:8080", Kind::Http, &mut seen),
-            Item::Proxy(p) if p.is_checkable() && p.port == 8080
-        ));
-        assert!(matches!(
-            parse_item(b"u:p@h.example:1080", Kind::Socks5, &mut seen),
+            parse_item(b"socks5://u:p@h.example:1080", Kind::Http, &mut seen),
             Item::Proxy(p) if p.is_checkable() && p.credential.user.as_str() == "u"
         ));
-        // Prose stays prose: a sentence with a colon and a word is not a proxy.
+        // Prose stays prose, whether it is a sentence or a scheme-less row.
         for prose in [
-            b"note: see the vendor page".as_slice(),
+            b"1.2.3.4:8080".as_slice(),
+            b"[2001:db8::1]:3128",
+            b"note: see the vendor page",
             b"protocol: socks5",
             b"name: us-east-01",
+            b"# a comment",
+            b"",
         ] {
             assert!(matches!(parse_item(prose, Kind::Http, &mut seen), Item::Ignored));
         }

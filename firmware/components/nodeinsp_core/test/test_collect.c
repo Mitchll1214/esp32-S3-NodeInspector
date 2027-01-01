@@ -107,16 +107,17 @@ static void test_txt_body(void)
     };
     ni_collect_stats_t st;
     NI_CHECK(ni_collect_body(&cfg, TXT_BODY, strlen(TXT_BODY), &st));
-    /* Every line of TXT_BODY is now a supported proxy: four OK nodes, the
-     * repeated one counted as an intra-source duplicate, the prose dropped and
-     * the foreign scheme counted NOT_TARGET. */
+    /* The container forwards only scheme URIs: the three proxy URIs are OK
+     * nodes, the repeated one is counted as an intra-source duplicate, and the
+     * foreign scheme is counted NOT_TARGET. A bare `host:port` line carries no
+     * scheme, so it is prose to the container (ignored) and never a node. */
     NI_CHECK(st.parse.format == NI_SUB_FMT_TXT);
-    NI_CHECK(st.parse.ok == 4);
+    NI_CHECK(st.parse.ok == 3);
     NI_CHECK(st.parse.not_target == 1); /* vless:// */
-    NI_CHECK(st.parse.ignored == 3);    /* header + prose + intra-source dup */
-    NI_CHECK(st.parse.duplicates == 1); /* the repeated VLESS line */
-    NI_CHECK(st.ingested == 4);
-    NI_CHECK(sink.calls == 4);
+    NI_CHECK(st.parse.ignored == 4);    /* header + prose + bare + duplicate */
+    NI_CHECK(st.parse.duplicates == 1); /* the repeated Tokyo line */
+    NI_CHECK(st.ingested == 3);
+    NI_CHECK(sink.calls == 3);
     NI_CHECK(st.known == 0);
     NI_CHECK(st.rejected == 0);
     /* A fresh caller-processed pass reports every row as new. */
@@ -142,17 +143,18 @@ static void test_known_suppresses(void)
         .format = 0,
     };
 
-    /* First pass: learn the OK nodes' fingerprints + config CRCs. */
+    /* First pass: learn the OK nodes' fingerprints + config CRCs. The bare
+     * `host:port` line in TXT_BODY has no scheme, so the container never
+     * offers it as a node and it is not ingested. */
     ni_collect_stats_t st;
     NI_CHECK(ni_collect_body(&cfg, TXT_BODY, strlen(TXT_BODY), &st));
-    NI_CHECK(st.ingested == 4);
+    NI_CHECK(st.ingested == 3);
     /* Seed the memo with the exact entries TXT_BODY carries (fragments
      * included: config_crc is over the raw line). */
     const char *seeds[] = {
         "http://user:pass@proxy.example.com:8080#Tokyo",
         "socks5://user:pass@socks.example.net:1080#SOCKS",
         "https://secure.example.org:443#TLS",
-        "198.51.100.7:3128",
     };
     ni_node_t n;
     for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); i++) {
@@ -170,7 +172,7 @@ static void test_known_suppresses(void)
     sink.calls = 0;
     NI_CHECK(ni_collect_body(&cfg, TXT_BODY, strlen(TXT_BODY), &st));
     NI_CHECK(st.ingested == 0);
-    NI_CHECK(st.known == 4);
+    NI_CHECK(st.known == 3);
     NI_CHECK(st.changed == 0);
     NI_CHECK(sink.calls == 0);
 

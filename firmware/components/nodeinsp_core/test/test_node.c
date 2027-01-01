@@ -113,18 +113,16 @@ static void test_missing_host_is_config_error(void)
 static void test_bare_endpoint(void)
 {
     ni_node_t n;
-    /* Plain exported proxy lists have no scheme: `host:port` defaults to HTTP. */
-    NI_CHECK(parse("198.51.100.7:3128", &n) == NI_NODE_OK);
-    NI_CHECK(n.protocol == NI_PROTO_HTTP);
-    NI_CHECK(n.port == 3128);
-    NI_CHECK_STR_EQ(n.server, "198.51.100.7");
-    /* Bracketed IPv6 literal. */
-    NI_CHECK(parse("[2001:db8::1]:8080", &n) == NI_NODE_OK);
-    NI_CHECK_STR_EQ(n.server, "2001:db8::1");
-    NI_CHECK(n.port == 8080);
-    /* No port at all is not an endpoint. */
+    /* A scheme-less `host:port` row is not a proxy line: nothing says what it
+     * speaks, so it is a config error named as such and the container drops
+     * it as prose (same verdict as the Rust core). */
+    NI_CHECK(parse("198.51.100.7:3128", &n) == NI_NODE_CONFIG_ERROR);
+    NI_CHECK_STR_EQ(n.reason, "no scheme");
+    NI_CHECK(parse("[2001:db8::1]:8080", &n) == NI_NODE_CONFIG_ERROR);
+    NI_CHECK_STR_EQ(n.reason, "no scheme");
+    /* No ':' at all is the same answer, not a different one. */
     NI_CHECK(parse("198.51.100.7", &n) == NI_NODE_CONFIG_ERROR);
-    NI_CHECK_STR_EQ(n.reason, "bad address");
+    NI_CHECK_STR_EQ(n.reason, "no scheme");
 }
 
 static void test_foreign_schemes_not_target(void)
