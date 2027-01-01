@@ -36,8 +36,7 @@ pub enum Kind {
     /// SOCKS4a: identical wire format, names resolved by the proxy.
     Socks4a = 4,
     Socks5 = 5,
-    /// A scheme we recognise as not ours (trojan, vless, ssh, ...). Counted,
-    /// never checked.
+    /// A scheme that is not one this device speaks. Counted, never checked.
     Other = 6,
 }
 
@@ -82,37 +81,23 @@ impl Kind {
     /// Parse a scheme from a line. `None` means "no scheme present", which is
     /// the bare `ip:port` form and is *not* an error.
     ///
-    /// Every name this device can speak maps to its variant. A scheme that is
-    /// clearly another protocol (trojan, vless, ...) maps to `Other`, so it is
+    /// Every name this device can speak maps to its variant. Any other scheme
+    /// returns `None`; the line is then classified `NotTarget`, so it is
     /// counted and skipped rather than silently read as a bare address.
     pub fn from_scheme(s: &[u8]) -> Option<Kind> {
-        let k = if eq_ascii_ci(s, b"http") {
-            Kind::Http
+        if eq_ascii_ci(s, b"http") {
+            Some(Kind::Http)
         } else if eq_ascii_ci(s, b"https") {
-            Kind::Https
+            Some(Kind::Https)
         } else if eq_ascii_ci(s, b"socks4") {
-            Kind::Socks4
+            Some(Kind::Socks4)
         } else if eq_ascii_ci(s, b"socks4a") {
-            Kind::Socks4a
+            Some(Kind::Socks4a)
         } else if eq_ascii_ci(s, b"socks5") || eq_ascii_ci(s, b"socks") || eq_ascii_ci(s, b"socks5h") {
-            Kind::Socks5
-        } else if eq_ascii_ci(s, b"trojan")
-            || eq_ascii_ci(s, b"vless")
-            || eq_ascii_ci(s, b"vmess")
-            || eq_ascii_ci(s, b"ss")
-            || eq_ascii_ci(s, b"ssr")
-            || eq_ascii_ci(s, b"hysteria")
-            || eq_ascii_ci(s, b"hysteria2")
-            || eq_ascii_ci(s, b"hy2")
-            || eq_ascii_ci(s, b"tuic")
-            || eq_ascii_ci(s, b"ssh")
-            || eq_ascii_ci(s, b"wireguard")
-        {
-            Kind::Other
+            Some(Kind::Socks5)
         } else {
-            return None;
-        };
-        Some(k)
+            None
+        }
     }
 
     /// Rebuild the scheme text for a stored line / the UI.
@@ -161,8 +146,8 @@ pub enum ProxyStatus {
     Unsupported,
     /// A protocol we can check, but the line itself is unusable.
     ConfigError,
-    /// Not one of our protocols (a VLESS/VMess link, an `ssh://` URL, ...):
-    /// counted and skipped, never checked.
+    /// Not one of our protocols (an unsupported scheme, ...): counted and
+    /// skipped, never checked.
     NotTarget,
     /// A bare `ip:port` line that does not hold a valid address/port.
     BadAddress,
@@ -449,14 +434,8 @@ pub fn parse_line(line: &[u8], default_kind: Kind) -> Proxy {
     if line.is_empty() {
         return Proxy::default().reject(ProxyStatus::ConfigError, "empty line");
     }
-    // Something that is clearly not one of our protocols is counted, never
-    // checked. This has to come first: its authority section is not ours to
-    // validate.
-    if let Some(k) = split_scheme(line).and_then(|(s, _)| Kind::from_scheme(s)) {
-        if k == Kind::Other {
-            return Proxy::default().reject(ProxyStatus::NotTarget, "not a proxy line");
-        }
-    }
+    // A line that is not one of our protocols is counted, never checked: its
+    // authority section is not ours to validate.
     match split_scheme(line) {
         Some((scheme, rest)) => {
             let kind = match Kind::from_scheme(scheme) {
@@ -890,7 +869,7 @@ mod tests {
 
     #[test]
     fn other_protocols_are_counted_not_checked() {
-        let p = parse_line(b"vless://u@a.example.com:443?security=tls#x", Kind::Http);
+        let p = parse_line(b"ftp://u@a.example.com:21#x", Kind::Http);
         assert_eq!(p.status, ProxyStatus::NotTarget);
         assert!(!p.is_checkable());
     }

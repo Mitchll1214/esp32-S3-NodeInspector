@@ -71,8 +71,8 @@ ni_tls_t *ni_tls_open(const char *host, uint16_t port, const char *sni,
 
 /*
  * Open a plain TCP session: resolve + connect only, no TLS handshake.
- * For nodes whose URI says security=none (vless://...?security=none or a
- * trojan:// node without TLS) the tunnel is raw TCP; running a TLS handshake
+ * For nodes whose URI says security=none (http:// or socks5:// without
+ * `tls=1`) the tunnel is raw TCP; running a TLS handshake
  * against it would always fail with "tls_handshake" and make a perfectly
  * usable node look dead. The returned handle is used exactly like a TLS one
  * (ni_tls_read / ni_tls_write_all / ni_tls_close); `verify_state` stays

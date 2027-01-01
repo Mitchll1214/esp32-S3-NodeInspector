@@ -14,8 +14,6 @@
 #include "nodeinsp/node.h"
 #include "nodeinsp/subparse.h"
 
-#define UUID1 "b831381d-6324-4d53-ad4f-8cda48b30811"
-
 typedef struct {
     ni_node_status_t last;
     int count_total;
@@ -70,17 +68,21 @@ static void check_invariant(const ni_subparse_stats_t *st)
              st->candidates);
 }
 
+/* One OK line per branch: HTTP with auth, HTTPS (TLS implied), SOCKS5, a bare
+ * endpoint, an UNSUPPORTED transport, a CONFIG_ERROR, a foreign scheme and a
+ * repeat of the first line. */
 static const char *TXT =
     "#profile-title: demo\n"
     "#subscription-userinfo: upload=1; download=2\n"
-    "vless://" UUID1 "@a.example:443?security=tls&type=ws&path=%2Fws#One\n"
+    "http://u:p@a.example:8080#One\n"
     "\n"
-    "trojan://pw@b.example:443?sni=b.example#Two%20Nodes\n"
-    "ss://aes-256-gcm:0123456789abcdef@1.2.3.4:8388#ss\n"
-    "garbage line that is not a node\n"
-    "vless://bad-uuid@c.example:443?security=tls\n"
-    "hysteria2://pw@d.example:443#hy\n"
-    "vless://" UUID1 "@a.example:443?security=tls&type=ws&path=%2Fws#One\n";
+    "https://b.example#Two%20Proxies\n"
+    "socks5://u:p@c.example:1080#socks\n"
+    "198.51.100.7:3128\n"
+    "garbage line that is not a proxy\n"
+    "http://d.example:8080?type=ws\n"
+    "vless://x@e.example:443?security=tls\n"
+    "http://u:p@a.example:8080#One\n";
 
 static void test_txt(void)
 {
@@ -88,21 +90,19 @@ static void test_txt(void)
     sink_t s;
     run(TXT, strlen(TXT), NI_SUB_FMT_UNKNOWN, 0, &st, &s);
     NI_CHECK(st.format == NI_SUB_FMT_TXT);
-    NI_CHECK(st.candidates == 6); /* 3 vless/ok + trojan + ss + bad uuid + hy */
-    NI_CHECK(st.ok == 4);         /* 2 vless (one repeated) + trojan + ss */
-    NI_CHECK(st.not_target == 0); /* ss */
-    NI_CHECK(st.config_error == 1);
-    NI_CHECK(st.unsupported == 1); /* hysteria2 */
-    NI_CHECK(st.duplicates == 0);  /* dedup off in this run */
-    NI_CHECK(st.ignored == 3);     /* 2 headers + 1 blank + 1 prose... see TXT */
+    NI_CHECK(st.candidates == 8); /* 5 ok + 1 config error + 1 unsupported + 1 foreign */
+    NI_CHECK(st.ok == 5);         /* http, https, socks5, bare endpoint (+ the repeat) */
+    NI_CHECK(st.not_target == 1); /* vless:// */
+    NI_CHECK(st.config_error == 1); /* the prose-ish "garbage line ..." */
+    NI_CHECK(st.unsupported == 1);  /* type=ws */
+    NI_CHECK(st.duplicates == 0);   /* dedup off in this run */
+    NI_CHECK(st.ignored == 3);      /* 2 headers + 1 blank */
     NI_CHECK(st.bytes == strlen(TXT));
     check_invariant(&st);
-    NI_CHECK(s.count_total == 5); /* OK, OK, NOT_TARGET, CONFIG_ERROR, UNSUPPORTED */
-    if (st.format == NI_SUB_FMT_TXT) {
-        /* sink.first holds at most 63 chars, so compare the URI head. */
-        static const char want[] = "vless://" UUID1;
-        NI_CHECK(strncmp(s.first, want, strlen(want)) == 0);
-    }
+    NI_CHECK(s.count_total == 6); /* OK, OK, OK, OK, CONFIG_ERROR, UNSUPPORTED, NOT_TARGET */
+    NI_CHECK(s.proto == NI_PROTO_HTTP);
+    /* sink.first holds at most 63 chars, so compare the URI head. */
+    NI_CHECK(strncmp(s.first, "http://u:p@a.example:8080", 25) == 0);
 }
 
 static void test_stream_independence(void)
@@ -126,28 +126,24 @@ static void test_stream_independence(void)
 
 static void test_base64(void)
 {
-    /* base64("vless://UUID@a.example:443?security=tls#b64\n") */
+    /* base64("socks5://u:p@a.example:1080#b64\n") */
     const char *b64 =
-        "dmxlc3M6Ly9iODMxMzgxZC02MzI0LTRkNTMtYWQ0Zi04Y2RhNDhiMzA4MTFA"
-        "YS5leGFtcGxlOjQ0Mz9zZWN1cml0eT10bHMjYjY0Cg==";
+        "c29ja3M1Oi8vdTpwQGEuZXhhbXBsZToxMDgwI2I2NAo=";
     ni_subparse_stats_t st;
     sink_t s;
     run(b64, strlen(b64), NI_SUB_FMT_UNKNOWN, 0, &st, &s);
     NI_CHECK(st.format == NI_SUB_FMT_BASE64);
     NI_CHECK(st.ok == 1);
     NI_CHECK(s.count_total == 1);
-    NI_CHECK(s.proto == NI_PROTO_VLESS);
+    NI_CHECK(s.proto == NI_PROTO_SOCKS5);
 
     /* Base64 of the same URI three times ("uri\nuri\nuri"): with dedup off
      * every decoded line is emitted. Three separately encoded copies glued
      * together with newlines would not be valid base64, so the whole body is
      * encoded as one stream here. */
     static const char *b64x3 =
-        "dmxlc3M6Ly9iODMxMzgxZC02MzI0LTRkNTMtYWQ0Zi04Y2RhNDhiMzA4MTFAYS5leGFt"
-        "cGxlOjQ0Mz9zZWN1cml0eT10bHMjYjY0CnZsZXNzOi8vYjgzMTM4MWQtNjMyNC00ZDUz"
-        "LWFkNGYtOGNkYTQ4YjMwODExQGEuZXhhbXBsZTo0NDM/c2VjdXJpdHk9dGxzI2I2NAp2"
-        "bGVzczovL2I4MzEzODFkLTYzMjQtNGQ1My1hZDRmLThjZGE0OGIzMDgxMUBhLmV4YW1w"
-        "bGU6NDQzP3NlY3VyaXR5PXRscyNiNjQK";
+        "c29ja3M1Oi8vdTpwQGEuZXhhbXBsZToxMDgwI2I2NApzb2NrczU6Ly91OnBAYS5leGFt"
+        "cGxlOjEwODAjYjY0CnNvY2tzNTovL3U6cEBhLmV4YW1wbGU6MTA4MCNiNjQK";
     ni_subparse_stats_t st2;
     sink_t s2;
     run(b64x3, strlen(b64x3), NI_SUB_FMT_BASE64, 0, &st2, &s2);
@@ -182,8 +178,8 @@ static void test_json(void)
 {
     const char *body =
         "{\n  \"nodes\": [\n"
-        "    \"vless://" UUID1 "@a.example:443?security=tls#json\",\n"
-        "    \"trojan://pw@b.example:443?sni=b.example\"\n  ],\n"
+        "    \"socks5://u:p@a.example:1080#json\",\n"
+        "    \"http://b.example:3128\"\n  ],\n"
         "  \"count\": 2\n}\n";
     ni_subparse_stats_t st;
     sink_t s;
@@ -194,7 +190,7 @@ static void test_json(void)
     NI_CHECK(s.count_total == 2);
 
     /* A bare array works too. */
-    const char *arr = "[\"vless://" UUID1 "@a.example:443#x\"]";
+    const char *arr = "[\"http://a.example:8080#x\"]";
     ni_subparse_stats_t st3;
     sink_t s3;
     run(arr, 7, NI_SUB_FMT_UNKNOWN, 0, &st3, &s3);
@@ -209,8 +205,8 @@ static void test_yaml(void)
         "proxies:\n"
         "  - name: \"direct\"\n"
         "    type: direct\n"
-        "  - {name: us1, type: hysteria2, server: x, port: 443}\n"
-        "  - \"vless://" UUID1 "@a.example:443?security=tls#yaml\"\n"
+        "  - {name: us1, type: socks5, server: x, port: 443}\n"
+        "  - \"socks5://u:p@a.example:1080#yaml\"\n"
         "proxy-groups:\n"
         "  - name: G\n";
     ni_subparse_stats_t st;
@@ -220,9 +216,9 @@ static void test_yaml(void)
     NI_CHECK(st.ok == 1);
     /* "- name: direct" and its continuation "type: direct" are one map
      * entry; "- {name: us1, ...}" is another; the quoted URI is the third.
-     * The first candidate is the URI entry plus one map entry... measured
-     * below: 2 candidates, 1 ok, 1 UNSUPPORTED. */
-    NI_CHECK(st.unsupported == 1);
+     * The map entries carry no scheme, so they end up CONFIG_ERROR; only the
+     * URI entry is forwarded to the sink. */
+    NI_CHECK(st.config_error == 1);
     NI_CHECK(s.count_total == 1); /* only the URI entry is forwarded */
     check_invariant(&st);
 }
@@ -232,7 +228,7 @@ static void test_prose_and_html(void)
     const char *readme =
         "# Title\n"
         "Visit https://example.com for more\n"
-        "```\nvless://" UUID1 "@a.example:443#in-code\n```\n"
+        "```\nsocks5://u:p@a.example:1080#in-code\n```\n"
         "<html><body>404 Not Found</body></html>\n";
     ni_subparse_stats_t st;
     sink_t s;
@@ -245,7 +241,7 @@ static void test_prose_and_html(void)
 
 static void test_embedded_uri_in_prose_is_dropped(void)
 {
-    const char *body = "see vless://" UUID1 "@a.example:443#x in the docs\n";
+    const char *body = "see socks5://u:p@a.example:1080 in the docs\n";
     ni_subparse_stats_t st;
     sink_t s;
     run(body, strlen(body), NI_SUB_FMT_TXT, 0, &st, &s);
@@ -261,8 +257,7 @@ static void test_long_line_is_config_error(void)
         return;
     }
     memset(body, 'a', 9000);
-    body[0] = 'v';
-    memcpy(body, "vless://", 8);
+    memcpy(body, "http://", 7);
     body[8999] = '\0';
     ni_subparse_stats_t st;
     sink_t s;
@@ -304,7 +299,7 @@ static void test_dedup_limit(void)
     size_t n = 0;
     for (int i = 0; i < 200; i++) {
         n += (size_t)snprintf(body + n, sizeof(body) - n,
-                              "vless://" UUID1 "@a.example:443#dup\n");
+                              "http://u:p@a.example:8080#dup\n");
     }
     ni_subparse_stats_t st;
     sink_t s;
@@ -345,20 +340,20 @@ static void test_empty_and_bad_init(void)
     NI_CHECK(ni_subparse_classify_line(NULL, 0, NULL, NULL) == NI_SUB_ENTRY_DROP);
 }
 
-static void test_vmess_in_container(void)
+static void test_foreign_scheme_in_container(void)
 {
-    /* vmess:// payloads carry spaces inside the base64 JSON: a TXT line must
-     * still be accepted whole. */
+    /* A foreign scheme (vless://) is one TXT line and must still be counted
+     * whole, then classified NOT_TARGET by the node parser. */
     const char *body =
-        "vmess://eyJ2IjoiMiIsInBzIjoiTiIsImFkZCI6ImEuZXhhbXBsZSIsInBvcnQiOiI0"
-        "NDMiLCJpZCI6ImI4MzEzODFkLTYzMjQtNGQ1My1hZDRmLThjZGE0OGIzMDgxMSIs"
-        "ImFpZCI6IjAiLCJuZXQiOiJ3cyIsInRscyI6InRscyJ9\n";
+        "vless://b831381d-6324-4d53-ad4f-8cda48b30811@a.example:443"
+        "?security=tls&type=ws&path=%2Fws#v\n";
     ni_subparse_stats_t st;
     sink_t s;
     run(body, 11, NI_SUB_FMT_UNKNOWN, 0, &st, &s);
     NI_CHECK(st.candidates == 1);
-    NI_CHECK(st.ok == 1);
-    NI_CHECK(s.proto == NI_PROTO_VMESS);
+    NI_CHECK(st.not_target == 1);
+    NI_CHECK(st.ok == 0);
+    NI_CHECK(s.count_total == 0); /* never reaches the ingest sink */
 }
 
 int main(void)
@@ -375,6 +370,6 @@ int main(void)
     test_dedup_limit();
     test_content_type();
     test_empty_and_bad_init();
-    test_vmess_in_container();
+    test_foreign_scheme_in_container();
     return ni_test_summary("subparse");
 }

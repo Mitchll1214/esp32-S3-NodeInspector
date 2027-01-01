@@ -32,7 +32,6 @@ typedef struct {
     char security[16];
     char server[80];
     char reason[48];
-    char ws_path[64];
     char sni[80];
     char alpn[32];
     int port;
@@ -94,7 +93,6 @@ static void load_expect(const ni_json_value_t *root, expect_t *out, int *count)
                  ni_json_get_str(row, "security", ""));
         snprintf(e->server, sizeof(e->server), "%s", ni_json_get_str(row, "server", ""));
         snprintf(e->reason, sizeof(e->reason), "%s", ni_json_get_str(row, "reason", ""));
-        snprintf(e->ws_path, sizeof(e->ws_path), "%s", ni_json_get_str(row, "ws_path", ""));
         snprintf(e->sni, sizeof(e->sni), "%s", ni_json_get_str(row, "sni", ""));
         snprintf(e->alpn, sizeof(e->alpn), "%s", ni_json_get_str(row, "alpn", ""));
         e->port = (int)ni_json_get_int(row, "port", 0);
@@ -229,9 +227,6 @@ int main(int argc, char **argv)
         }
         if (e->port != 0) {
             NI_CHECK(n->port == (uint16_t)e->port);
-        }
-        if (e->ws_path[0] != '\0') {
-            NI_CHECK_STR_EQ(n->ws_path, e->ws_path);
         }
         if (e->sni[0] != '\0') {
             NI_CHECK_STR_EQ(n->sni, e->sni);

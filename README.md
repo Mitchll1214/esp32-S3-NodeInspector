@@ -90,7 +90,7 @@
 
 - **不做代理**。只通过代理测出口，不转发流量，不保存可导出的完整订阅。
 - **不支持 5 GHz Wi-Fi**（ESP32-S3 只有 2.4 GHz）。
-- **QUIC 系协议本机不检测**。Hysteria2 等 QUIC 条目一律标 `UNSUPPORTED`，本机不给结论。
+- **不检测 VLESS / VMess / Trojan / SS 等自有协议**。这类行一律记为 `NOT_TARGET`，只计数不给结论。
 - **不支持 OTA 升级**。分区表只有一个 `factory` 应用槽，升级只能用 USB 重烧整片镜像。
 - **默认不校验代理出口证书**：按 SNI 正常握手，证书状态作为独立字段记录，后台可切严格模式。
 
@@ -239,13 +239,13 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 关键点：
 
-- **不是端口扫描。** L3 会真的建立代理隧道（VLESS / VMess / Trojan / SS 各自的帧与认证）、
+- **不是端口扫描。** L3 会真的建立代理隧道（HTTP `CONNECT`、SOCKS4/4a/5 各自的握手与认证）、
   发出 HTTP/1.1 请求、读回状态行与响应头，并按判据校验结果。握手成功本身不算有效。
 - **默认目标是「204 + 空体」语义判据**：状态码必须是 204 且没有响应体。劫持式代理、
   强制门户、只回一个 `200` 的错误页都过不了这一关。核心同时保留 nonce token 强判据接口，
   用于需要「响应体必须是这一次请求的应答」的场合。
-- **`UNSUPPORTED ≠ INVALID`。** 本机做不到的模式（REALITY、gRPC、XHTTP、KCP、QUIC、
-  chacha20 系 SS、流加密 SS）标为不支持，不算出口失效，也不会被删除。
+- **`UNSUPPORTED ≠ INVALID`。** 本机做不到的模式（代理上的 `type=ws` / `grpc` / `xhttp` 等封装、
+  `security=reality`、读不懂的 `security=`）标为不支持，不算出口失效，也不会被删除。
 - **设备侧的失败不算出口的错。** 设备自身断网 / 内存不足时，代理计数不动、状态不变，
   绝不因为「设备掉线」把出口判死。
 - **TLS 证书状态是独立结论。** 握手完成但证书链不被信任，记 `TLS_ERROR` 状态但 `reach = TLS`——
@@ -290,17 +290,20 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ## 协议支持矩阵
 
+设备只检测 **HTTP / HTTPS / SOCKS 代理**：这类协议在 ESP32 上只需要明文请求头或几十字节的
+握手，L2 认证与 L3 真实请求都能逐字节构造并校验。
+
 | 协议 | 解析 | 本机检测 | 说明 |
 | --- | --- | --- | --- |
-| **VLESS** | ✅ | ✅ TCP / TLS / WS / WS+TLS | UUID 认证、SNI、WS Path / Host，走完整 L3 |
-| **Trojan** | ✅ | ✅ TLS | 密码认证、SNI、TCP 转发；区分密码错 / TLS 错 / 超时 |
-| **VMess** | ✅ | ✅ AEAD / TCP / WS / TLS | AEAD 帧层自实现，含响应流校验；仅 `alterId=0` |
-| **Shadowsocks** | ✅ | ✅ TCP（含 TLS 承载） | AEAD：`2022-blake3-aes-128/256-gcm`、`aes-128/256-gcm` |
-| **Hysteria2** | ✅ | ⛔ 本机不检测 | QUIC 栈未实现，一律标 `UNSUPPORTED`；解析信息仍保存 |
+| **HTTP** | ✅ | ✅ TCP（或 `tls=1` 的 TLS 隧道） | `CONNECT` 隧道；`user:pass` 走 407 认证，`sni` / `alpn` 可指定 |
+| **HTTPS** | ✅ | ✅ TLS | 与 `http://` 相同的隧道语义，`https://` 直接表示 TLS 承载 |
+| **SOCKS4 / SOCKS4a** | ✅ | ✅ TCP | SOCKS4 仅 IPv4 字面量；SOCKS4a 由代理侧解析域名 |
+| **SOCKS5** | ✅ | ✅ TCP | 无认证或用户名/密码认证（RFC 1929） |
+| **裸 `host:port`** | ✅ | ✅ TCP（按 HTTP 检测） | 纯代理列表的常见形态，默认当 HTTP 代理 |
+| **VLESS / VMess / Trojan / SS / Hysteria2 / TUIC 等** | ⛔ | ⛔ | 不识别为本机协议，行被记为 `NOT_TARGET`，只计数不检测 |
 
-**明确判为 `UNSUPPORTED`（不是失效）的模式**：REALITY、gRPC、XHTTP / SplitHTTP、KCP / mKCP、
-任何 QUIC 传输、`chacha20-ietf-poly1305` / `xchacha20`、SS 的所有流加密（`rc4-md5`、`aes-*-cfb` 等，
-它们根本没有认证）、非 AEAD 的 VMess。
+**明确判为 `UNSUPPORTED`（不是失效）的模式**：`type=ws` / `grpc` / `xhttp` 等代理不支持的封装
+传输、`security=reality`、以及任何读不懂的 `security=` 值。
 
 这些条目的**解析信息仍会保存**，只是本机不给结论——你可以从「代理列表」页看到它们，
 并知道它们需要别的手段去验证。
@@ -412,7 +415,7 @@ CREATE TABLE IF NOT EXISTS node_checks_checks (
   id          BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '自增主键',
   device      VARCHAR(32)      NOT NULL COMMENT '设备名，来自后台「基础配置 → 设备名」',
   fingerprint CHAR(8)          NOT NULL COMMENT '代理指纹，出口地址 + 协议参数的 crc32，8 位十六进制；不是 URI 本身',
-  protocol    VARCHAR(16)      NOT NULL COMMENT '协议：vmess / vless / trojan / ss / hysteria2 / tuic 等',
+  protocol    VARCHAR(16)      NOT NULL COMMENT '协议：http / https / socks4 / socks4a / socks5 / other',
   state       VARCHAR(16)      NOT NULL COMMENT '检测状态：valid / invalid / retest / timeout / auth_failed 等',
   latency_ms  INT UNSIGNED     NOT NULL DEFAULT 0 COMMENT '本次检测耗时（毫秒）',
   checked_at  INT UNSIGNED     NOT NULL COMMENT '检测完成时间（Unix 秒）',
@@ -583,23 +586,18 @@ CC=/path/to/gcc sh tools/host_test.sh # 指定编译器
 ```
 
 - 编译选项：`-std=c11 -O1 -g -Wall -Wextra -Werror`；目标文件写入 `$TMPDIR`，不污染仓库
-- 18 个套件：17 个功能套件 + `ni_test.h` 断言头（不计入套件数）
-- `test_ss` 使用独立断言宏，只报告 `ok` 与失败数
+- 13 个功能套件（`test/*.c`，另有 `ni_test.h` 断言头，不计入套件数）
 
 | 套件 | 覆盖 |
 | --- | --- |
 | `test_cloud` | 云端契约、幂等、退避、毒行丢弃 |
 | `test_l3` | L3 判据：204 空体、非 204、token、截断与溢出 |
-| `test_trojan` | Trojan 帧与认证 |
-| `test_vmess` | VMess AEAD 帧、响应流校验 |
 | `test_check` | 结果映射、reach、node-fault 判定、复检与阈值 |
 | `test_subparse` | TXT / Base64 / JSON / YAML 解析 |
 | `test_cache` | 数据源/代理/统计/断点的编码与解码 |
 | `test_corpus` | `tests/corpus/` 真实语料对照 |
-| `test_node` | URI 解析、指纹、UUID、base64 |
-| `test_ss` | Shadowsocks AEAD 请求封装 |
+| `test_node` | 代理 URI（http/https/socks）解析、指纹、base64 |
 | `test_state_machine` | 采集/检测状态机 |
-| `test_vless` | VLESS 帧与 WS 封装 |
 | `test_fetch` | 增量抓取判定（ETag / 时间 / 哈希） |
 | `test_sched` | 调度、批次、复检排序、`status()` 与 `pick()` 时钟一致 |
 | `test_collect` | 采集计数与限额 |
@@ -632,10 +630,10 @@ firmware/
 ├── sdkconfig.defaults              # R8N16 默认配置（Octal PSRAM、16 MB flash）
 ├── components/nodeinsp_core/       # ★ 纯 C 核心：零 IDF 依赖，可主机测试
 │   ├── include/nodeinsp/           #   json subparse node check l3 sched fetch
-│   │                               #   vless trojan vmess ss collect cache
-│   │                               #   probe cloud state_machine
+│   │                               #   collect cache probe cloud
+│   │                               #   state_machine
 │   ├── src/
-│   └── test/                       #   17 个主机测试套件
+│   └── test/                       #   13 个主机测试套件
 └── main/                           # 设备层（C/C++）：只做 I/O 与调度
     ├── app_main.c
     ├── ni_wifi.cpp  ni_tls.c  ni_http_client.cpp  ni_fetch.c
@@ -692,9 +690,9 @@ docs/
 ## 已知限制
 
 - **只支持 2.4 GHz Wi-Fi**（硬件限制）。
-- **QUIC 未在本机实现**：Hysteria2 等一律标 `UNSUPPORTED`。固件是单向上报，没有云端拉取
-  链路，所以这类条目在本机上不会出现 `VALID`——这是设计选择，不是 bug。
-- **REALITY / gRPC / XHTTP / KCP / chacha20 系 SS 不检测**：解析保留，检测标 `UNSUPPORTED`。
+- **自有代理协议不检测**：VLESS / VMess / Trojan / SS / Hysteria2 / TUIC 不解析、不检测，
+  行记为 `NOT_TARGET`。设备只给 HTTP / HTTPS / SOCKS 代理下结论。
+- **代理上的封装传输与 REALITY 不检测**：解析保留，状态标 `UNSUPPORTED`。
 - **不支持 OTA**：只有一个 `factory` 应用槽，升级只能 USB 重烧。
 - **代理出口证书默认不校验**：按 SNI 正确握手即可，证书状态单独记录，可切严格模式。
 - **L3 的请求是 HTTP over tunnel**，不是 HTTPS-over-CONNECT。这样同一条判据能覆盖 TCP / TLS / WS
@@ -718,8 +716,8 @@ docs/
 | 数据源一直 `PARSE_ERROR` | 正文里有认不出的字段/层，看该源的 `error`；改到在线源或改用 `local` 手动整理 |
 | 改了数据源没生效 | 运行中数据源只读，先在「概览」点「停止」 |
 | 旧固件升级后数据源类型 | 旧的 `raw` / `repo` / `api` / `http` 一律按「在线」读入，无需重配 |
-| 条目全是 `UNSUPPORTED` | 该订阅多为 REALITY / gRPC / QUIC / chacha20 条目，本机按设计不给结论 |
-| Hysteria2 永远没结论 | 设计如此：QUIC 本机不检测，设备也没有云端结果拉取链路 |
+| 条目全是 `UNSUPPORTED` | 该列表里的代理都带 ws / grpc / reality 等本机不支持的封装 |
+| 条目全是 `NOT_TARGET` | 该列表是 VLESS / VMess / Trojan / SS 等自有协议，本机只检测 HTTP / SOCKS 代理 |
 | 条目全是 `TIMEOUT` | 先确认设备自己能上网，再看 L3 目标是否可达 |
 | 后台某页 404 或空 | 先「停止」，再回到该页刷新 |
 | CI 构建失败 | [`docs/testing/gha-build.md`](docs/testing/gha-build.md) |
@@ -756,7 +754,7 @@ docs/
 | D2 | 云端只交付 **API 契约 + 建表 SQL + Workers/D1 参考实现**，不做独立图形后台 |
 | D4 | 代理出口 TLS 证书**默认不校验**，证书状态单独记录，可切严格 |
 | D5 | **纯 C 核心 + ESP-IDF 设备层**两层结构，核心可主机测试 |
-| D7 | Hysteria2 的 QUIC 评估后不本机实现，改标 `UNSUPPORTED`，本机不给结论 |
+| D7 | 收敛检测面：只检测 HTTP / HTTPS / SOCKS 代理，VLESS / VMess / Trojan / SS / Hysteria2 的解析与检测代码整体移除，行记为 `NOT_TARGET` |
 | D8 | 增加阶段 5.5 端到端验证与质量闸门 |
 | D9 | 不强制安装 ESP-IDF / 主机编译器；构建与测试在需要时自行执行 |
 | D10 | 设备层 `main/` 改为 C/C++，`nodeinsp_core` 保留纯 C 由 C++ 调用 |

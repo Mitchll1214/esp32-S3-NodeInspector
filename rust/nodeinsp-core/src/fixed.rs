@@ -226,8 +226,8 @@ mod tests {
 
     #[test]
     fn compare_helpers() {
-        assert!(eq_ascii_ci(b"VlEsS", b"vless"));
-        assert!(!eq_ascii_ci(b"vless", b"trojan"));
+        assert!(eq_ascii_ci(b"SoCkS5", b"socks5"));
+        assert!(!eq_ascii_ci(b"socks4", b"socks5"));
         assert!(!eq_ascii_ci(b"ws", b"wss"));
     }
 }

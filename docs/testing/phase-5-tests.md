@@ -12,9 +12,8 @@ CC=/path/to/gcc sh tools/host_test.sh
 
 - 工具链：w64devkit GCC（仅写入临时目录，不落仓库）
 - 编译选项：`-std=c11 -O1 -Wall -Wextra -Werror`
-- 新增于阶段 5 的测试源码：`test_vmess.c`，以及 `test_cloud.c` 里的
-  `test_parse_results`
-- 被测源码：`firmware/components/nodeinsp_core/src/{vmess,cloud}.c`
+- 新增于阶段 5 的测试源码：`test_cloud.c` 里的 `test_parse_results`
+- 被测源码：`firmware/components/nodeinsp_core/src/cloud.c`
 
 当前结果（17 个套件，全部通过，共 1829 个断言）：
 

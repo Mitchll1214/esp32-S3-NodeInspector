@@ -16,7 +16,6 @@
 #include "nodeinsp/collect.h"
 
 #define UUID1 "b831381d-6324-4d53-ad4f-8cda48b30811"
-#define UUID2 "11111111-2222-3333-4444-555555555555"
 
 /* Tiny open-addressed memo standing in for the device's dedup ring. */
 typedef struct {
@@ -82,13 +81,14 @@ static bool sink_cb(void *ud, const ni_node_t *node, const char *uri,
 
 static const char *TXT_BODY =
     "# profile\n"
-    "vless://" UUID1 "@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#Tokyo\n"
-    "trojan://pass@trojan.example.net:443?sni=trojan.example.net#TR\n"
-    "ss://aes-128-gcm:0123456789abcdef@1.2.3.4:8388#SS\n"
+    "http://user:pass@proxy.example.com:8080#Tokyo\n"
+    "socks5://user:pass@socks.example.net:1080#SOCKS\n"
+    "https://secure.example.org:443#TLS\n"
     "not a node line\n"
-    "vless://" UUID1 "@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws#Tokyo\n"
-    /* Valid base64 of a VMess JSON: parses as a node, unsupported on device. */
-    "vmess://eyJ2IjoiMiIsInBzIjoiVk0iLCJhZGQiOiJ2bWVzcy5leGFtcGxlLm9yZyIsInBvcnQiOiI0NDMiLCJpZCI6IjExMTExMTExLTExMTEtMTExMS0xMTExLTExMTExMTExMTExMSIsIm5ldCI6IndzIiwidGxzIjoidGxzIn0=\n";
+    "198.51.100.7:3128\n"
+    "http://user:pass@proxy.example.com:8080#Tokyo\n"
+    /* A foreign scheme: counted NOT_TARGET, never ingested. */
+    "vless://" UUID1 "@a.example:443?security=tls\n";
 
 static void test_txt_body(void)
 {
@@ -177,8 +177,8 @@ static void test_known_suppresses(void)
     /* Same endpoints, fragment-name dropped: fingerprint unchanged but the
      * raw text differs, so the row is refreshed as "changed". */
     const char *core_body =
-        "vless://" UUID1 "@example.com:443?security=tls&sni=example.com&type=ws&path=%2Fws\n"
-        "trojan://pass@trojan.example.net:443?sni=trojan.example.net\n";
+        "http://user:pass@proxy.example.com:8080\n"
+        "socks5://user:pass@socks.example.net:1080\n";
     sink.calls = 0;
     NI_CHECK(ni_collect_body(&cfg, core_body, strlen(core_body), &st));
     NI_CHECK(st.ingested == 2);
@@ -191,9 +191,9 @@ static void test_reject_does_not_abort(void)
 {
     static char line[NI_COLLECT_LINE_MAX];
     const char *body =
-        "vless://" UUID1 "@a.example:443?security=tls\n"
-        "vless://" UUID2 "@b.example:443?security=tls\n"
-        "trojan://pw@c.example:443\n";
+        "http://u:p@a.example:8080\n"
+        "socks5://u:p@b.example:1080\n"
+        "https://c.example:443\n";
     sink_t sink = {0};
     sink.reject_from = 1; /* reject everything (table full) */
     ni_collect_cfg_t cfg = {
@@ -228,15 +228,15 @@ static void test_format_hint_and_bad_input(void)
     };
     const char *txt_hint =
         "# header\n"
-        "vless://" UUID1 "@h.example:443?security=tls\n";
+        "socks5://u:p@h.example:1080\n";
     ni_collect_stats_t st;
     NI_CHECK(ni_collect_body(&cfg, txt_hint, strlen(txt_hint), &st));
     NI_CHECK(st.parse.format == NI_SUB_FMT_TXT);
     NI_CHECK(st.ingested == 1);
 
     /* AUTO on a pure base64 body still decodes to the same node. */
-    const char *b64 =
-        "dmxlc3M6Ly9iODMxMzgxZC02MzI0LTRkNTMtYWQ0Zi04Y2RhNDhiMzA4MTFAaC5leGFtcGxlOjQ0Mwo=";
+    /* base64("socks5://u:p@t.example:1080\n") */
+    const char *b64 = "c29ja3M1Oi8vdTpwQHQuZXhhbXBsZToxMDgwCg==";
     ni_collect_cfg_t auto_cfg = {
         .sink = sink_cb,
         .sink_ud = &sink,

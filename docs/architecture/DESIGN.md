@@ -16,7 +16,7 @@
  │   cloud/       api_client(HTTPS+Token)、config_sync、uploader、heartbeat   │
  │   collector/   github_manager、http_downloader(流式)、source_scheduler     │
  │   parser/      base64 / txt / json / yaml / uri、normalizer、fingerprint   │
- │   protocols/   protocol_registry → vless / trojan / vmess / hysteria2     │
+ │   protocols/   http / https / socks4 / socks4a / socks5                 │
  │   checker/     connectivity、handshake、proxy_test、latency、stability     │
  │   storage/     nvs(config/secret)、littlefs(node_cache, progress, sync_q)  │
  │   security/    credential_manager、log_redactor                           │
@@ -67,10 +67,10 @@ firmware/
   components/
     nodeinsp_core/               # 纯 C11，零 ESP-IDF 依赖 —— 可在 PC 上测试
       include/nodeinsp/*.h       # json subparse node check l3 sched fetch
-                                 # vless trojan vmess ss collect cache
-                                 # probe cloud state_machine
+                                 # collect cache probe cloud
+                                 # state_machine
       src/
-      test/                      # 17 个主机测试套件（不依赖框架，自写断言）
+      test/                      # 13 个主机测试套件（不依赖框架，自写断言）
   main/                          # 设备层（C/C++）：只做 I/O 与调度
     app_main.c  ni_wifi.cpp  ni_tls.c  ni_http_client.cpp  ni_fetch.c
     ni_store.cpp  ni_config.c  ni_state.c  ni_hwinfo.c  ni_diag.c

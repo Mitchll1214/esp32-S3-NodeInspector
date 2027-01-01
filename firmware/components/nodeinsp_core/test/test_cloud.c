@@ -20,7 +20,7 @@ static ni_proxy_row_t mk_node(uint32_t fp, uint8_t state)
     memset(&k, 0, sizeof(k));
     k.fingerprint = fp;
     k.endpoint = 1234;
-    k.kind = NI_PROTO_VLESS;
+    k.kind = NI_PROTO_SOCKS5;
     k.first_seen = 100;
     k.last_seen = 200;
     k.last_check = 200;
@@ -38,7 +38,7 @@ static ni_check_record_t mk_check(uint32_t fp, uint32_t at)
     ni_check_record_t c;
     memset(&c, 0, sizeof(c));
     c.fingerprint = fp;
-    c.protocol = NI_PROTO_TROJAN;
+    c.protocol = NI_PROTO_HTTP;
     c.checked_at = at;
     c.latency_ms = 88;
     c.state = NI_CHECK_VALID;
@@ -46,7 +46,7 @@ static ni_check_record_t mk_check(uint32_t fp, uint32_t at)
     c.reach = NI_REACH_PROXY;
     c.via = NI_CHECK_VIA_DEVICE;
     snprintf(c.reason, sizeof(c.reason), "l3 ok");
-    snprintf(c.checker_version, sizeof(c.checker_version), "trojan/1");
+    snprintf(c.checker_version, sizeof(c.checker_version), "socks5/1");
     return c;
 }
 

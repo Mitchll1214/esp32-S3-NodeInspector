@@ -124,9 +124,9 @@ pub fn trim_start(body: &[u8]) -> &[u8] {
 ///
 /// Two shapes count:
 ///
-/// * `scheme://…` — deliberately loose: `socks://`, `tuic://` and friends are
-///   proxy lines too; the parser classifies them `NotTarget` and they are
-///   counted, not dropped.
+/// * `scheme://…` — deliberately loose: any `scheme://` line is a proxy line;
+///   the parser classifies unknown schemes `NotTarget` and they are counted,
+///   not dropped.
 /// * a bare endpoint (`1.2.3.4:8080`, `u:p@h.example:1080`, `[::1]:3128`) —
 ///   a plain exported proxy list has no scheme on any line, and dropping those
 ///   lines is what made a pasted list parse as "0 proxies".
@@ -482,28 +482,18 @@ pub fn parse_item(line: &[u8], default_kind: Kind, seen: &mut SeenSet) -> Item {
 }
 
 /// Fields of one Clash `proxies:` entry. Fixed size: an entry is small and the
-/// scanner reuses one value while walking the document.
+/// scanner reuses one value while walking the document. Only fields that
+/// describe an HTTP/HTTPS/SOCKS proxy are kept.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClashEntry {
     pub name: FixedStr<40>,
     pub kind: FixedStr<16>,
     pub server: FixedStr<80>,
     pub port: u16,
-    pub uuid: FixedStr<64>,
+    pub username: FixedStr<64>,
     pub password: FixedStr<64>,
-    pub cipher: FixedStr<24>,
-    pub network: FixedStr<16>,
-    pub ws_path: FixedStr<64>,
-    pub ws_host: FixedStr<56>,
-    pub sni: FixedStr<80>,
-    pub alpn: FixedStr<32>,
-    /// `security=` verbatim. Kept as text, not folded into `tls`: a Clash
-    /// `security: reality` must reach the URI parser as `reality` and classify
-    /// UNSUPPORTED, not be silently downgraded to TLS (BUG-05).
-    pub security: FixedStr<16>,
     pub tls: bool,
     pub skip_cert: bool,
-    pub alter_id: u16,
     /// A field did not fit its fixed slot. The entry is still reported, but a
     /// target protocol with this set is CONFIG_ERROR: storing a prefix would
     /// describe a proxy the publisher never wrote (BUG-02).
@@ -633,47 +623,19 @@ fn clash_field(e: &mut ClashEntry, line: &[u8]) {
         "server" => {
             put!(e.server, val);
         }
-        "port" | "alterId" | "alterid" => {
+        "port" => {
             if let Some(p) = parse_u16(val) {
-                if key == "port" {
-                    e.port = p;
-                } else {
-                    e.alter_id = p;
-                }
+                e.port = p;
             }
         }
-        "uuid" => {
-            put!(e.uuid, val);
+        "username" => {
+            put!(e.username, val);
         }
         "password" => {
             put!(e.password, val);
         }
-        "cipher" => {
-            put!(e.cipher, val);
-        }
-        "network" => {
-            put!(e.network, val);
-        }
-        "sni" | "servername" => {
-            put!(e.sni, val);
-        }
-        "alpn" => {
-            put!(e.alpn, val);
-        }
-        "security" => {
-            // Keep the layer verbatim so `reality` (and any future value) is not
-            // flattened into a boolean TLS flag (BUG-05).
-            put!(e.security, val);
-        }
         "tls" => e.tls = set_flag(val),
         "skip-cert-verify" => e.skip_cert = set_flag(val),
-        "ws-opts" | "ws-opt" => {} // handled by nested keys below
-        "path" => {
-            put!(e.ws_path, val);
-        }
-        "Host" | "host" => {
-            put!(e.ws_host, val);
-        }
         _ => {}
     }
 }
@@ -710,12 +672,12 @@ fn parse_u16(v: &[u8]) -> Option<u16> {
 mod tests {
     use super::*;
 
-    const VLESS: &str = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@a.example.com:443?security=tls";
-    const TROJAN: &str = "trojan://pass@b.example.com:443";
+    const HTTP: &str = "http://u:p@a.example.com:8080";
+    const SOCKS5: &str = "socks5://u:p@b.example.com:1080";
 
     #[test]
     fn txt_body_counts_entries_and_ignores_prose() {
-        let body = format!("# header\n{VLESS}\nnot a proxy\n\n{TROJAN}\n");
+        let body = format!("# header\n{HTTP}\nnot a proxy\n\n{SOCKS5}\n");
         let d = detect(body.as_bytes(), None).unwrap();
         assert_eq!(d.format, Format::Txt);
         assert_eq!(d.entries, 2);
@@ -731,7 +693,7 @@ mod tests {
     #[test]
     fn base64_body_is_decoded() {
         use alloc::vec::Vec;
-        let plain = format!("{VLESS}\n{TROJAN}\n");
+        let plain = format!("{HTTP}\n{SOCKS5}\n");
         let mut enc = Vec::new();
         enc.extend_from_slice(base64::encode(plain.as_bytes()).as_bytes());
         let mut scratch = alloc::vec![0u8; DECODE_BUF];
@@ -784,7 +746,7 @@ mod tests {
 
     #[test]
     fn json_array_body() {
-        let body = br#"[{"type":"vless","server":"a.example.com","port":443,"uuid":"b831381d-6324-4d53-ad4f-8cda48b30811","tls":true}]"#;
+        let body = br#"[{"type":"http","server":"a.example.com","port":8080,"username":"u","password":"p","tls":false}]"#;
         let d = detect(body, None).unwrap();
         assert_eq!(d.format, Format::Json);
         assert_eq!(d.entries, 1);
@@ -792,7 +754,7 @@ mod tests {
 
     #[test]
     fn clash_yaml_body() {
-        let body = b"proxies:\n  - name: \"one\"\n    type: vless\n    server: a.example.com\n    port: 443\n    uuid: b831381d-6324-4d53-ad4f-8cda48b30811\n    tls: true\n    network: ws\n    ws-opts:\n      path: \"/ws\"\n      headers:\n        Host: a.example.com\n  - name: two\n    type: trojan\n    server: b.example.com\n    port: 443\n    password: pass\n    tls: true\nproxy-groups:\n  - name: auto\n    type: url-test\n";
+        let body = b"proxies:\n  - name: \"one\"\n    type: http\n    server: a.example.com\n    port: 8080\n    username: u\n    password: p\n    tls: true\n  - name: two\n    type: socks5\n    server: b.example.com\n    port: 1080\n    username: u\n    password: p\nproxy-groups:\n  - name: auto\n    type: url-test\n";
         let d = detect(body, None).unwrap();
         assert_eq!(d.format, Format::Yaml);
         assert_eq!(d.entries, 2);
@@ -801,9 +763,9 @@ mod tests {
         scan_clash(body, |e| {
             seen += 1;
             if e.name.as_str() == "one" {
-                assert_eq!(e.kind.as_str(), "vless");
-                assert_eq!(e.ws_path.as_str(), "/ws");
-                assert_eq!(e.ws_host.as_str(), "a.example.com");
+                assert_eq!(e.kind.as_str(), "http");
+                assert_eq!(e.username.as_str(), "u");
+                assert_eq!(e.password.as_str(), "p");
                 assert!(e.tls);
             }
         });
@@ -812,8 +774,8 @@ mod tests {
 
     #[test]
     fn base64_alphabet_rejects_real_uris() {
-        assert!(!looks_like_base64(format!("{VLESS}\n").as_bytes()));
-        assert!(looks_like_base64(b"dmxlc3M6Ly90ZXN0"));
+        assert!(!looks_like_base64(format!("{HTTP}\n").as_bytes()));
+        assert!(looks_like_base64(b"aHR0cDovL2V4YW1wbGU="));
     }
 
     #[test]
@@ -836,7 +798,7 @@ mod tests {
         assert!(matches!(parse_item(b"plain text", Kind::Socks5, &mut seen), Item::Ignored));
         // A line we recognise but cannot check is still reported, not dropped:
         // the source's report must say "counted", never pretend it was absent.
-        let other = b"vless://u@a.example.com:443?security=tls";
+        let other = b"ftp://u@a.example.com:21";
         assert!(matches!(parse_item(other, Kind::Socks5, &mut seen), Item::Proxy(_)));
     }
 }

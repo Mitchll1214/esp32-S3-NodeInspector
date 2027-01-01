@@ -99,20 +99,20 @@ Accept: application/json
     {
       "seq": 31,
       "fingerprint": "00110000",
-      "protocol": "trojan",
+      "protocol": "socks5",
       "state": "valid",
       "latency_ms": 88,
       "level": 3,
       "reach": "proxy",
       "via": "device",
-      "checker": "trojan/1",
+      "checker": "socks5/1",
       "reason": "l3 ok",
       "checked_at": 1730000200
     },
     {
       "seq": 32,
       "fingerprint": "abc12345",
-      "protocol": "vless",
+      "protocol": "http",
       "state": "valid",
       "latency_ms": 123,
       "success": 2,
@@ -166,13 +166,13 @@ Accept: application/json
 | --- | --- | --- |
 | `seq` | int | 设备侧记录序号，**(device, seq) 主键**，重放幂等 |
 | `fingerprint` | string | 8 位十六进制，代理指纹；**设备从不上传代理地址或凭据** |
-| `protocol` | string | `vless` / `trojan` / `vmess` / `hysteria2` |
+| `protocol` | string | `http` / `https` / `socks4` / `socks4a` / `socks5` / `other` |
 | `state` | string | 见下方取值表 |
 | `latency_ms` | int | 本次耗时，0 = 未知 |
 | `level` | int | 1 = 连通、2 = 握手/认证通过、3 = 经代理真实请求通过（**只有 L3 才是 `valid`**） |
 | `reach` | string | `none` / `dns` / `tcp` / `tls` / `auth` / `proxy` |
 | `via` | string | `device`（本机检测）或 `cloud`（云端回填的结果） |
-| `checker` | string | 检测器版本，如 `trojan/1`、`cloud/1` |
+| `checker` | string | 检测器版本，如 `socks5/1`、`cloud/1` |
 | `reason` | string | 失败原因或成功说明，≤47 字符，日志安全，**不含密钥** |
 | `checked_at` | int | unix 秒；上面示例里同时也给了 `checkedAt` 别名，以 `checked_at` 为准 |
 

@@ -4,15 +4,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "nodeinsp/ss.h" /* method table + PSK validation for ss:// */
-
 /* ------------------------------------------------------------------------- */
 /* helpers                                                                    */
 /* ------------------------------------------------------------------------- */
 
 /* Standard reflected CRC-32 (poly 0xEDB88320). A compile-time table instead
  * of a lazily built one: ni_crc32 is called from several tasks (fetch,
- * checker, vmess), and on the S3's two cores a first concurrent call would
+ * checker), and on the S3's two cores a first concurrent call would
  * be a data race on the shared table. */
 static const uint32_t s_crc32_table[256] = {
     0x00000000u, 0x77073096u, 0xee0e612cu, 0x990951bau, 0x076dc419u, 0x706af48fu, 0xe963a535u, 0x9e6495a3u,
@@ -59,7 +57,6 @@ uint32_t ni_crc32(const void *data, size_t len)
     return crc ^ 0xFFFFFFFFu;
 }
 
-
 int ni_b64_decode(const char *in, size_t in_len, uint8_t *out, size_t out_cap)
 {
     size_t written = 0;
@@ -102,6 +99,7 @@ int ni_b64_decode(const char *in, size_t in_len, uint8_t *out, size_t out_cap)
     }
     return (int)written;
 }
+
 
 static bool is_hex(char c)
 {
@@ -176,11 +174,11 @@ static bool ieq_n(const char *a, size_t alen, const char *b)
 const char *ni_protocol_name(ni_protocol_t p)
 {
     switch (p) {
-    case NI_PROTO_VLESS: return "vless";
-    case NI_PROTO_TROJAN: return "trojan";
-    case NI_PROTO_VMESS: return "vmess";
-    case NI_PROTO_HYSTERIA2: return "hysteria2";
-    case NI_PROTO_SS: return "ss";
+    case NI_PROTO_HTTP: return "http";
+    case NI_PROTO_HTTPS: return "https";
+    case NI_PROTO_SOCKS4: return "socks4";
+    case NI_PROTO_SOCKS4A: return "socks4a";
+    case NI_PROTO_SOCKS5: return "socks5";
     case NI_PROTO_OTHER: return "other";
     default: return "unknown";
     }
@@ -265,9 +263,9 @@ void ni_mask_secret(const char *secret, char *out, size_t cap)
 /* URI fields                                                                 */
 /* ------------------------------------------------------------------------- */
 
-/* "vless://UUID@host:port?query#name" handled generically. The userinfo is
- * everything before the last '@' so passwords may contain '@' in theory
- * (VMess/Trojan users mostly do not). IPv6 targets are unbracketed. */
+/* "socks5://user:pass@host:port?query#name" handled generically. The userinfo
+ * is everything before the last '@' so credentials may contain '@' in theory.
+ * IPv6 targets are bracketed. */
 typedef struct {
     const char *userinfo;
     size_t userinfo_len;
@@ -285,9 +283,9 @@ static bool parse_uri(const char *s, size_t len, const char *scheme,
                       size_t *scheme_len, uri_t *u)
 {
     memset(u, 0, sizeof(*u));
-    /* `scheme` is the prefix the caller matched, not a canonical name: hy2://
-     * and ss:// have different lengths than their canonical spellings, so the
-     * only thing checked here is the "://" that must follow it. */
+    /* `scheme` is the prefix the caller matched, not a canonical name: socks://
+     * and socks5:// have different lengths than the canonical spellings, so
+     * the only thing checked here is the "://" that must follow it. */
     const size_t sl = strlen(scheme);
     if (len <= sl + 3 || !ieq_n(s, sl, scheme) ||
         !(s[sl] == ':' && s[sl + 1] == '/' && s[sl + 2] == '/')) {
@@ -325,7 +323,7 @@ static bool parse_uri(const char *s, size_t len, const char *scheme,
     const char *auth = rest;
     size_t alen = rlen;
     if (at != rlen) {
-        /* userinfo can be empty (vmess without id) */
+        /* userinfo may be absent: the proxy needs no auth */
         u->userinfo = rest;
         u->userinfo_len = at;
         auth = rest + at + 1;
@@ -500,30 +498,25 @@ static ni_security_t parse_security(const char *s)
 /* Default port, resolved by protocol. */
 static uint16_t default_port(ni_protocol_t p, ni_security_t sec)
 {
-    if (p == NI_PROTO_TROJAN) return 443;
-    if (p == NI_PROTO_HYSTERIA2) return 443;
-    if (p == NI_PROTO_VLESS || p == NI_PROTO_VMESS) {
+    switch (p) {
+    case NI_PROTO_HTTP:
         return sec != NI_SECURITY_NONE ? 443 : 80;
+    case NI_PROTO_HTTPS:
+        return 443;
+    case NI_PROTO_SOCKS4:
+    case NI_PROTO_SOCKS4A:
+    case NI_PROTO_SOCKS5:
+        return 1080;
+    default:
+        return 0;
     }
-    return 0;
 }
 
-/* Classify a supported-looking link against what the device can check.
- * Called with transport/security/flow already parsed. */
+/* Classify a parsed line against what the device can check. Called with
+ * transport/security already parsed. A proxy transport this build does not
+ * speak (ws, grpc, ...) is UNSUPPORTED, never folded into plain TCP. */
 static ni_node_status_t classify(ni_node_t *n)
 {
-    if (n->protocol == NI_PROTO_HYSTERIA2) {
-        /* D7 timebox closed: the device cannot speak QUIC. Building one needs
-         * the TLS 1.3 traffic secrets handed from mbedTLS to the QUIC layer,
-         * and the IDF build exposes no such API (FEASIBILITY.md C.5), on top
-         * of a QUIC v1 stack, H3/QPACK framing and BBR. Per D7 the mode is
-         * therefore permanently cloud-only: the parser still fills every
-         * identity field so the node is reported (and can be handed to the
-         * cloud worker), but it is never checked here and never INVALID. */
-        n->status = NI_NODE_UNSUPPORTED;
-        set_reason(n, "quic (cloud required)");
-        return n->status;
-    }
     if (n->security == NI_SECURITY_REALITY) {
         n->status = NI_NODE_UNSUPPORTED;
         set_reason(n, "reality");
@@ -536,50 +529,13 @@ static ni_node_status_t classify(ni_node_t *n)
         set_reason(n, "security unknown");
         return n->status;
     }
-    if (n->transport == NI_TRANSPORT_GRPC || n->transport == NI_TRANSPORT_XHTTP ||
-        n->transport == NI_TRANSPORT_KCP) {
+    if (n->transport != NI_TRANSPORT_NONE) {
+        /* HTTP proxies here go over plain TCP or a TLS tunnel; any other
+         * named transport (ws, grpc, xhttp, quic, unknown) is one the device
+         * does not speak for a proxy. */
         n->status = NI_NODE_UNSUPPORTED;
         set_reason(n, "transport");
         return n->status;
-    }
-    if (n->transport == NI_TRANSPORT_QUIC) {
-        n->status = NI_NODE_UNSUPPORTED;
-        set_reason(n, "transport quic");
-        return n->status;
-    }
-    if (n->transport == NI_TRANSPORT_UNKNOWN) {
-        n->status = NI_NODE_UNSUPPORTED;
-        set_reason(n, "transport unknown");
-        return n->status;
-    }
-    if (n->protocol == NI_PROTO_VLESS && n->vless_flow != 0) {
-        n->status = NI_NODE_UNSUPPORTED;
-        set_reason(n, "vless flow");
-        return n->status;
-    }
-    if (n->protocol == NI_PROTO_VMESS) {
-        if (n->alter_id != 0) {
-            n->status = NI_NODE_UNSUPPORTED;
-            set_reason(n, "vmess alterId>0");
-            return n->status;
-        }
-        /* 0 auto, 1 aes-128-gcm, 3 none are supported (see parse_vmess);
-         * 2 (chacha20) is not: it needs a software implementation on device. */
-        if (n->vmess_cipher == 2) {
-            n->status = NI_NODE_UNSUPPORTED;
-            set_reason(n, "vmess cipher");
-            return n->status;
-        }
-    }
-    if (n->protocol == NI_PROTO_TROJAN && n->security != NI_SECURITY_TLS) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "trojan requires tls");
-        return n->status;
-    }
-    if (n->protocol == NI_PROTO_VLESS && n->security == NI_SECURITY_NONE &&
-        n->transport != NI_TRANSPORT_WS) {
-        /* VLESS over plain TCP works, but requires the server to speak the
-         * raw header with no obfuscation: supported. Nothing to reject. */
     }
     n->status = NI_NODE_OK;
     return n->status;
@@ -589,10 +545,10 @@ static void finalize(ni_node_t *n)
 {
     /* Hash every field that changes what goes on the wire, not only the
      * identity subset the v1 layout used. Two nodes that differ just in SNI,
-     * Host, ALPN, certificate policy, flow or cipher connect differently, so
-     * sharing a fingerprint let one inherit the other's verdict (BUG-01).
-     * Adding fields changes the value versus a file written by an older build;
-     * the seen table then re-parses those nodes once, the intended cost. */
+     * ALPN or certificate policy connect differently, so sharing a
+     * fingerprint let one inherit the other's verdict (BUG-01). Adding
+     * fields changes the value versus a file written by an older build; the
+     * seen table then re-parses those nodes once, the intended cost. */
     const uint8_t insecure = (uint8_t)(n->allow_insecure ? 1u : 0u);
     n->endpoint = ni_crc32(n->server, strlen(n->server));
     n->endpoint = ni_crc32(&n->port, sizeof(n->port)) ^ n->endpoint;
@@ -602,16 +558,9 @@ static void finalize(ni_node_t *n)
     fp = ni_crc32(tag, sizeof(tag)) ^ fp;
     fp = ni_crc32(&n->port, sizeof(n->port)) ^ fp;
     fp = ni_crc32(n->credential, strlen(n->credential)) ^ fp;
-    fp = ni_crc32(n->ws_path, strlen(n->ws_path)) ^ fp;
-    fp = ni_crc32(n->ws_host, strlen(n->ws_host)) ^ fp;
     fp = ni_crc32(n->sni, strlen(n->sni)) ^ fp;
     fp = ni_crc32(n->alpn, strlen(n->alpn)) ^ fp;
     fp = ni_crc32(&insecure, sizeof(insecure)) ^ fp;
-    fp = ni_crc32(&n->vless_flow, sizeof(n->vless_flow)) ^ fp;
-    fp = ni_crc32(n->vless_encryption, strlen(n->vless_encryption)) ^ fp;
-    fp = ni_crc32(&n->alter_id, sizeof(n->alter_id)) ^ fp;
-    fp = ni_crc32(&n->vmess_cipher, sizeof(n->vmess_cipher)) ^ fp;
-    fp = ni_crc32(n->ss_method, strlen(n->ss_method)) ^ fp;
     n->fingerprint = fp ? fp : 1u;
 }
 
@@ -625,204 +574,23 @@ static ni_node_status_t node_finish(ni_node_status_t st, ni_node_t *n)
     return st;
 }
 
-static ni_node_status_t parse_vless_like(const char *line, size_t len, ni_node_t *n,
-                                         bool is_trojan)
+/* An HTTP/HTTPS/SOCKS proxy URI:
+ *
+ *   socks5://user:pass@host:1080#name
+ *   http://user:pass@host:8080?sni=x.example&tls=true#name
+ *   host:1080                      (bare endpoint, `kind` from the caller)
+ *
+ * The userinfo is the proxy credential: `user:pass`, percent-decoded. A URI
+ * without one is legal for HTTP proxies (and for SOCKS servers that need no
+ * auth), so it is not an error.
+ */
+static ni_node_status_t parse_proxy_uri(const char *line, size_t len, size_t slen,
+                                        ni_node_t *n, ni_protocol_t kind)
 {
-    uri_t u;
-    size_t sl = 0;
-    /* The scheme was already matched by the caller, so the protocol is known
-     * even when the authority is unusable (e.g. "vless://uuid@:443"). Record it
-     * before parsing: a CONFIG_ERROR node must still be attributable to its
-     * protocol, otherwise it is indistinguishable from an unknown scheme. */
-    n->protocol = is_trojan ? NI_PROTO_TROJAN : NI_PROTO_VLESS;
-    if (!parse_uri(line, len, is_trojan ? "trojan" : "vless", &sl, &u)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "uri");
-        return n->status;
-    }
-    const size_t at = u.userinfo_len;
-    set_str(n->server, sizeof(n->server), u.host, u.host_len);
-    if (u.port == NULL || u.port_len == 0) {
-        /* keep zero for now; fixed below once security is known */
-    }
-    if (at == 0) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, is_trojan ? "missing password" : "missing uuid");
-        return n->status;
-    }
-    /* Percent-decode the credential: trojan passwords legally contain '@',
-     * ':' and '/' (encoded as %40 %3A %2F). The decode only accepts strictly
-     * valid hex triplets, so raw credentials are unaffected. */
-    pct_decode(u.userinfo, at, n->credential, sizeof(n->credential));
-    if (!is_trojan && !ni_uuid_valid(n->credential)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "bad uuid");
-        return n->status;
-    }
-    pct_decode(u.frag, u.frag_len, n->name, sizeof(n->name));
-
-    char sec[16];
-    char type[16];
-    q_str(&u, "security", sec, sizeof(sec));
-    q_str(&u, "type", type, sizeof(type));
-    if (sec[0] == '\0') {
-        /* decrypt the classic vless convention: security defaults to none,
-         * but trojan is always TLS unless said otherwise */
-        set_cstr(sec, sizeof(sec), is_trojan ? "tls" : "none");
-    }
-    n->security = parse_security(sec);
-    n->transport = type[0] ? parse_transport(type) : NI_TRANSPORT_NONE;
-    q_str(&u, "sni", n->sni, sizeof(n->sni));
-    if (n->sni[0] == '\0') {
-        q_str(&u, "serverName", n->sni, sizeof(n->sni));
-    }
-    if (n->transport == NI_TRANSPORT_WS) {
-        q_str(&u, "path", n->ws_path, sizeof(n->ws_path));
-        if (n->ws_path[0] == '\0') {
-            q_str(&u, "wspath", n->ws_path, sizeof(n->ws_path));
-        }
-        q_str(&u, "host", n->ws_host, sizeof(n->ws_host));
-    }
-    q_str(&u, "alpn", n->alpn, sizeof(n->alpn));
-    n->allow_insecure = q_bool(&u, "allowInsecure", false) ||
-                        q_bool(&u, "insecure", false);
-    if (!is_trojan) {
-        q_str(&u, "encryption", n->vless_encryption, sizeof(n->vless_encryption));
-        if (n->vless_encryption[0] == '\0') {
-            set_cstr(n->vless_encryption, sizeof(n->vless_encryption), "none");
-        } else if (strcmp(n->vless_encryption, "none") != 0) {
-            n->status = NI_NODE_UNSUPPORTED;
-            set_reason(n, "vless encryption");
-            return n->status;
-        }
-        char flow[24];
-        q_str(&u, "flow", flow, sizeof(flow));
-        if (flow[0] != '\0' && strcmp(flow, "none") != 0) {
-            n->vless_flow = 2;
-        }
-    }
-    if (!parse_port(&u, default_port(n->protocol, n->security), &n->port)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "bad port");
-        return n->status;
-    }
-    if (n->security == NI_SECURITY_NONE && n->sni[0] == '\0' && is_trojan) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "trojan requires tls");
-        return n->status;
-    }
-    return node_finish(classify(n), n);
-}
-
-/* vmess://BASE64(JSON). Non-standard scheme: the whole payload is base64. */
-ni_node_status_t ni_node_parse_vmess(const char *b64, size_t b64_len, ni_node_t *n)
-{
-    n->protocol = NI_PROTO_VMESS;
-    /* The payload decodes to JSON; use a bounded local buffer. vmess JSON is
-     * under ~1 KB in practice; anything bigger is not a node. */
-    char json[768];
-    int n_dec = ni_b64_decode(b64, b64_len, (uint8_t *)json, sizeof(json) - 1);
-    if (n_dec <= 0) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "vmess base64");
-        return n->status;
-    }
-    json[n_dec] = '\0';
-    /* Minimal field extraction: no dependency on the JSON parser's limits. */
-    const char *keys[][2] = {
-        {"ps", "name"},   {"add", "server"}, {"port", "port"}, {"id", "uuid"},
-        {"aid", "aid"},   {"net", "net"},    {"path", "path"}, {"host", "host"},
-        {"tls", "tls"},   {"sni", "sni"},    {"scy", "scy"},   {"type", "hdr"},
-    };
-    char vals[12][128];
-    memset(vals, 0, sizeof(vals));
-    const int nk = (int)(sizeof(keys) / sizeof(keys[0]));
-    for (int k = 0; k < nk; k++) {
-        char pat[16];
-        snprintf(pat, sizeof(pat), "\"%s\"", keys[k][0]);
-        const char *p = strstr(json, pat);
-        if (p == NULL) {
-            continue;
-        }
-        p += strlen(pat);
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p != ':') {
-            continue;
-        }
-        p++;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '"') {
-            p++;
-            const char *e = strchr(p, '"');
-            if (e != NULL) {
-                set_str(vals[k], sizeof(vals[k]), p, (size_t)(e - p));
-            }
-        } else {
-            const char *e = p;
-            while (*e && *e != ',' && *e != '}' && *e != ' ' && *e != '\n') e++;
-            set_str(vals[k], sizeof(vals[k]), p, (size_t)(e - p));
-        }
-    }
-
-    set_cstr(n->name, sizeof(n->name), vals[0]);
-    set_cstr(n->server, sizeof(n->server), vals[1]);
-    set_cstr(n->credential, sizeof(n->credential), vals[3]);
-    if (n->server[0] == '\0') {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "vmess no add");
-        return n->status;
-    }
-    if (!ni_uuid_valid(n->credential)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "vmess bad uuid");
-        return n->status;
-    }
-    long port = vals[2][0] ? strtol(vals[2], NULL, 10) : 0;
-    if (port <= 0 || port > 65535) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "vmess bad port");
-        return n->status;
-    }
-    n->port = (uint16_t)port;
-    long aid = vals[4][0] ? strtol(vals[4], NULL, 10) : 0;
-    n->alter_id = aid < 0 ? 0 : aid > 65535 ? 65535 : (uint16_t)aid;
-    set_cstr(n->vmess_security, sizeof(n->vmess_security), vals[10]);
-
-    /* `net` empty means plain TCP; every other value goes through the same
-     * case-insensitive table the URI parser uses, so "WS"/"Tcp" are accepted
-     * and an unknown name becomes NI_TRANSPORT_UNKNOWN (UNSUPPORTED), not TCP. */
-    const char *net = vals[5];
-    n->transport = net[0] == '\0' ? NI_TRANSPORT_NONE : parse_transport(net);
-    /* VMess `tls` is "", "tls" or "none"; an unknown value is a wrapper this
-     * build does not speak and must not be read as a plaintext node. */
-    n->security = parse_security(vals[8]);
-    set_cstr(n->sni, sizeof(n->sni), vals[9]);
-    if (n->transport == NI_TRANSPORT_WS) {
-        set_cstr(n->ws_path, sizeof(n->ws_path), vals[6]);
-        set_cstr(n->ws_host, sizeof(n->ws_host), vals[7]);
-    }
-    /* cipher: auto / aes-128-gcm / none (chacha20 unsupported, needs software
-       implementation on device) */
-    const char *scy = vals[10];
-    if (scy[0] == '\0' || strcmp(scy, "auto") == 0) {
-        n->vmess_cipher = 0;
-    } else if (strcmp(scy, "aes-128-gcm") == 0) {
-        n->vmess_cipher = 1;
-    } else if (strcmp(scy, "none") == 0) {
-        n->vmess_cipher = 3;
-    } else {
-        n->vmess_cipher = 2;
-    }
-    return node_finish(classify(n), n);
-}
-
-static ni_node_status_t parse_hysteria2(const char *line, size_t len, ni_node_t *n)
-{
-    /* Accept both spellings: hy2:// is the documented alias and its text
-     * length differs from hysteria2://, so it is taken from the line. */
-    const char *colon = memchr(line, ':', len);
+    /* The scheme text is a view into `line`, so parse_uri() gets it bracketed
+     * by the caller-matched length rather than through strlen: aliases such
+     * as `socks://` are shorter than the canonical `socks5`. */
     char scheme[16];
-    const size_t slen = colon ? (size_t)(colon - line) : 0;
     if (slen == 0 || slen >= sizeof(scheme)) {
         n->status = NI_NODE_CONFIG_ERROR;
         set_reason(n, "uri");
@@ -830,6 +598,10 @@ static ni_node_status_t parse_hysteria2(const char *line, size_t len, ni_node_t 
     }
     memcpy(scheme, line, slen);
     scheme[slen] = '\0';
+    /* The protocol is known even when the authority is unusable: a
+     * CONFIG_ERROR node must stay attributable to its protocol. */
+    n->protocol = kind;
+
     uri_t u;
     size_t sl = 0;
     if (!parse_uri(line, len, scheme, &sl, &u)) {
@@ -837,272 +609,127 @@ static ni_node_status_t parse_hysteria2(const char *line, size_t len, ni_node_t 
         set_reason(n, "uri");
         return n->status;
     }
-    n->protocol = NI_PROTO_HYSTERIA2;
     set_str(n->server, sizeof(n->server), u.host, u.host_len);
+    /* Percent-decode the credential: proxy passwords legally contain '@', ':'
+     * and '/'. The userinfo is *not* split at ':': the whole thing is one
+     * credential, and the checker splits user/pass when it answers a 407 or a
+     * SOCKS5 auth request. */
     if (u.userinfo_len > 0) {
-        set_str(n->credential, sizeof(n->credential), u.userinfo, u.userinfo_len);
+        pct_decode(u.userinfo, u.userinfo_len, n->credential, sizeof(n->credential));
     }
     pct_decode(u.frag, u.frag_len, n->name, sizeof(n->name));
+
+    /* `tls=1` / `sni=` turn a plain http:// (or socks5://) line into a TLS
+     * tunnel; an https:// scheme does that on its own. A transport the URI
+     * names (ws, grpc, ...) is one the device does not speak for a proxy. */
+    char type[16];
+    char sec[8];
+    q_str(&u, "type", type, sizeof(type));
+    n->transport = type[0] ? parse_transport(type) : NI_TRANSPORT_NONE;
+    q_str(&u, "security", sec, sizeof(sec));
+    if (sec[0] != '\0') {
+        n->security = parse_security(sec);
+    } else {
+        n->security = q_bool(&u, "tls", false) || kind == NI_PROTO_HTTPS ? NI_SECURITY_TLS
+                                                                         : NI_SECURITY_NONE;
+    }
     q_str(&u, "sni", n->sni, sizeof(n->sni));
-    /* `peer` is Hysteria2's alternative spelling of `sni`. Only consult it
-     * when `sni` was absent: q_str() clears the destination first, so an
-     * unconditional second call would blank a perfectly good sni. */
+    if (n->sni[0] == '\0') {
+        q_str(&u, "serverName", n->sni, sizeof(n->sni));
+    }
     if (n->sni[0] == '\0') {
         q_str(&u, "peer", n->sni, sizeof(n->sni));
     }
-    q_str(&u, "obfs", n->alpn, sizeof(n->alpn)); /* reuse field: obfs type */
-    n->security = NI_SECURITY_TLS;
-    n->transport = NI_TRANSPORT_QUIC;
-    if (!parse_port(&u, 443, &n->port)) {
+    q_str(&u, "alpn", n->alpn, sizeof(n->alpn));
+    n->allow_insecure = q_bool(&u, "allowInsecure", false) ||
+                        q_bool(&u, "insecure", false);
+    if (!parse_port(&u, default_port(kind, n->security), &n->port)) {
         n->status = NI_NODE_CONFIG_ERROR;
         set_reason(n, "bad port");
         return n->status;
     }
-    if (n->credential[0] == '\0') {
+    if (n->server[0] == '\0') {
         n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "missing password");
+        set_reason(n, "missing host");
         return n->status;
     }
-    return node_finish(classify(n), n); /* QUIC -> UNSUPPORTED (cloud) */
+    return node_finish(classify(n), n);
 }
 
-/* ss://METHOD:password@host:port#name  and the SIP002 forms:
- *
- *   ss://BASE64(METHOD:password)@host:port[?plugin=...#name]
- *   ss://BASE64(METHOD:password@host:port)[#name]
- *
- * Shadowsocks is checkable on device for the AEAD methods the core can speak
- * (see ss.h); everything else — stream ciphers, chacha20, plugins — is
- * UNSUPPORTED, never INVALID. The plaintext form is the one every modern
- * client emits, so it is parsed first and the base64 forms are fallbacks.
- *
- * The credential stored is the *PSK text* exactly as the URI carries it: for
- * 2022 methods that is base64(PSK), for classic AEAD it is the password
- * itself. ss.h decides how to turn it into key bytes, so this parser does not
- * have to know the key length of each method.
- */
-static ni_node_status_t parse_ss(const char *line, size_t len, ni_node_t *n)
+/* A bare `host:port` line: the shape a plain exported proxy list has, with no
+ * scheme on any line. Defaults to HTTP because that is what such a list is
+ * when the source does not say otherwise (the caller may pass another kind). */
+static ni_node_status_t parse_bare(const char *line, size_t len, ni_node_t *n,
+                                   ni_protocol_t kind)
 {
-    const size_t sl = 2u; /* "ss" */
-    if (len <= sl + 3u || !(line[sl] == ':' && line[sl + 1] == '/' && line[sl + 2] == '/')) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "ss uri");
-        return n->status;
-    }
-    n->protocol = NI_PROTO_SS;
-
-    /* Strip the fragment first: the name may contain '@', ':' or '/'. */
-    const char *rest = line + sl + 3u;
-    size_t rlen = len - sl - 3u;
-    const char *frag = NULL;
-    size_t frag_len = 0;
-    for (size_t i = 0; i < rlen; i++) {
-        if (rest[i] == '#') {
-            frag = rest + i + 1u;
-            frag_len = rlen - i - 1u;
-            rlen = i;
-            break;
-        }
-    }
-    /* Query = client options (plugin, udp...). A plugin is a transport we do
-     * not implement, so it is recorded and rejected, not silently dropped. */
-    const char *query = NULL;
-    size_t query_len = 0;
-    for (size_t i = 0; i < rlen; i++) {
-        if (rest[i] == '?') {
-            query = rest + i + 1u;
-            query_len = rlen - i - 1u;
-            rlen = i;
-            break;
-        }
-    }
-    pct_decode(frag, frag_len, n->name, sizeof(n->name));
-
-    /* Either "userinfo@host:port" or a whole base64 blob. A blob decodes to
-     * "METHOD:password@host:port", so it is decoded into a local buffer and
-     * then parsed exactly like the plaintext form: one code path for both. */
-    char decoded[320];
-    const char *body = rest;
-    size_t blen = rlen;
-    size_t at = rlen;
-    for (size_t i = rlen; i > 0; i--) {
-        if (rest[i - 1u] == '@') {
-            at = i - 1u;
-            break;
-        }
-    }
-    if (at == rlen) {
-        /* No '@': the whole thing must be base64. stop=0 keeps a URL-safe
-         * alphabet intact; stop=1 would turn '-'/'_' into '+'/'/' for a
-         * different decoder and corrupt this one's input. */
-        const int dn = ni_b64_decode(rest, rlen, (uint8_t *)decoded, sizeof(decoded) - 1u);
-        if (dn <= 0) {
-            n->status = NI_NODE_CONFIG_ERROR;
-            set_reason(n, "ss base64");
-            return n->status;
-        }
-        decoded[dn] = '\0';
-        body = decoded;
-        blen = (size_t)dn;
-        at = blen;
-        for (size_t i = blen; i > 0; i--) {
-            if (decoded[i - 1u] == '@') {
-                at = i - 1u;
-                break;
-            }
-        }
-        if (at == blen) {
-            n->status = NI_NODE_CONFIG_ERROR;
-            set_reason(n, "ss uri");
-            return n->status;
-        }
-    }
-
-    /* METHOD:credential. SIP002 additionally allows the userinfo itself to be
-     * base64("METHOD:password"); a plaintext userinfo always contains ':', so
-     * the base64 fallback only triggers when the colon is absent. */
-    const char *userinfo = body;
-    size_t ulen = at;
-    char ub64[320];
-    const char *colon = memchr(userinfo, ':', ulen);
-    if (colon == NULL) {
-        const int un = ni_b64_decode(userinfo, ulen, (uint8_t *)ub64, sizeof(ub64) - 1u);
-        if (un > 0) {
-            ub64[un] = '\0';
-            const char *uc = memchr(ub64, ':', (size_t)un);
-            if (uc != NULL) {
-                userinfo = ub64;
-                ulen = (size_t)un;
-                colon = uc;
-            }
-        }
-    }
-    if (colon == NULL) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "ss method");
-        return n->status;
-    }
-    const size_t mlen = (size_t)(colon - userinfo);
-    const char *cred = colon + 1;
-    const size_t clen = ulen - mlen - 1u;
-
-    char method[40];
-    if (mlen == 0 || mlen >= sizeof(method)) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "ss method");
-        return n->status;
-    }
-    memcpy(method, userinfo, mlen);
-    method[mlen] = '\0';
-
-    /* Resolve the method first: the literal names here are what is stored in
-     * ss_method (always the canonical spelling, so the checker's lookup works
-     * after a sync round-trip), and an unknown cipher ends the parse as
-     * UNSUPPORTED regardless of the rest of the URI. */
-    const ni_ss_method_t m = ni_ss_method_from_name(method, mlen);
-
-    /* The userinfo of a base64 form may itself be percent-encoded. Only the
-     * decoded text is used from here on, so it is copied into a stable
-     * buffer first (pct_decode does not always terminate at clen). */
-    char cred_txt[192];
-    pct_decode(cred, clen, cred_txt, sizeof(cred_txt));
-    const size_t cred_len = strlen(cred_txt);
-
-    /* host:port */
-    const char *hostport = body + at + 1u;
-    size_t hplen = blen - at - 1u;
-    uri_t u;
-    memset(&u, 0, sizeof(u));
-    /* Reuse the general parser by synthesising a scheme prefix would mean a
-     * copy of the whole line; split the authority here instead, which is the
-     * same rule parse_uri applies (last ':' outside brackets). */
-    const char *host = hostport;
-    size_t host_len = hplen;
+    n->protocol = kind;
+    /* IPv6 literals are bracketed in this shape: [::1]:3128 */
+    const char *host = line;
+    size_t host_len = len;
     const char *port = NULL;
     size_t port_len = 0;
-    if (hplen > 0 && hostport[0] == '[') {
-        for (size_t i = 1; i < hplen; i++) {
-            if (hostport[i] == ']') {
-                host = hostport + 1u;
-                host_len = i - 1u;
-                if (i + 1u < hplen && hostport[i + 1u] == ':') {
-                    port = hostport + i + 2u;
-                    port_len = hplen - i - 2u;
+    if (len > 0 && line[0] == '[') {
+        for (size_t i = 1; i < len; i++) {
+            if (line[i] == ']') {
+                host = line + 1;
+                host_len = i - 1;
+                if (i + 1 < len && line[i + 1] == ':') {
+                    port = line + i + 2;
+                    port_len = len - i - 2;
                 }
                 break;
             }
         }
     } else {
-        for (size_t i = hplen; i > 0; i--) {
-            if (hostport[i - 1u] == ':') {
-                host = hostport;
-                host_len = i - 1u;
-                port = hostport + i;
-                port_len = hplen - i;
+        for (size_t i = len; i > 0; i--) {
+            if (line[i - 1] == ':') {
+                host = line;
+                host_len = i - 1;
+                port = line + i;
+                port_len = len - i;
                 break;
             }
         }
     }
     set_str(n->server, sizeof(n->server), host, host_len);
+    uri_t u;
+    memset(&u, 0, sizeof(u));
     u.port = port;
     u.port_len = port_len;
+    if (n->server[0] == '\0' || port_len == 0) {
+        n->status = NI_NODE_CONFIG_ERROR;
+        set_reason(n, "bad address");
+        return n->status;
+    }
     if (!parse_port(&u, 0, &n->port)) {
         n->status = NI_NODE_CONFIG_ERROR;
         set_reason(n, "bad port");
         return n->status;
     }
-    if (n->server[0] == '\0' || n->port == 0) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "ss host");
-        return n->status;
-    }
-
-    set_str(n->credential, sizeof(n->credential), cred_txt, cred_len);
-    set_cstr(n->ss_method, sizeof(n->ss_method), ni_ss_method_name(m));
-
-    /* Transport: a plugin query is an obfuscation layer this device does not
-     * speak; TLS-less plain TCP is the norm for SS *except* 2022 methods,
-     * whose URIs run over plain TCP too (the stream is already AEAD). */
-    n->security = NI_SECURITY_NONE;
+    n->security = kind == NI_PROTO_HTTPS ? NI_SECURITY_TLS : NI_SECURITY_NONE;
     n->transport = NI_TRANSPORT_NONE;
-
-    if (query != NULL && query_len > 0) {
-        for (size_t i = 0; i + 6u < query_len; i++) {
-            if ((query[i] == 'p' || query[i] == 'P') && query[i + 1u] == 'l' &&
-                query[i + 2u] == 'u' && query[i + 3u] == 'g') {
-                n->status = NI_NODE_UNSUPPORTED;
-                set_reason(n, "ss plugin");
-                return node_finish(n->status, n);
-            }
-        }
-    }
-
-    if (m == NI_SS_METHOD_UNKNOWN || !ni_ss_method_supported(m)) {
-        /* Unknown names may be a stream cipher, a chacha20 AEAD method or a
-         * typo. "Cannot check this cipher" is UNSUPPORTED by the PRD; only a
-         * name that looks like our methods but is malformed is an error, and
-         * that shape is not distinguishable, so UNSUPPORTED it is. */
-        n->status = NI_NODE_UNSUPPORTED;
-        set_reason(n, "ss method");
-        return node_finish(n->status, n);
-    }
-    /* The credential must yield the method's master key (2022: base64 PSK;
-     * classic: EVP_BytesToKey over the password). A bad value would make every
-     * connection fail with a tag error and look like a dead node, so it is a
-     * config error here. */
-    uint8_t key[NI_SS_KEY_MAX];
-    size_t key_len = 0;
-    const bool key_ok = ni_ss_key_from_credential(m, cred_txt, cred_len, key, &key_len);
-    memset(key, 0, sizeof(key));
-    if (!key_ok) {
-        n->status = NI_NODE_CONFIG_ERROR;
-        set_reason(n, "ss key");
-        return node_finish(n->status, n);
-    }
-    /* The checker re-derives the key from the credential; it needs the method
-     * to know the key length and the 2022/classic layout. */
-    set_cstr(n->ss_method, sizeof(n->ss_method), ni_ss_method_name(m));
     return node_finish(classify(n), n);
+}
+
+/* Scheme → protocol. `None` means "not a scheme this device speaks": the line
+ * is classified NOT_TARGET and only its endpoint is recorded. */
+static bool scheme_protocol(const char *s, size_t slen, ni_protocol_t *out)
+{
+    if (ieq_n(s, slen, "http")) {
+        *out = NI_PROTO_HTTP;
+    } else if (ieq_n(s, slen, "https")) {
+        *out = NI_PROTO_HTTPS;
+    } else if (ieq_n(s, slen, "socks4")) {
+        *out = NI_PROTO_SOCKS4;
+    } else if (ieq_n(s, slen, "socks4a")) {
+        *out = NI_PROTO_SOCKS4A;
+    } else if (ieq_n(s, slen, "socks5") || ieq_n(s, slen, "socks5h") ||
+               ieq_n(s, slen, "socks")) {
+        *out = NI_PROTO_SOCKS5;
+    } else {
+        return false;
+    }
+    return true;
 }
 
 static ni_node_status_t parse_other(const char *line, size_t len, ni_node_t *n,
@@ -1112,11 +739,11 @@ static ni_node_status_t parse_other(const char *line, size_t len, ni_node_t *n,
     n->status = NI_NODE_NOT_TARGET;
     snprintf(n->reason, sizeof(n->reason), "%.8s", scheme);
     /* Server/port are still extracted when the shape allows: statistics on
-     * endpoint reuse are useful even for nodes we never check.
+     * endpoint reuse are useful even for lines we never check.
      *
      * `scheme` is a view into `line`, not NUL-terminated, so the scheme is
-     * copied out before handing it to parse_uri() (which does strlen). ss://
-     * and socks:///tuic:// links also hide the host behind userinfo, which
+     * copied out before handing it to parse_uri() (which does strlen). A line
+     * like tuic://user@host:443 hides the host behind userinfo, which
      * parse_uri already handles. */
     char name[16];
     if (slen == 0 || slen >= sizeof(name)) {
@@ -1162,31 +789,30 @@ ni_node_status_t ni_node_parse_line(const char *line, size_t len, ni_node_t *out
 
     const char *colon = memchr(line, ':', len);
     if (colon == NULL) {
+        /* No scheme at all: `host:port` is the bare shape. A line with no
+         * colon cannot be a proxy endpoint. */
         set_reason(out, "no scheme");
         return out->status;
     }
     const size_t slen = (size_t)(colon - line);
 
-    if (ieq_n(line, slen, "vless")) {
-        return parse_vless_like(line, len, out, false);
-    }
-    if (ieq_n(line, slen, "trojan")) {
-        return parse_vless_like(line, len, out, true);
-    }
-    if (ieq_n(line, slen, "vmess")) {
-        if (len > slen + 3 && line[slen + 1] == '/' && line[slen + 2] == '/') {
-            return ni_node_parse_vmess(line + slen + 3, len - slen - 3, out);
+    ni_protocol_t kind = NI_PROTO_HTTP;
+    if (scheme_protocol(line, slen, &kind)) {
+        if (!(len > slen + 2 && line[slen + 1] == '/' && line[slen + 2] == '/')) {
+            set_reason(out, "uri");
+            return out->status;
         }
-        set_reason(out, "uri");
-        return out->status;
+        return parse_proxy_uri(line, len, slen, out, kind);
     }
-    if (ieq_n(line, slen, "hysteria2") || ieq_n(line, slen, "hy2")) {
-        return parse_hysteria2(line, len, out);
+    /* Anything else that claims a scheme is a protocol this device does not
+     * speak: counted as NOT_TARGET, never checked. A line whose prefix is not
+     * a scheme at all (an IPv4 address, `user:pass@host:port`) is a bare
+     * endpoint. The `user:pass@` form keeps its host behind userinfo, so it is
+     * handled by parse_other() rather than mis-read as host "user". */
+    const bool scheme_like = len > slen + 2 && line[slen + 1] == '/' && line[slen + 2] == '/';
+    if (scheme_like || memchr(line, '@', len) != NULL || memchr(line, '[', len) != NULL ||
+        line[0] < '0' || line[0] > '9') {
+        return parse_other(line, len, out, line, slen);
     }
-    if (ieq_n(line, slen, "ss")) {
-        return parse_ss(line, len, out);
-    }
-    /* parse_uri() wants the scheme *text*, not the whole line, so a scheme
-     * alias like hy2:// never breaks host extraction. */
-    return parse_other(line, len, out, line, slen);
+    return parse_bare(line, len, out, kind);
 }

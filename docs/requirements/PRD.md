@@ -62,8 +62,9 @@
 
 ## 五、节点解析及统一数据模型
 
-- URI：vless:// trojan:// vmess:// hysteria2:// hy2://。
-- 解析：Base64、URI、JSON、YAML、名称、域名/IP、端口、UUID/密码、TLS 参数、SNI、传输类型、WS Path、协议专属参数、非法配置识别、完整性检查。
+- URI：http:// https:// socks4:// socks4a:// socks5://（含 socks://、socks5h://）与裸 `host:port`。
+- 解析：Base64、URI、JSON、YAML、名称、域名/IP、端口、`user:pass` 凭据、TLS 参数、SNI、ALPN、封装传输、非法配置识别、完整性检查。
+- 非本机协议（vless://、vmess://、trojan://、ss://、hysteria2:// 等）不解析，按 `NOT_TARGET` 计数。
 - 统一节点模型：node_id, protocol, name, server, port, source_id, credential, transport, tls_config, protocol_config, config_fingerprint, first_seen, last_seen, last_check, status, latency, success_count, fail_count。
 - 指纹需考虑协议、地址、端口、身份标识和关键配置；敏感字段不得明文写入日志。
 

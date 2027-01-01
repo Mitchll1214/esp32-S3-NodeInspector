@@ -1004,11 +1004,11 @@ mod tests {
     #[test]
     fn seen_round_trips_including_empty_uri() {
         let mut buf = [0u8; 256];
-        let n = encode_seen(9, b"vless://a\tb", &mut buf).unwrap();
+        let n = encode_seen(9, b"http://a\tb", &mut buf).unwrap();
         let mut out = [0u8; 256];
         let (fp, uri) = decode_seen(&buf[..n], &mut out).unwrap();
         assert_eq!(fp, 9);
-        assert_eq!(uri, b"vless://a\tb");
+        assert_eq!(uri, b"http://a\tb");
 
         let n = encode_seen(9, b"", &mut buf).unwrap();
         let (fp, uri) = decode_seen(&buf[..n], &mut out).unwrap();

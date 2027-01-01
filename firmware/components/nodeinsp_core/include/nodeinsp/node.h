@@ -25,12 +25,12 @@ extern "C" {
 
 typedef enum {
     NI_PROTO_UNKNOWN = 0,
-    NI_PROTO_VLESS,
-    NI_PROTO_TROJAN,
-    NI_PROTO_VMESS,
-    NI_PROTO_HYSTERIA2,
-    NI_PROTO_SS,        /* Shadowsocks AEAD (aes-*-gcm, 2022-blake3-aes-*-gcm) */
-    NI_PROTO_OTHER,     /* socks/http/tuic/... recognised scheme, not ours */
+    NI_PROTO_HTTP,      /* plaintext HTTP proxy: CONNECT / absolute-URI */
+    NI_PROTO_HTTPS,     /* HTTP proxy behind a TLS tunnel */
+    NI_PROTO_SOCKS4,    /* SOCKS4: IPv4 addresses only */
+    NI_PROTO_SOCKS4A,   /* SOCKS4a: identical wire format, names resolved by the proxy */
+    NI_PROTO_SOCKS5,    /* SOCKS5 (incl. socks://, socks5h://): user/pass auth */
+    NI_PROTO_OTHER,     /* a scheme this device does not speak: counted only */
 } ni_protocol_t;
 
 typedef enum {
@@ -61,7 +61,7 @@ typedef enum {
     NI_NODE_OK = 0,
     NI_NODE_UNSUPPORTED,
     NI_NODE_CONFIG_ERROR,
-    NI_NODE_NOT_TARGET,     /* ss://, socks:// ...: counted, never checked */
+    NI_NODE_NOT_TARGET,     /* a scheme this device does not speak: counted only */
     NI_NODE_UNKNOWN_SCHEME,
     NI_NODE_DUPLICATE,
 } ni_node_status_t;
@@ -71,26 +71,14 @@ typedef struct {
     char name[48];
     char server[80];          /* host or literal IP */
     uint16_t port;
-    /* credential: UUID for VLESS/VMess, password for Trojan/Hysteria2 */
+    /* credential: "user:pass" for a proxy that needs auth, empty otherwise */
     char credential[96];
     /* transport + security */
     ni_transport_t transport;
     ni_security_t security;
     char sni[80];
-    char ws_path[64];
-    char ws_host[64];
     char alpn[32];
     bool allow_insecure;      /* parse-level flag; device policy is D4 */
-    uint8_t vless_flow;       /* 0 = none, 1 = xtls-rprx-vision, 2 = other */
-    /* protocol-specific extras the checker needs */
-    uint16_t alter_id;        /* VMess; only 0 is checkable */
-    char vmess_security[16];  /* "auto"/"aes-128-gcm"/"none" */
-    uint8_t vmess_cipher;     /* 0 auto, 1 aes-128-gcm, 2 chacha20, 3 none */
-    char vless_encryption[8];
-    /* Shadowsocks: the method name verbatim ("2022-blake3-aes-128-gcm",
-     * "aes-256-gcm", ...). The checker derives the key length from it; the
-     * parser has already rejected anything the core cannot speak. */
-    char ss_method[40];
     /* classification */
     ni_protocol_t protocol;
     ni_node_status_t status;
@@ -112,17 +100,16 @@ int ni_b64_decode(const char *in, size_t in_len, uint8_t *out, size_t out_cap);
 bool ni_uuid_valid(const char *s);
 
 /*
- * Parse one line of a subscription (a URI or a bare vmess:// base64 JSON).
- * `line` need not be NUL-terminated; `len` bounds it. Leading/trailing spaces
- * and \r are tolerated. Returns the status stored in `out`.
+ * Parse one line of a proxy list: an `http://`, `https://`, `socks4://`,
+ * `socks4a://`, `socks5://` (or `socks://`, `socks5h://`) URI, or a bare
+ * `host:port` endpoint. `line` need not be NUL-terminated; `len` bounds it.
+ * Leading/trailing spaces and \r are tolerated. Returns the status stored in
+ * `out`.
  *
  * On NI_NODE_OK / NI_NODE_UNSUPPORTED / NI_NODE_NOT_TARGET the identity fields
  * are filled; on CONFIG_ERROR they may be partial.
  */
 ni_node_status_t ni_node_parse_line(const char *line, size_t len, ni_node_t *out);
-
-/* Parse a vmess:// payload (base64 JSON) into `out`. Exposed for tests. */
-ni_node_status_t ni_node_parse_vmess(const char *b64, size_t b64_len, ni_node_t *out);
 
 /* Human-readable names (stable, used in JSON and logs). */
 const char *ni_protocol_name(ni_protocol_t p);

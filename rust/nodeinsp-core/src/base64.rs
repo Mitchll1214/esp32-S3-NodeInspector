@@ -138,6 +138,6 @@ mod tests {
     #[test]
     fn sniff() {
         assert!(looks_base64(b"dmxlc3M6Ly8xMjM0NTY3OC0xMjM0LTEyMzQtMTIzNC0xMjM0NTY3ODkwYWJjQGV4YW1wbGUuY29tOjQ0Mw=="));
-        assert!(!looks_base64(b"vless://abc#node1\nvless://def#node2"));
+        assert!(!looks_base64(b"http://abc#node1\nhttp://def#node2"));
     }
 }
