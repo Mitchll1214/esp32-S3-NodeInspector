@@ -38,6 +38,28 @@ static const char *TAG = "ni_checker";
 /* Longest single URI we re-parse from the dedup ring. */
 #define NI_CHECKER_URI_MAX NI_CACHE_LINE_MAX
 
+/* Stack of the checker task.
+ *
+ * 6 KiB was too small. The worst path is
+ *   checker_task → run_one → ni_exec_check_line (ni_proxy_t ~280 B on the
+ *   stack) → ni_exec_check_parsed (ni_l3_target_t ~150 B) → attempt_target →
+ *   handshake_open, which alone keeps a 512 B request buffer plus three
+ *   reply_t objects (each with a 1 KiB read buffer; a SOCKS5 proxy with
+ *   credentials uses all three) — and inside that chain run printf-family
+ *   formatting (snprintf in step_reason/copy_str, ESP_LOGI), the TLS
+ *   handshake and the lwIP connect call. A board that finished one node and
+ *   started the next died with
+ *   "A stack overflow in task ni_check has been detected", which panics and
+ *   reboots, and the boot after a reset leaves armed cleared (IDLE).
+ *
+ * 12 KiB is that chain plus margin for an https proxy with SOCKS5 auth. */
+#define NI_CHECKER_TASK_STACK 12288
+/* Warn when a completed check leaves less than this much stack unused. The
+ * ladder's depth depends on the protocol (TLS to the proxy is the deepest),
+ * so a new path that eats the margin must show up as one log line here
+ * instead of as "A stack overflow in task ni_check" + panic reboot. */
+#define NI_CHECKER_STACK_WARN 1024
+
 /* The queue is indexed by fingerprint lookup into the node table; the node
  * table is the source of truth, this is the scheduler's view of it.
  *
@@ -65,6 +87,9 @@ static char s_uri[NI_CHECKER_URI_MAX];
 static TaskHandle_t s_task;
 static bool s_started;
 static bool s_empty_logged;
+/* Last time the low-stack warning was logged (ms, 0 = never); see the warning
+ * in checker_task. */
+static uint32_t s_stack_warned_ms;
 
 static uint32_t now_ms(void)
 {
@@ -752,6 +777,22 @@ static void checker_task(void *arg)
             }
             unlock();
             run_one(idx);
+            /* The ladder's stack depth is set by the protocol of the node just
+             * checked (TLS to the proxy is the deepest), so a reading below the
+             * warning line means the next new path can cost a panic reboot.
+             * Logged at most once a minute so a stack that is merely close to
+             * the line cannot flood the console. */
+            const UBaseType_t stack_left = uxTaskGetStackHighWaterMark(NULL);
+            if (stack_left < NI_CHECKER_STACK_WARN) {
+                const uint32_t now = now_ms();
+                if (s_stack_warned_ms == 0 ||
+                    (uint32_t)(now - s_stack_warned_ms) >= 60000u) {
+                    s_stack_warned_ms = now;
+                    ESP_LOGW(TAG, "low stack after check: %u bytes left (warn < %u)",
+                             (unsigned)stack_left,
+                             (unsigned)NI_CHECKER_STACK_WARN);
+                }
+            }
             lock();
         }
         unlock();
@@ -769,9 +810,10 @@ bool ni_checker_start(void)
     if (s_lock == NULL) {
         return false;
     }
-    /* 6 KiB: the ladder keeps one 1 KiB read buffer plus the URI scratch; the
-     * node struct and the TLS handle live on this task's stack. */
-    if (xTaskCreate(checker_task, "ni_check", 6144, NULL, 4, &s_task) != pdPASS) {
+    /* See NI_CHECKER_TASK_STACK: the ladder's stack frames (not the heap
+     * buffers) are what this has to cover. */
+    if (xTaskCreate(checker_task, "ni_check", NI_CHECKER_TASK_STACK, NULL, 4,
+                    &s_task) != pdPASS) {
         vSemaphoreDelete(s_lock);
         s_lock = NULL;
         return false;
