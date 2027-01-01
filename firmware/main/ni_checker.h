@@ -39,8 +39,13 @@ extern "C" {
 /* How many URIs one pass may queue: the node table cap. */
 #define NI_CHECKER_QUEUE_MAX 4096
 
-/* Size of the history ring reported through /api/checks. */
-#define NI_CHECKER_HISTORY_LEN 32
+/* Size of the history ring reported through /api/checks.
+ *
+ * 256 completed checks: a full batch run of 64 valid nodes is 64 records, so
+ * a 32-entry ring only showed the tail of the previous batch and the operator
+ * could not look back at a whole run. ~22 KB of PSRAM (see s_history in
+ * ni_checker.c); the page reads it in pages through /api/checks/history. */
+#define NI_CHECKER_HISTORY_LEN 256
 
 /* Counters since boot, reported through /api/checks. */
 typedef struct {
@@ -85,9 +90,13 @@ bool ni_checker_active(void);
 
 void ni_checker_stats(ni_checker_stats_t *out);
 
-/* Recent completed checks, oldest first, as JSON array text. Returns the
- * number written (0 when the ring is empty). */
-int ni_checker_history_json(char *out, size_t cap);
+/* Number of records currently held in the history ring. */
+int ni_checker_history_count(void);
+
+/* Totals for the 检测历史 header: records in the ring, how many were VALID and
+ * how many failed (`state != VALID`). Counted in one locked pass so the three
+ * numbers can never disagree with each other. */
+void ni_checker_history_summary(int *total, int *valid, int *fail);
 
 /* Drop the completed-check ring ("清空" on the 检测历史 page). */
 void ni_checker_history_clear(void);

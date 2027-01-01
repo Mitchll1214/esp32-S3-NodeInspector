@@ -48,7 +48,10 @@ uint32_t ni_wifi_reconnects(void);
 /* Current station IP as a string ("0.0.0.0" when not connected). */
 const char *ni_wifi_ip(void);
 int8_t ni_wifi_rssi(void);
-/* Setup AP name when in AP-only mode, else "". */
+/* Setup AP name when the AP is up, else "". The AP stays up for the whole
+ * boot (APSTA), so this is the network name the admin sees in the Wi-Fi list:
+ * it is also the device name reported to the cloud and shown on the config
+ * page. */
 const char *ni_wifi_ap_ssid(void);
 /* SSID the station is joined to right now, else "". */
 const char *ni_wifi_sta_ssid(void);

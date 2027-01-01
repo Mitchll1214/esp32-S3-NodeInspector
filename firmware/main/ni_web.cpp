@@ -26,6 +26,7 @@
 #include "ni_sources_api.h"
 #include "ni_wifi.h"
 #include "nodeinsp/cache.h"
+#include "nodeinsp/ffi.h"
 #include "nodeinsp/json.h"
 #include "nodeinsp/l3.h"
 #include "nodeinsp/probe.h"
@@ -698,8 +699,9 @@ static esp_err_t api_config_post(httpd_req_t *req)
 
     ni_cfg_t next = *ni_cfg_get(); /* absent fields keep current values */
     bool overflow = false;
-    copy_field(next.device_name, sizeof(next.device_name), root, "device_name",
-               &overflow);
+    /* device_name is NOT read from the request: it is the hotspot the device
+     * broadcasts (derived from the MAC by ni_cfg_sanitize), so a POSTed value
+     * is ignored instead of stored. */
     copy_field(next.wifi_ssid, sizeof(next.wifi_ssid), root, "wifi_ssid", &overflow);
     copy_field(next.wifi_pass, sizeof(next.wifi_pass), root, "wifi_pass", &overflow);
     copy_field(next.admin_pass, sizeof(next.admin_pass), root, "admin_pass",
@@ -743,11 +745,6 @@ static esp_err_t api_config_post(httpd_req_t *req)
     }
     const bool wifi_changed = strcmp(next.wifi_ssid, ni_cfg_get()->wifi_ssid) != 0 ||
                               strcmp(next.wifi_pass, ni_cfg_get()->wifi_pass) != 0;
-    /* The setup AP's four-character suffix is derived from device_name, so a
-     * rename has to re-apply the AP config too, or the network would keep the
-     * old name until the next boot. */
-    const bool name_changed =
-        strcmp(next.device_name, ni_cfg_get()->device_name) != 0;
     /* Compare BEFORE the assignment: once *ni_cfg_mut() = next runs, the two
      * admin_pass fields are the same string and the change is undetectable. */
     const bool pass_changed =
@@ -760,7 +757,7 @@ static esp_err_t api_config_post(httpd_req_t *req)
     if (pass_changed) {
         session_clear();
     }
-    if (wifi_changed || name_changed) {
+    if (wifi_changed) {
         ni_wifi_apply_credentials();
     }
     return send_json(req, "{\"ok\":true,\"saved\":true}");
@@ -1071,7 +1068,9 @@ static esp_err_t api_collect(httpd_req_t *req)
 /* Longest URIs /api/nodes returns per row. Longer rows are truncated and
  * flagged, never dropped: the UI can still show the proxy. */
 #define NI_WEB_NODE_URI_MAX 512
-#define NI_WEB_NODES_BODY_MAX (16 * 1024)
+/* 32 KB: a page of valid proxies carries the URI plus host/source/counters
+ * (~350 B per row), so the old 16 KB could not hold a full 64-row page. */
+#define NI_WEB_NODES_BODY_MAX (32 * 1024)
 /* Body of /api/nodes POST (delete / recheck requests). */
 #define NI_NODES_REQ_MAX 256
 
@@ -1083,6 +1082,9 @@ static esp_err_t api_collect(httpd_req_t *req)
 static EXT_RAM_BSS_ATTR char s_nodes_json[NI_WEB_NODES_BODY_MAX];
 static char s_nodes_req[NI_NODES_REQ_MAX + 1];
 static EXT_RAM_BSS_ATTR ni_proxy_row_t s_nodes_rows[NI_CHECKER_QUEUE_MAX];
+/* Source table copy for /api/nodes: only used to resolve `source_id` into the
+ * source's display name. ~7.4 KB, so PSRAM like the row scratch above. */
+static EXT_RAM_BSS_ATTR ni_source_t s_nodes_srcs[NI_MAX_SOURCES];
 
 /* Rows are rendered in insertion order; `offset`/`limit` bound the work so a
  * full 4096-row table cannot exceed the server's send timeout in one call. */
@@ -1103,36 +1105,74 @@ static int parse_query_int(httpd_req_t *req, const char *key, int fallback)
     return (int)v;
 }
 
+/* Node rows the valid-proxy page renders. Each row costs ~350 B of JSON
+ * (URI, host, source name, counters), so a page of 64 is ~22 KB.
+ *
+ * The page shows only VALID proxies: the point of the list is what survived
+ * the check, so rows that failed (or were never checked) are filtered out
+ * here rather than rendered greyed-out. `all_total` is still reported so the
+ * page can say "有效 N / 总计 M". */
+#define NI_WEB_NODES_PAGE_MAX 64
+
+/* GET /api/nodes: the valid proxies, paginated.
+ *
+ * Fields are chosen for the list the operator works from after a run:
+ *   host/port   the endpoint (credentials are not echoed; uri carries them)
+ *   proto       protocol name
+ *   state       always "valid" today, kept so the schema is stable
+ *   latency_ms  last successful latency
+ *   success/fail  counters since first seen
+ *   source/source_name  where the proxy came from
+ *   exit_ip/exit_loc    reserved: exit geolocation is not probed yet, both
+ *                        are emitted as "" so a later backend can fill them
+ *                        without changing the page's shape
+ *   first_seen/last_seen/last_check  timeline
+ *   uri         the full line, for copying into a client
+ */
 static esp_err_t api_nodes_get(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
         return send_err(req, "401 Unauthorized", "admin password required");
     }
-    const int total = ni_store_nodes(s_nodes_rows, NI_CHECKER_QUEUE_MAX);
+    const int all_total = ni_store_nodes(s_nodes_rows, NI_CHECKER_QUEUE_MAX);
+    /* Compact the VALID rows to the front of the request's own copy: the
+     * table is already private to this call, so no second 112 KB array is
+     * needed to hold the filtered view. */
+    int valid_total = 0;
+    for (int i = 0; i < all_total; i++) {
+        if (s_nodes_rows[i].state == NI_CHECK_VALID) {
+            if (valid_total != i) {
+                s_nodes_rows[valid_total] = s_nodes_rows[i];
+            }
+            valid_total++;
+        }
+    }
     int offset = parse_query_int(req, "offset", 0);
     int limit = parse_query_int(req, "limit", 64);
     if (limit <= 0) {
         limit = 64;
     }
-    if (limit > 128) {
-        limit = 128;
+    if (limit > NI_WEB_NODES_PAGE_MAX) {
+        limit = NI_WEB_NODES_PAGE_MAX;
     }
-    if (offset > total) {
-        offset = total;
+    if (offset > valid_total) {
+        offset = valid_total;
     }
     int end = offset + limit;
-    if (end > total) {
-        end = total;
+    if (end > valid_total) {
+        end = valid_total;
     }
 
+    const int src_n = ni_store_sources(s_nodes_srcs, NI_MAX_SOURCES);
+
     /* The URI is what makes a row actionable (it carries the server, port and
-     * transport); it is returned only to an authenticated admin. */
+     * credential); it is returned only to an authenticated admin. */
     size_t used = 0;
     int emitted = 0;
     used += (size_t)snprintf(s_nodes_json + used, sizeof(s_nodes_json) - used,
-                             "{\"ok\":true,\"total\":%d,\"offset\":%d,"
-                             "\"limit\":%d,\"nodes\":[",
-                             total, offset, limit);
+                             "{\"ok\":true,\"total\":%d,\"all_total\":%d,"
+                             "\"offset\":%d,\"limit\":%d,\"nodes\":[",
+                             valid_total, all_total, offset, limit);
     for (int i = offset; i < end && used + 1 < sizeof(s_nodes_json); i++) {
         const ni_proxy_row_t *k = &s_nodes_rows[i];
         char uri[NI_WEB_NODE_URI_MAX + 1];
@@ -1156,19 +1196,63 @@ static esp_err_t api_nodes_get(httpd_req_t *req)
             }
         }
         esc[e] = '\0';
+
+        /* Endpoint of the proxy itself (no credentials): parsed from the
+         * stored line with the same parser the checker uses, so the address
+         * the page shows is the one that was actually checked.
+         * ni_proxy_t::host is an 80-byte fixed string, so 96 bytes is the
+         * whole reachable range: keeping the scratch small leaves the httpd
+         * task stack (10 KiB) free for the 1.5 KiB URI/escape pair above. */
+        char host[96];
+        host[0] = '\0';
+        uint16_t port = 0;
+        if (has_uri) {
+            ni_proxy_t px;
+            if (ni_proxy_load((const uint8_t *)uri, uri_len,
+                              (uint8_t)k->kind, &px)) {
+                size_t hl = px.host.len < sizeof(px.host.buf)
+                                ? px.host.len
+                                : sizeof(px.host.buf);
+                if (hl >= sizeof(host)) {
+                    hl = sizeof(host) - 1;
+                }
+                memcpy(host, px.host.buf, hl);
+                host[hl] = '\0';
+                port = px.port;
+            }
+        }
+        /* Escaped copy: at most two bytes per input byte, and only quotes and
+         * backslashes are escaped here. */
+        char host_esc[200];
+        json_escape(host, host_esc, sizeof(host_esc));
+
+        const char *src_name = "";
+        for (int s = 0; s < src_n; s++) {
+            if (s_nodes_srcs[s].source_id == k->source_id) {
+                src_name = s_nodes_srcs[s].name;
+                break;
+            }
+        }
+        char src_esc[128];
+        json_escape(src_name, src_esc, sizeof(src_esc));
+
         const int n = snprintf(
             s_nodes_json + used, sizeof(s_nodes_json) - used,
             "%s{\"fp\":\"%08x\",\"proto\":\"%s\",\"state\":\"%s\","
-            "\"latency_ms\":%u,\"success\":%u,\"fail\":%u,\"source\":%u,"
+            "\"host\":\"%s\",\"port\":%u,"
+            "\"latency_ms\":%u,\"success\":%u,\"fail\":%u,"
+            "\"source\":%u,\"source_name\":\"%s\","
+            "\"exit_ip\":\"\",\"exit_loc\":\"\","
             "\"first_seen\":%u,\"last_seen\":%u,\"last_check\":%u,"
             "\"has_uri\":%s,\"uri\":\"%s\"}",
             emitted ? "," : "", (unsigned)k->fingerprint,
             ni_protocol_name((ni_protocol_t)k->kind),
-            ni_check_state_name((ni_check_state_t)k->state),
-            (unsigned)k->latency_ms, (unsigned)k->success_count,
-            (unsigned)k->fail_count, (unsigned)k->source_id,
-            (unsigned)k->first_seen, (unsigned)k->last_seen,
-            (unsigned)k->last_check, has_uri ? "true" : "false", esc);
+            ni_check_state_name((ni_check_state_t)k->state), host_esc,
+            (unsigned)port, (unsigned)k->latency_ms,
+            (unsigned)k->success_count, (unsigned)k->fail_count,
+            (unsigned)k->source_id, src_esc, (unsigned)k->first_seen,
+            (unsigned)k->last_seen, (unsigned)k->last_check,
+            has_uri ? "true" : "false", esc);
         if (n < 0 || (size_t)n >= sizeof(s_nodes_json) - used) {
             break; /* buffer full: the UI pages with offset/limit */
         }
@@ -1258,7 +1342,10 @@ static esp_err_t api_nodes_post(httpd_req_t *req)
     return send_err(req, "400 Bad Request", "unknown action");
 }
 
-/* GET /api/checks: scheduler state, counters and the recent history ring. */
+/* GET /api/checks: scheduler state, counters, the scheduler log and the
+ * history ring's totals. The completed-check ring itself (256 records) is
+ * served by /api/checks/history: one 256-entry array would be ~55 KB, more
+ * than the httpd task can build or a page can usefully render. */
 static esp_err_t api_checks(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
@@ -1269,10 +1356,12 @@ static esp_err_t api_checks(httpd_req_t *req)
     /* esp_http_server serves requests on a single worker, so one request runs
      * at a time: static keeps these ~12 KB off the 10 KB httpd stack, and PSRAM
      * (.ext_ram_bss) keeps them off internal DRAM. */
-    static EXT_RAM_BSS_ATTR char hist[4096];
     static EXT_RAM_BSS_ATTR char logs[6144];
-    static EXT_RAM_BSS_ATTR char json[16384];
-    const int n = ni_checker_history_json(hist, sizeof(hist));
+    static EXT_RAM_BSS_ATTR char json[12288];
+    int htotal = 0;
+    int hvalid = 0;
+    int hfail = 0;
+    ni_checker_history_summary(&htotal, &hvalid, &hfail);
     const int nl = ni_checker_log_json(logs, sizeof(logs));
     const int used = snprintf(
         json, sizeof(json),
@@ -1281,7 +1370,9 @@ static esp_err_t api_checks(httpd_req_t *req)
         "\"unsupported\":%lu,\"network_error\":%lu,\"timeout\":%lu,"
         "\"other\":%lu,\"device_offline\":%lu,\"oom\":%lu},"
         "\"last\":{\"at\":%lu,\"latency_ms\":%lu,\"result\":\"%s\","
-        "\"reason\":\"%s\"},\"logs\":%s,\"history\":%s}",
+        "\"reason\":\"%s\"},"
+        "\"history\":{\"total\":%d,\"valid\":%d,\"fail\":%d},"
+        "\"logs\":%s}",
         cs.status, (unsigned long)cs.queue_len, (unsigned long)cs.due,
         (unsigned long)cs.claims, (unsigned long)cs.valid,
         (unsigned long)cs.invalid, (unsigned long)cs.retest,
@@ -1290,10 +1381,123 @@ static esp_err_t api_checks(httpd_req_t *req)
         (unsigned long)cs.device_offline, (unsigned long)cs.oom,
         (unsigned long)cs.last_ms, (unsigned long)cs.last_latency_ms,
         cs.last_result[0] != '\0' ? cs.last_result : "none", cs.last_reason,
-        nl >= 0 ? logs : "[]", n >= 0 ? hist : "[]");
+        htotal, hvalid, hfail, nl >= 0 ? logs : "[]");
     if (used < 0 || (size_t)used >= sizeof(json)) {
         return send_err(req, "500 Internal Server Error", "response too large");
     }
+    return send_json(req, json);
+}
+
+/* Rows one /api/checks/history page may carry. A row is ~300 B of JSON (the
+ * endpoint, counters and reason), so 40 is ~12 KB and stays inside the
+ * buffer below. */
+#define NI_WEB_HIST_PAGE_MAX 40
+
+/* GET /api/checks/history: the completed-check ring, NEWEST FIRST, paginated.
+ *
+ * This is the detailed log the operator reads after a run: every check that
+ * happened, good or bad, with what was actually attempted. `state` is the
+ * coarse bucket the node table stores, `result` is the fine outcome the check
+ * itself returned (timeout vs tls_error vs auth_failed all share one state),
+ * so a failure can be diagnosed from the list alone.
+ *
+ * `host`/`port` are resolved from the stored URI: the ring is deliberately
+ * secret-free (fingerprint only), but a row the operator cannot identify is
+ * not a log. The URI itself is never echoed here — only the endpoint.
+ */
+static esp_err_t api_checks_history_get(httpd_req_t *req)
+{
+    if (!admin_ok(req)) {
+        return send_err(req, "401 Unauthorized", "admin password required");
+    }
+    static EXT_RAM_BSS_ATTR char json[16384];
+    int total = 0;
+    int valid = 0;
+    int fail = 0;
+    ni_checker_history_summary(&total, &valid, &fail);
+    int offset = parse_query_int(req, "offset", 0);
+    int limit = parse_query_int(req, "limit", 20);
+    if (limit <= 0) {
+        limit = 20;
+    }
+    if (limit > NI_WEB_HIST_PAGE_MAX) {
+        limit = NI_WEB_HIST_PAGE_MAX;
+    }
+    if (offset > total) {
+        offset = total;
+    }
+    size_t used = 0;
+    int emitted = 0;
+    used += (size_t)snprintf(json + used, sizeof(json) - used,
+                             "{\"ok\":true,\"total\":%d,\"valid\":%d,"
+                             "\"fail\":%d,\"offset\":%d,\"limit\":%d,\"items\":[",
+                             total, valid, fail, offset, limit);
+    for (int i = 0; i < limit && used + 1 < sizeof(json); i++) {
+        const int rank = offset + i;
+        if (rank >= total) {
+            break;
+        }
+        ni_check_record_t r;
+        if (!ni_checker_history_at(total - 1 - rank, &r)) {
+            break;
+        }
+        /* The checked endpoint, parsed from the stored line with the same
+         * parser the checker used. ni_proxy_t::host is an 80-byte fixed
+         * string, so 96 bytes covers it; keeping the scratch small leaves the
+         * httpd task stack room for the URI read below. */
+        char uri[NI_WEB_NODE_URI_MAX + 1];
+        char host[96];
+        host[0] = '\0';
+        uint16_t port = 0;
+        size_t uri_len = 0;
+        if (ni_store_seen_uri(r.fingerprint, uri, sizeof(uri), &uri_len) &&
+            uri_len > 0) {
+            ni_proxy_t px;
+            if (ni_proxy_load((const uint8_t *)uri, uri_len,
+                              (uint8_t)r.protocol, &px)) {
+                size_t hl = px.host.len < sizeof(px.host.buf)
+                                ? px.host.len
+                                : sizeof(px.host.buf);
+                if (hl >= sizeof(host)) {
+                    hl = sizeof(host) - 1;
+                }
+                memcpy(host, px.host.buf, hl);
+                host[hl] = '\0';
+                port = px.port;
+            }
+        }
+        char host_esc[200];
+        json_escape(host, host_esc, sizeof(host_esc));
+        char reason_esc[128];
+        json_escape(r.reason, reason_esc, sizeof(reason_esc));
+        char ver_esc[40];
+        json_escape(r.checker_version, ver_esc, sizeof(ver_esc));
+        const int n = snprintf(
+            json + used, sizeof(json) - used,
+            "%s{\"fp\":\"%08x\",\"host\":\"%s\",\"port\":%u,\"proto\":\"%s\","
+            "\"at\":%u,\"latency_ms\":%u,\"state\":\"%s\",\"result\":\"%s\","
+            "\"level\":%u,\"reach\":\"%s\",\"via\":\"%s\",\"reason\":\"%s\","
+            "\"checker\":\"%s\"}",
+            emitted ? "," : "", (unsigned)r.fingerprint, host_esc, (unsigned)port,
+            ni_protocol_name((ni_protocol_t)r.protocol), (unsigned)r.checked_at,
+            (unsigned)r.latency_ms,
+            ni_check_state_name((ni_check_state_t)r.state),
+            ni_result_name((ni_result_t)r.result), (unsigned)r.level,
+            ni_check_reach_name((ni_check_reach_t)r.reach),
+            ni_check_via_name((ni_check_via_t)r.via), reason_esc, ver_esc);
+        /* +3 leaves room for the closing "]}", so a full buffer still yields a
+         * parseable document instead of a truncated one. */
+        if (n < 0 || (size_t)n + 3 > sizeof(json) - used) {
+            break;
+        }
+        used += (size_t)n;
+        emitted++;
+    }
+    if (used + 2 < sizeof(json)) {
+        json[used++] = ']';
+        json[used++] = '}';
+    }
+    json[used] = '\0';
     return send_json(req, json);
 }
 
@@ -1613,29 +1817,29 @@ static const char NI_INDEX_HTML[] =
     "代理</button><span class=dim id=ckStatus></span></div></div><div class=card><div class=row><h3 "
     "style='margin:0'>状态变化</h3><span class=grow></span><button class=act mini id=btnClrLog>"
     "清空</button></div><div class=log id=ovLog></div></div></section><section id=p-nd class=h"
-    "ide><div class=card><div class=row><div class=grow><label>筛选（代理地址 / 出口 IP）</label><inpu"
-    "t id=ndFilter placeholder='例如 1.2.3.4:8080 或 1a2b3c4d'></div><div><label>协议</label><selec"
-    "t id=ndProto><option value=''>全部</option><option value=http>http</option><option v"
-    "alue=https>https</option><option value=socks4>socks4</option><option value=socks4a>socks4a</option>"
-    "<option value=socks5>socks5</option><option value=other>其他</option></select></div><div><label>状"
-    "态</l"
-    "abel><select id=ndState><option value=''>全部</option><option value=valid>有效</option>"
-    "<option value=retest>复检</option><option value=invalid>失效</option><option value=pending>"
-    "待检测</option><option value=checking>检测中</option><option value=unsupported>不支持</option>"
-    "<option value=config_error>配置错误</option><option value=timeout>超时</option>"
-    "<option value=auth_failed>认证失败</option><option value=tls_error>TLS 错误</option>"
-    "<option value=remote_error>远端错误</option><option value=network_error>网络错误</option></s"
-    "elect></div></div><div class=row style='margin-top:10px'><span class=dim id=ndInfo></span><spa"
-    "n class=grow></span><button class=act id=btnCopyNd>复制结果</button><button class=act id=n"
-    "dPrev>上一页</button><button class=act id=ndNext>下一页</button></div></div><"
-    "div class=card><table><thead><tr><th>代理地址</th><th>协议</th><th>状态</th><th>延迟</th>"
-    "<th>成败</th><th style='cursor:pointer;white-space:nowrap' id=thLastCheck title='点击按最后检测"
-    "时间排序'>最后检测 <span class=dim id=ndSortMark></span></th><th></th></tr></thead><tbody i"
-    "d=ndBody></tbody></table></div>"
+    "ide><div class=card><div class=row><div class=grow><label>筛选（地址 / 来源 / 指纹）</label><in"
+    "put id=ndFilter placeholder='例如 1.2.3.4:8080、数据源名 或 1a2b3c4d'></div><div><label>协"
+    "议</label><select id=ndProto><option value=''>全部</option><option value=http>http</optio"
+    "n><option value=https>https</option><option value=socks4>socks4</option><option value=soc"
+    "ks4a>socks4a</option><option value=socks5>socks5</option><option value=other>其他</option"
+    "></select></div></div><div class=dim style='margin-top:8px'>这里只列出检测结果为<b>有效</b>"
+    "的代理；失败、超时与未检测的条目不会出现在此列表（逐次记录见「检测历史」）。</div><div cl"
+    "ass=row style='margin-top:10px'><span class=dim id=ndInfo></span><span class=grow></span><"
+    "button class=act id=btnCopyNd>复制结果</button><button class=act id=ndPrev>上一页</button>"
+    "<button class=act id=ndNext>下一页</button></div></div><div class=card><table><thead><tr><"
+    "th>代理地址</th><th>协议</th><th>来源</th><th>延迟</th><th>成败</th><th>出口</th><th styl"
+    "e='cursor:pointer;white-space:nowrap' id=thLastCheck title='点击按最后检测时间排序'>最后"
+    "检测 <span class=dim id=ndSortMark></span></th><th></th></tr></thead><tbody id=ndBody></"
+    "tbody></table></div>"
     "></section><section id=p-hi class=hide><div class=card><div class=row><span class=dim id=hiInfo>"
-    "</span><span class=grow></span><button class=act id=btnClrHi>清空历史</button></div></div><div"
-    " class=card><table><thead><tr><th>时间</th><th>指"
-    "纹</th><th>协议</th><th>结果</th><th>阶段</th><th>延迟</th><th>原因</th><th>检测器"
+    "</span><span class=grow></span><select id=hiFilter><option value=''>全部结果</option>"
+    "<option value=ok>仅成功</option><option value=fail>仅失败</option></select>"
+    "<button class=act id=hiPrev>上一页</button><button class=act id=hiNext>下一页</button>"
+    "<button class=act id=btnClrHi>清空历史</button></div>"
+    "<div class=dim style='margin-top:8px'>每一次检测（成功与失败）都会在这里留一条记录，"
+    "最多保留最近 256 条；失败条目的「结果 / 原因」写明卡在哪一步。</div></div><div"
+    " class=card><table><thead><tr><th>时间</th><th>代理地址</th><th>协议</th>"
+    "<th>结果</th><th>阶段</th><th>延迟</th><th>原因</th><th>检测器"
     "</th></tr></thead><tbody id=hiBody></tbody></table></div></section><section id=p-sr class=hide><"
     "div class=card><div class=row><span class=dim id=srHint>勾选要启用的数据源，用 ↑↓"
     " 调整顺序；只有启用的数据源会在运行时被拉取。</span><span class=grow></spa"
@@ -1649,11 +1853,11 @@ static const char NI_INDEX_HTML[] =
     "编辑数据源</h3><div id=srcDlgBody></div><div class=row style=\"justify-content:flex-end;mar"
     "gin-top:14px\"><button class=act id=srcDlgCancel>取消</button><button class=\"act pri\" id=src"
     "DlgOk>确定</button></div></div></div></section><section id=p-cf class=hide><div class=card><h3>基础配置</h3><div class=grid2><div><label>设备"
-    "名</label><input id=cfName placeholder='node-inspector'></div><div><label>Wi-Fi SSID（留空=不改）</lab"
+    "名（热点名）</label><input id=cfName readonly style='opacity:.75;cursor:not-allowed'></div><div><label>Wi-Fi SSID（留空=不改）</lab"
     "el><div class=row><input id=cfSsid list=cfSsidList style='flex:1' maxlength=32 placeholder='选择或输入 SSID'><datalist id=cfSsidList></datalist><button class=act id=btnScan type=button>扫描</button></div></div><div><label>Wi-Fi 密码（留"
     "空=不改）</label><input id=cfWifi type=password></div><div><label>管理密码（留空=不改）</label><input "
-    "id=cfPass type=password></div></div><div class=dim style='margin-top:10px'>热点名固定为 NodeIn"
-    "spector-XXXX，后四位由设备名推导，改名保存后立即生效。</div></div><div class=card><h3>检测配置</h3><div class=gri"
+    "id=cfPass type=password></div></div><div class=dim style='margin-top:10px'>设备名固定为设备广播的热点名（NodeIn"
+    "spector-XXXX，由芯片 MAC 派生，不可修改），同时用于云端上报的 device 标识。</div></div><div class=card><h3>检测配置</h3><div class=gri"
     "d2><div><label>批量大小 50-500</label><input id=cfBatch type=number min=50 max=500></div><di"
     "v><label>并发 1-2</label><input id=cfConc type=number min=1 max=2></div><div><label>单个代理超时 "
     "ms</label><input id=cfTo type=number></div><div><label>复检间隔 分钟</label><input id=cfRet ty"
@@ -1792,7 +1996,8 @@ static const char NI_INDEX_HTML[] =
     "测',checking:'检测中',unsupported:'不支持',config_error:'配置错误',timeout:'超时',auth_failed:'认证失"
     "败',tls_error:'TLS 错误',tls_untrusted:'证书不可信',remote_error:'远端错误',network_"
     "error:'网络错误',device_offline:'设备离线',proxy_error:'代理请求失败',protocol_err"
-    "or:'协议错误',dns_error:'域名解析失败',connect_error:'连接失败'};var SS={idle:'空"
+    "or:'协议错误',dns_error:'域名解析失败',connect_error:'连接失败',out_of_memory:'资源不足'"
+    ",unknown:'未知'};var SS={idle:'空"
     "闲',ready:'就绪',busy:'忙碌',blocked_offline:'离线阻塞',empty:'队列为空'};var RSN={"
     "ok:'成功',uri:'URI 无法解析',tcp_timeout:'连接超时',tcp_refused:'连接被拒绝',dns:"
     "'域名解析失败',tls_handshake:'TLS 握手失败',tls_verify:'证书校验失败',tls_config"
@@ -1808,7 +2013,8 @@ static const char NI_INDEX_HTML[] =
     "var c=s.charCodeAt(i);if(c===38)o+='&amp;';else if(c===60)o+='&lt;';else if(c===62)o+='&gt;';els"
     "e if(c===34)o+='&quot;';else if(c===39)o+='&#39;';else o+=s.charAt(i)}return o}function toast(m,"
     "k){var d=el('div',k||'',esc(m));$('#toast').appendChild(d);setTimeout(function(){d.remove()},420"
-    "0)}var tab='ov',ndOff=0,NDN=20,ndTotal=0,ndSort='';var srcRows=[],srcLocked=false,cfgSsid='';function api(path,opt){o"
+    "0)}var tab='ov',ndOff=0,NDN=20,ndTotal=0,ndSort='';"
+    "var hiOff=0,HIN=20,hiTotal=0;var srcRows=[],srcLocked=false,cfgSsid='';function api(path,opt){o"
     "pt=opt||{};var h={'Content-Type':'application/json'};return fetch(path,{method:opt.method||'GET'"
     ",headers:h,body:opt.body?JSON.stringify(opt.body):undefined,credentials:'same-origin'}).then(fun"
     "ction(r){return r.json().catch(function(){return {ok:false,error:'HTTP '+r.status}}).then(functi"
@@ -1826,7 +2032,7 @@ static const char NI_INDEX_HTML[] =
     "var m=Math.floor(s/60);if(m<60)return m+' 分 '+(s%60)+' 秒';"
     "var h=Math.floor(m/60);if(h<24)return h+' 小时 '+(m%60)+' 分';"
     "return Math.floor(h/24)+' 天 '+(h%24)+' 小时'}"
-    "var TABS=[['ov','概览'],['nd','代理'],['hi',"
+    "var TABS=[['ov','概览'],['nd','有效代理'],['hi',"
     "'检测历史'],['sr','数据源'],['cf','配置']];function renderNav(){var n=$('#nav');n.inner"
     "HTML='';TABS.forEach(function(t){var b=el('button',t[0]===tab?'on':'',t[1]);b.type='button';b.se"
     "tAttribute('aria-current',t[0]===tab?'page':'false');b.onclick=function(){tab=t[0];renderNav();T"
@@ -1854,37 +2060,47 @@ static const char NI_INDEX_HTML[] =
     "div><span>队列</span><b>'+k.sched.queue+'</b></div>';$('#ckStatus').textContent='调度: '+(SS"
     "[k.sched.status]||k.sched.status||'—')+' · 上次: '+(ST[l.result]||RST[l.result]||l.result)+"
     "' '+(RSN[l.reason]||l.reason)+' ('+l.latency_ms+' ms)'})}).catch(function(e){toast('读取失败"
-    ": '+e.message,'bad')})}function ndHost(n){return n.uri?((n.uri.split('://')[1]||'').split(/[?#]/)[0]):'-'}"
-    "/* Rows left after the current 筛选(文本/协议/状态) and 排序. The renderer and 复制结果 both go"
+    ": '+e.message,'bad')})}"
+    "/* 代理地址：优先用后端解析好的 host:port（与检测时用的是同一"
+    " * 行文字），退回对 URI 的字符串切分，保证旧固件/缺字段时仍能显示。 */"
+    "function ndHost(n){if(n.host)return n.host+(n.port?':'+n.port:'');"
+    "return n.uri?((n.uri.split('://')[1]||'').split(/[?#]/)[0]):'-'}"
+    "/* Rows left after the current 筛选(文本/协议) and 排序. The renderer and 复制结果 both go"
     " * through here, so they can never disagree about what 当前查询结果 means. */"
-    "function ndFilterRows(rows){var st=$('#ndState').value,pr=$('#ndProto').value,"
+    "function ndFilterRows(rows){var pr=$('#ndProto').value,"
     "f=($('#ndFilter').value||'').trim().toLowerCase();"
-    "var out=(rows||[]).filter(function(n){if(st&&n.state!==st)return false;"
+    "var out=(rows||[]).filter(function(n){"
     "if(pr&&n.proto!==pr)return false;if(!f)return true;"
-    "return (n.uri||'').toLowerCase().indexOf(f)>=0||n.fp.indexOf(f)>=0||ndHost(n).toLowerCase().indexOf(f)>=0});"
+    "return (n.uri||'').toLowerCase().indexOf(f)>=0||n.fp.indexOf(f)>=0||"
+    "ndHost(n).toLowerCase().indexOf(f)>=0||"
+    "(n.source_name||'').toLowerCase().indexOf(f)>=0});"
     "if(ndSort==='desc')out.sort(function(a,b){return (b.last_check||0)-(a.last_check||0)});"
     "else if(ndSort==='asc')out.sort(function(a,b){return (a.last_check||0)-(b.last_check||0)});return out}"
     "function loadNodes(){var q='/api/nodes?offset='+ndOff+'&limit='+NDN;return api(q).then(function(j){ndTotal=j.total;"
     "var rows=ndFilterRows(j.nodes),tb=$('#ndBody');"
     "$('#ndSortMark').textContent=ndSort==='desc'?'▼':(ndSort==='asc'?'▲':'');"
-    "$('#ndInfo').textContent='共 '+j.total+' 个代理，本页 '+(j.nodes.length?ndOff+1:0)+'-'"
+    "$('#ndInfo').textContent='有效 '+j.total+' 个（总代理 '+(j.all_total==null?j.total:j.all_total)+'）'"
+    "+'，本页 '+(j.nodes.length?ndOff+1:0)+'-'"
     "+(ndOff+j.nodes.length)+(rows.length!==j.nodes.length?'，筛选出 '+rows.length+' 个':'')"
     ";tb.innerHTML='';rows.forEach(function(n){var tr=el('tr','','<td><code>'+esc(ndHost(n))+"
-    "'</code><br><span class=dim>'+n.fp+'</span></td>'+'<td>'+esc(n.proto)+'</td><td>'+pill(n.state)+"
-    "'</td>'+'<td>'+(n.latency_ms?n.latency_ms+' ms':'-')+'</td>'+'<td>'+n.success+'/'+n.fail+'</td><"
-    "td>'+tsAgo(n.last_check)+'</td>');var td=el('td','');var b1=el('button','act','重检');b1.onclick"
+    "'</code><br><span class=dim>'+n.fp+'</span></td>'+'<td>'+esc(n.proto)+'</td>'"
+    "+'<td>'+esc(n.source_name||('-'))+'</td>'"
+    "+'<td>'+(n.latency_ms?n.latency_ms+' ms':'-')+'</td>'+'<td>'+n.success+'/'+n.fail+'</td>'"
+    "+'<td>'+(n.exit_loc||n.exit_ip?esc((n.exit_loc?n.exit_loc+' ':'')+(n.exit_ip||'')):'<span class=dim>待扩展</span>')+'</td>'"
+    "+'<td>'+tsAgo(n.last_check)+'</td>');"
+    "var td=el('td','');var b1=el('button','act','重检');b1.onclick"
     "=function(){api('/api/nodes',{method:'POST',body:{action:'recheck',fp:n.fp}}).then(function(){to"
     "ast('已排队 '+n.fp,'ok')}).catch(function(e){toast(e.message,'bad')})};var b2=el('button','ac"
     "t danger','删除');b2.style.marginLeft='6px';b2.onclick=function(){if(!confirm('删除代理 '+"
     "n.fp+' ?'))return;api('/api/nodes',{method:'POST',body:{action:'delete',fp:n.fp}}).then(function"
     "(){toast('已删除','ok');loadNodes()}).catch(function(e){toast(e.message,'bad')})};td.appendCh"
     "ild(b1);td.appendChild(b2);tr.appendChild(td);tb.appendChild(tr)});$('#ndPrev').disabled=ndOff<="
-    "0;$('#ndNext').disabled=ndOff+NDN>=j.total;if(!rows.length)tb.innerHTML='<tr><td colspan=7 class"
-    "=dim>没有匹配的代理</td></tr>'}).catch(function(e){toast('代理读取失败: '+e.message"
+    "0;$('#ndNext').disabled=ndOff+NDN>=j.total;if(!rows.length)tb.innerHTML='<tr><td colspan=8 class"
+    "=dim>没有匹配的有效代理（检测通过后才会出现在这里）</td></tr>'}).catch(function(e){toast('代理读取失败: '+e.message"
     ",'bad')})}"
     "/* 一键复制当前查询结果：按与表格相同的筛选/排序拉全部页，导出为每行一个 URI 的"
     " * 清单（无 URI 的行退化为协议+出口 IP），方便直接粘进客户端。 */"
-    "function ndFetchAll(){var out=[],off=0,step=128;"
+    "function ndFetchAll(){var out=[],off=0,step=64;"
     "function page(){return api('/api/nodes?offset='+off+'&limit='+step).then(function(j){"
     "var ns=j.nodes||[];out=out.concat(ns);off+=step;"
     "if(off<j.total&&ns.length)return page();return out})}"
@@ -1903,12 +2119,31 @@ static const char NI_INDEX_HTML[] =
     "toast('已复制 '+rows.length+' 个代理','ok')})"
     "}).catch(function(e){toast('复制失败: '+e.message,'bad')})"
     ".then(function(){btn.disabled=false})}"
-    "function loadHistory(){return api('/api/checks').then(function(j){var tb=$('#hiBody');"
-    "tb.innerHTML='';var h=(j.history||[]).slice().reverse();h.forEach(function(r){var tr=el('tr','',"
-    "'<td>'+tsFull(r.at)+'</td><td><code>'+r.fp+'</code></td><td>'+esc(r.proto)+'</td><td>'+pill(r.state)"
-    "+'</td><td>L'+r.level+' / '+esc(r.reach)+'</td><td>'+(r.latency_ms||0)+' ms</td><td>'+esc(r.reas"
-    "on)+'</td><td class=dim>'+esc(r.checker)+'</td>');tb.appendChild(tr)});if(!h.length)tb.innerHTML"
-    "='<tr><td colspan=8 class=dim>还没有完成的检测（可点右上角“清空历史”清掉已有记录）</td></tr>'})}function loadSources(){retur"
+    "function hiHost(r){if(r.host)return r.host+(r.port?':'+r.port:'');return '-'}"
+    "/* 结果列：pill(state) 只讲成功/失败；细分的结果（timeout / tls_error /"
+    " * auth_failed 等都落在同一个 state 里）以小字跟在后面，失败时能直接看出卡在哪。"
+    " * 成功时 result 恒为 ok，与 pill 重复，就不再重复一遍。 */"
+    "function hiDetail(r){var d=(r.result&&r.result!=='ok')?(ST[r.result]||r.result):'';"
+    "return d?'<br><span class=dim>'+esc(d)+'</span>':''}"
+    "function loadHistory(){return api('/api/checks/history?offset='+hiOff+'&limit='+HIN)"
+    ".then(function(j){hiTotal=j.total;var tb=$('#hiBody');tb.innerHTML='';"
+    "var f=$('#hiFilter').value,items=j.items||[];"
+    "var rows=items.filter(function(r){if(f==='ok')return r.state==='valid';"
+    "if(f==='fail')return r.state!=='valid';return true});"
+    "rows.forEach(function(r){var tr=el('tr','',"
+    "'<td>'+tsFull(r.at)+'</td><td><code>'+esc(hiHost(r))+'</code><br><span class=dim>'+r.fp+'</span></td>'"
+    "+'<td>'+esc(r.proto)+'</td><td>'+pill(r.state)+hiDetail(r)+'</td>'"
+    "+'<td>L'+r.level+' / '+esc(REACH[r.reach]||r.reach)+'</td>'"
+    "+'<td>'+(r.latency_ms||0)+' ms</td>'"
+    "+'<td>'+esc(RSN[r.reason]||r.reason||'-')+'</td>'"
+    "+'<td class=dim>'+esc(VIA[r.via]||r.via)+' · '+esc(r.checker)+'</td>');tb.appendChild(tr)});"
+    "$('#hiInfo').textContent='共 '+j.total+' 条（成功 '+j.valid+' · 失败 '+j.fail+'）'"
+    "+'，本页 '+(items.length?hiOff+1:0)+'-'+(hiOff+items.length)"
+    "+(rows.length!==items.length?'，筛选出 '+rows.length+' 条':'');"
+    "$('#hiPrev').disabled=hiOff<=0;$('#hiNext').disabled=hiOff+HIN>=j.total;"
+    "if(!rows.length)tb.innerHTML='<tr><td colspan=8 class=dim>'+"
+    "(j.total?'本页没有匹配的记录':'还没有完成的检测（运行后每次检测都会记录在这里）')+'</td></tr>'"
+    "}).catch(function(e){toast('历史读取失败: '+e.message,'bad')})}function loadSources(){retur"
     "n api('/api/sources').then(function(j){var n=(j.sources||[]).length;$('#srLock').classList.toggl"
     "e('hide',!srcLocked);$('#btnAddSrc').disabled=srcLocked||n>=16;$('#btnSaveSrc').disabled=srcLock"
     "ed;/* Keep an unsaved new row: a refresh (probe poll, tab re-entry) must not * throw away what t"
@@ -2081,8 +2316,7 @@ static const char NI_INDEX_HTML[] =
     "g').textContent=h.m;toast(h.m,'bad');return}$('#cfMsg').textContent=h.m;setTimeout(function(){po"
     "llWifi(target,left-1)},1500)}).catch(function(){if(left>0)setTimeout(function(){pollWifi(target,"
     "left-1)},1500)})}function saveConfig(){if(srcLocked){toast('运行中，配置不可修改','bad"
-    "');return}var ssid=$('#cfSsid').value;var pass=$('#cfWifi').value;var wifiChanged=(!!ssid&&ssid!==cfgSsid)||!!pass;var b={device_name:$('#cfName'"
-    ").value,batch_size:+$('#cfBatch').value,check_concurrency:+$('#cfConc').value,che"
+    "');return}var ssid=$('#cfSsid').value;var pass=$('#cfWifi').value;var wifiChanged=(!!ssid&&ssid!==cfgSsid)||!!pass;var b={batch_size:+$('#cfBatch').value,check_concurrency:+$('#cfConc').value,che"
     "ck_timeout_ms:+$('#cfTo').value,retest_interval_min:+$('#cfRet').value,batch_upload_size:+$('#cf"
     "Up').value,max_retry:+$('#cfRetry').value,cloud_enabled:$('#cfCloud').value==='1',sqlpub_db:$('#cfDb').value.trim(),sqlpub_table:$('#cfTable').value.trim(),sync_interval_s:+$("
     "'#cfSync').value,upload_min_interval_s:+$('#cfGap').value,cloud_heartbeat_enabled:$('#cfHb').val"
@@ -2116,15 +2350,21 @@ static const char NI_INDEX_HTML[] =
     "veConfig;$('#btnProbeAll').onclick=function(){probeRow(0,true)};$('#btnProbeClr').onclick=functi"
     "on(){if(!confirm('清空检测统计？'))return;api('/api/sources/probe',{method:'DELETE'}).the"
     "n(function(){toast('统计已清空','ok');loadProbeStats()}).catch(function(e){toast(e.message,"
-    "'bad')})};$('#ndProto').onchange=function(){ndOff=0;loadNodes()};$('#ndState').onchange=function(){ndOff=0;loadNodes()};$('#ndFilter').oninput=function(){ndOff=0;loadNodes()};"
+    "'bad')})};$('#ndProto').onchange=function(){ndOff=0;loadNodes()};$('#ndFilter').oninput=function(){ndOff=0;loadNodes()};"
     "/* 最后检测列头点击排序：第三次点击回到设备默认顺序 */"
     "$('#thLastCheck').onclick=function(){ndSort=ndSort===''?'desc':(ndSort==='desc'?'asc':'');ndOff=0;loadNodes()};"
+    "/* 分页：上一页/下一页按 NDN 步进，越界由 loadNodes 的 disabled 状态挡住 */"
+    "$('#ndPrev').onclick=function(){if(ndOff>0){ndOff=Math.max(0,ndOff-NDN);loadNodes()}};"
+    "$('#ndNext').onclick=function(){if(ndOff+NDN<ndTotal){ndOff+=NDN;loadNodes()}};"
     "$('#btnClrLog').onclick=function(){if(!confirm('清空状态变化日志？'))return;"
     "api('/api/checks/logs',{method:'DELETE'}).then(function(){toast('日志已清空','ok');loadOverview()"
     "}).catch(function(e){toast(e.message,'bad')})};"
     "$('#btnClrHi').onclick=function(){if(!confirm('清空检测历史？'))return;"
     "api('/api/checks/history',{method:'DELETE'}).then(function(){toast('历史已清空','ok');loadHistory()"
     "}).catch(function(e){toast(e.message,'bad')})};"
+    "$('#hiFilter').onchange=function(){hiOff=0;loadHistory()};"
+    "$('#hiPrev').onclick=function(){if(hiOff>0){hiOff=Math.max(0,hiOff-HIN);loadHistory()}};"
+    "$('#hiNext').onclick=function(){if(hiOff+HIN<hiTotal){hiOff+=HIN;loadHistory()}};"
     "$('#btnCopyNd').onclick=copyNodes;"
     "$('#btnAuth').onclick=function(){if(!window.confirm){re"
     "turn}var p=prompt('管理密码（首次使用可留空）');if(p===null)return;api('/api/login'"
@@ -2198,6 +2438,7 @@ void ni_web_start(void)
         {"/api/checks", HTTP_GET, api_checks},
         {"/api/checks/run", HTTP_POST, api_checks_run},
         {"/api/checks/logs", HTTP_DELETE, api_checks_log_clear},
+        {"/api/checks/history", HTTP_GET, api_checks_history_get},
         {"/api/checks/history", HTTP_DELETE, api_checks_history_clear},
         {"/api/cloud", HTTP_GET, api_cloud_get},
         {"/api/cloud/sync", HTTP_POST, api_cloud_sync},

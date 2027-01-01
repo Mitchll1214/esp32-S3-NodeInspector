@@ -7,7 +7,8 @@
 ```
  ┌──────────────────────────── ESP32-S3-R8N16 ────────────────────────────┐
  │  HTTP Server (:80)                                                      │
- │   ├─ /api/state /api/control /api/config /api/sources /api/nodes /api/history
+ │   ├─ /api/state /api/control /api/config /api/sources /api/nodes /api/checks
+ │   │  /api/checks/history /api/collect /api/cloud /api/version
  │   └─ / (深色 SPA，gzip 内嵌资源，约 150KB)                                │
  │  Task: web  |  Task: main(supervisor)  |  Task: wifi  |  Task: detect(N) │
  │                                                                          │
@@ -32,7 +33,7 @@
  └──────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **管理后台在设备上**（D1）：数据源、协议开关、检测参数、代理列表、检测历史、远程启停都在本地页面操作。
+- **管理后台在设备上**（D1）：数据源、协议开关、检测参数、有效代理、检测历史、远程启停都在本地页面操作。
 - **云端是可选层**（D2）：后台在“数据源”页可配置 GitHub 源；若云端 API 已配置，设备同时拉取云端数据源/协议配置并上传代理状态。**不配置云端时设备完全独立运行**（本地缓存即数据源）。
 - **状态机唯一写者**：所有模块不直接改全局状态，只能投递事件给 `system_state`，由 main task 消费。
 

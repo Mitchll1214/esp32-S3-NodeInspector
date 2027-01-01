@@ -78,7 +78,10 @@ static ni_sched_cfg_t s_cfg;
 static SemaphoreHandle_t s_lock;
 
 static ni_checker_stats_t s_stats;
-static ni_check_record_t s_history[NI_CHECKER_HISTORY_LEN];
+/* 256 completed checks x ~88 B = ~22 KB: too much for internal DRAM next to
+ * the TLS and Wi-Fi stacks, so the ring lives in PSRAM like s_queue. Only the
+ * checker task writes it and the web task copies one record at a time. */
+static EXT_RAM_BSS_ATTR ni_check_record_t s_history[NI_CHECKER_HISTORY_LEN];
 static int s_history_head;
 static int s_history_count;
 
@@ -413,48 +416,41 @@ static int jesc(char *out, size_t cap, const char *in)
     return (int)used;
 }
 
-int ni_checker_history_json(char *out, size_t cap)
+int ni_checker_history_count(void)
 {
-    if (out == NULL || cap == 0) {
-        return 0;
-    }
-    size_t used = 0;
-    int count = 0;
-    used += (size_t)snprintf(out + used, cap - used, "[");
-    for (int i = 0; i < NI_CHECKER_HISTORY_LEN && used + 1 < cap; i++) {
-        ni_check_record_t r;
-        if (!ni_checker_history_at(i, &r)) {
-            continue;
+    lock();
+    const int n = s_history_count;
+    unlock();
+    return n;
+}
+
+void ni_checker_history_summary(int *total, int *valid, int *fail)
+{
+    int t = 0;
+    int v = 0;
+    int f = 0;
+    lock();
+    for (int i = 0; i < s_history_count; i++) {
+        const int slot = (s_history_head - s_history_count + i +
+                          NI_CHECKER_HISTORY_LEN * 2) %
+                         NI_CHECKER_HISTORY_LEN;
+        t++;
+        if (s_history[slot].state == NI_CHECK_VALID) {
+            v++;
+        } else {
+            f++;
         }
-        char reason[64];
-        char ver[24];
-        char die[16];
-        jesc(reason, sizeof(reason), r.reason);
-        jesc(ver, sizeof(ver), r.checker_version);
-        jesc(die, sizeof(die), ni_protocol_name((ni_protocol_t)r.protocol));
-        const int n = snprintf(out + used, cap - used,
-                               "%s{\"fp\":\"%08x\",\"proto\":\"%s\","
-                               "\"at\":%u,\"latency_ms\":%u,\"state\":\"%s\","
-                               "\"level\":%u,\"reach\":\"%s\",\"via\":\"%s\","
-                               "\"reason\":\"%s\",\"checker\":\"%s\"}",
-                               count ? "," : "", (unsigned)r.fingerprint, die,
-                               (unsigned)r.checked_at, (unsigned)r.latency_ms,
-                               ni_check_state_name((ni_check_state_t)r.state),
-                               (unsigned)r.level,
-                               ni_check_reach_name((ni_check_reach_t)r.reach),
-                               ni_check_via_name((ni_check_via_t)r.via), reason,
-                               ver);
-        if (n < 0 || (size_t)n >= cap - used) {
-            break;
-        }
-        used += (size_t)n;
-        count++;
     }
-    if (used + 1 < cap) {
-        out[used++] = ']';
+    unlock();
+    if (total != NULL) {
+        *total = t;
     }
-    out[used] = '\0';
-    return count;
+    if (valid != NULL) {
+        *valid = v;
+    }
+    if (fail != NULL) {
+        *fail = f;
+    }
 }
 
 int ni_checker_log_json(char *out, size_t cap)
@@ -638,6 +634,10 @@ static void run_one(int index)
                                                       : NI_LEVEL_L2);
     rec.reach = (uint8_t)out.reach;
     rec.via = NI_CHECK_VIA_DEVICE;
+    /* The finer outcome: `state` collapses timeout / tls_error / auth_failed
+     * into a handful of buckets, so the history page would otherwise lose
+     * what actually happened. */
+    rec.result = (uint8_t)out.result;
     snprintf(rec.reason, sizeof(rec.reason), "%s", out.reason);
     snprintf(rec.checker_version, sizeof(rec.checker_version), "%s",
              out.checker_version);

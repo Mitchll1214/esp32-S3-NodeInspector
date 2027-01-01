@@ -13,6 +13,7 @@
 
 #include "esp_app_desc.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
@@ -20,6 +21,54 @@
 #include "nodeinsp/json.h"
 
 static const char *TAG = "ni_config";
+
+/* Fixed device name (= the hotspot it broadcasts).
+ *
+ * The name is derived from the factory MAC as `NodeInspector-XXXX` (base-36
+ * of an FNV-1a hash of the six MAC bytes). It is no longer operator-editable:
+ * the hotspot SSID, the admin page and the cloud `device` key must be the same
+ * string, so one source (the MAC) feeds all three instead of a typed value the
+ * firmware would have to keep in sync. */
+#define NI_DEVICE_NAME_PREFIX "NodeInspector-"
+
+static uint32_t mac_seed(void)
+{
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        return 0;
+    }
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < 6; i++) {
+        h ^= (uint32_t)mac[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void suffix36(uint32_t v, char *out, size_t cap)
+{
+    static const char alpha[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (cap < 5) {
+        if (cap > 0) {
+            out[0] = '\0';
+        }
+        return;
+    }
+    const uint32_t mod = 36u * 36u * 36u * 36u;
+    uint32_t n = v % mod;
+    out[0] = alpha[n / (36u * 36u * 36u)];
+    out[1] = alpha[(n / (36u * 36u)) % 36u];
+    out[2] = alpha[(n / 36u) % 36u];
+    out[3] = alpha[n % 36u];
+    out[4] = '\0';
+}
+
+static void device_name_from_mac(char *out, size_t cap)
+{
+    char sfx[5];
+    suffix36(mac_seed(), sfx, sizeof(sfx));
+    snprintf(out, cap, NI_DEVICE_NAME_PREFIX "%s", sfx);
+}
 
 static ni_cfg_t s_cfg;
 
@@ -44,7 +93,7 @@ static void copy_str(char *dst, size_t cap, const char *src)
 void ni_cfg_defaults(ni_cfg_t *c)
 {
     memset(c, 0, sizeof(*c));
-    copy_str(c->device_name, sizeof(c->device_name), "node-inspector");
+    device_name_from_mac(c->device_name, sizeof(c->device_name));
     c->batch_size = 100;
     c->check_concurrency = 1;
     c->check_timeout_ms = 12000;
@@ -113,8 +162,14 @@ bool ni_cfg_sanitize(ni_cfg_t *c)
     c->sqlpub_db[sizeof(c->sqlpub_db) - 1] = '\0';
     c->sqlpub_table[sizeof(c->sqlpub_table) - 1] = '\0';
 
-    if (c->device_name[0] == '\0') {
-        copy_str(c->device_name, sizeof(c->device_name), "node-inspector");
+    /* The device name is not operator-editable: it is the hotspot the device
+     * broadcasts, so it is always re-derived from the factory MAC. A stored
+     * blob (or a POSTed field) that disagrees is overwritten rather than kept:
+     * the admin page, the SSID and the cloud `device` key must never drift. */
+    char want_name[sizeof(c->device_name)];
+    device_name_from_mac(want_name, sizeof(want_name));
+    if (strcmp(c->device_name, want_name) != 0) {
+        copy_str(c->device_name, sizeof(c->device_name), want_name);
         changed = true;
     }
     changed |= clamp_u16(&c->batch_size, NI_BATCH_MIN, NI_BATCH_MAX);

@@ -105,6 +105,10 @@ typedef struct {
     uint8_t level;             /* ni_check_level_t actually attempted */
     uint8_t reach;             /* ni_check_reach_t */
     uint8_t via;               /* ni_check_via_t: on-device or cloud */
+    uint8_t result;            /* ni_result_t: finer than `state`
+                                * (timeout vs tls_error vs auth_failed all
+                                * collapse into one state, so the history
+                                * page reports the actual outcome) */
     char reason[48];           /* log-safe; must never contain a secret */
     char checker_version[16];  /* e.g. "socks5/1" so old results are traceable */
 } ni_check_record_t;
