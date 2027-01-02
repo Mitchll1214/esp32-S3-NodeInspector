@@ -30,6 +30,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "pi_http_client.h"
@@ -66,6 +67,105 @@ static char s_last_state[24] = "idle";
  * in the fetch task only). ~8.7 KB on the 10 KB task stack would overflow it,
  * so the rows live in PSRAM instead, allocated once on first use. */
 static pi_source_t *s_rows;
+
+/* --- 本轮（一次运行）已拉取过的源 ---------------------------------------- */
+
+/* 一次「开始运行」= 一轮：每个启用的在线源在本轮最多拉一次。checker 靠
+ * pi_fetch_run_pending() 判断能不能自动停止运行，所以这里要记住本轮哪些源
+ * 已经被尝试过。成功、304、失败都算：它们在本轮不会再被调度。
+ *
+ * 集合按 source_id 记（最多 PI_MAX_SOURCES 个），归属的 run 编号变化时整体
+ * 清空。互斥保护：fetch task 写，checker task 读。 */
+static SemaphoreHandle_t s_run_mux;
+static uint32_t s_fetch_run_id;
+static uint16_t s_fetched_ids[PI_MAX_SOURCES];
+static int s_fetched_n;
+/* 正在拉取的源 id（0 = 没有）。一次下载最长可到 20 秒超时，这期间 checker
+ * 必须把「本轮还没做完」当作真的：否则只有在线源、节点表还空着的场景会在
+ * 下载完成前就被自动停止掉。 */
+static uint16_t s_fetching_id;
+
+static void run_mux_take(void)
+{
+    if (s_run_mux != NULL) {
+        xSemaphoreTake(s_run_mux, portMAX_DELAY);
+    }
+}
+
+static void run_mux_give(void)
+{
+    if (s_run_mux != NULL) {
+        xSemaphoreGive(s_run_mux);
+    }
+}
+
+/* 调用者持 s_run_mux。run 编号变了 = 新的一轮：清掉上一轮的记录。 */
+static void run_reset_locked(uint32_t run_id)
+{
+    if (run_id == s_fetch_run_id) {
+        return;
+    }
+    s_fetch_run_id = run_id;
+    s_fetched_n = 0;
+}
+
+static bool run_fetched_locked(uint16_t id)
+{
+    for (int i = 0; i < s_fetched_n; i++) {
+        if (s_fetched_ids[i] == id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void run_mark_fetched(uint32_t run_id, uint16_t id)
+{
+    run_mux_take();
+    run_reset_locked(run_id);
+    if (id != 0 && !run_fetched_locked(id) && s_fetched_n < PI_MAX_SOURCES) {
+        s_fetched_ids[s_fetched_n++] = id;
+    }
+    run_mux_give();
+}
+
+/* checker task 专用（单线程调用）的探针缓冲：不能复用 s_rows，它可能正被
+ * fetch task 的一次下载占着。 */
+static pi_source_t *s_probe_rows;
+
+bool pi_fetch_run_pending(void)
+{
+    pi_state_snapshot_t snap;
+    pi_state_snapshot(&snap);
+    if (s_probe_rows == NULL) {
+        s_probe_rows = heap_caps_malloc((size_t)PI_MAX_SOURCES * sizeof(pi_source_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_probe_rows == NULL) {
+            s_probe_rows = malloc((size_t)PI_MAX_SOURCES * sizeof(pi_source_t));
+        }
+        if (s_probe_rows == NULL) {
+            return false; /* 没内存探针：不阻塞自动停止 */
+        }
+    }
+    const int n = pi_store_sources(s_probe_rows, PI_MAX_SOURCES);
+    bool pending = false;
+    run_mux_take();
+    run_reset_locked(snap.run_id);
+    if (s_fetching_id != 0) {
+        pending = true; /* 一次下载还在路上 */
+    }
+    for (int i = 0; i < n && !pending; i++) {
+        /* 本地（粘贴）源没有下载路径，不算待拉取。 */
+        if (!s_probe_rows[i].enabled || pi_source_is_local(&s_probe_rows[i])) {
+            continue;
+        }
+        if (!run_fetched_locked(s_probe_rows[i].source_id)) {
+            pending = true;
+        }
+    }
+    run_mux_give();
+    return pending;
+}
 
 static pi_source_t *fetch_rows(void)
 {
@@ -333,6 +433,20 @@ static void fetch_source(int idx)
     pi_store_flush();
 }
 
+/* 拉一个源，期间把 s_fetching_id 立起来：一次下载最长 20 秒，这期间 checker
+ * 必须认为本轮还没做完，否则只有在线源、节点表还空着的场景会在下载完成前
+ * 被自动停止掉。 */
+static void fetch_source_tracked(int idx, uint16_t id)
+{
+    run_mux_take();
+    s_fetching_id = id;
+    run_mux_give();
+    fetch_source(idx);
+    run_mux_take();
+    s_fetching_id = 0;
+    run_mux_give();
+}
+
 static void fetch_task(void *arg)
 {
     (void)arg;
@@ -355,12 +469,44 @@ static void fetch_task(void *arg)
             snprintf(s_last_state, sizeof(s_last_state), "no-sources");
             continue;
         }
-        int idx = pi_source_pick(rows, n, now_s(), s_last_pick);
+
+        /* 一轮（一次运行）里每个启用的在线源只拉一次：先挑本轮还没拉过的，
+         * 全部拉过就停手，等 checker 把节点检完自动停止运行。旧写法只按
+         * fetch_interval 周期重拉，配合每秒 reload 就是现场看到的循环处理。 */
+        int idx = -1;
+        run_mux_take();
+        run_reset_locked(snap.run_id);
+        for (int i = 0; i < n; i++) {
+            const int k = (s_last_pick + 1 + i) % n;
+            const pi_source_t *s = &rows[k];
+            if (!s->enabled || pi_source_is_local(s)) {
+                continue;
+            }
+            if (!run_fetched_locked(s->source_id)) {
+                idx = k;
+                break;
+            }
+        }
+        run_mux_give();
         if (idx < 0) {
+            /* 本轮所有启用的在线源都拉过了：空闲等待自动停止。 */
+            snprintf(s_last_state, sizeof(s_last_state), "round-done");
             continue;
         }
         s_last_pick = idx;
+        /* 登记「本轮已拉过」和「正在拉」放在同一个锁区里：先立 s_fetching_id
+         * 再记已拉，中间不能有空隙让 checker 看到「没有待拉源、也没有在拉」。 */
+        run_mux_take();
+        run_reset_locked(snap.run_id);
+        s_fetching_id = rows[idx].source_id;
+        if (!run_fetched_locked(rows[idx].source_id) && s_fetched_n < PI_MAX_SOURCES) {
+            s_fetched_ids[s_fetched_n++] = rows[idx].source_id;
+        }
+        run_mux_give();
         fetch_source(idx);
+        run_mux_take();
+        s_fetching_id = 0;
+        run_mux_give();
     }
 }
 
@@ -368,6 +514,9 @@ void pi_fetch_start(void)
 {
     if (s_task != NULL) {
         return;
+    }
+    if (s_run_mux == NULL) {
+        s_run_mux = xSemaphoreCreateMutex();
     }
     if (xTaskCreate(fetch_task, "pi_fetch", PI_FETCH_TASK_STACK, NULL,
                     PI_FETCH_TASK_PRIO, &s_task) != pdPASS) {

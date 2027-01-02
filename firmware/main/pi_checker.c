@@ -24,6 +24,7 @@
 
 #include "pi_checker_exec.h"
 #include "pi_config.h"
+#include "pi_fetch.h"
 #include "pi_state.h"
 #include "pi_store.h"
 #include "pi_wifi.h"
@@ -133,11 +134,244 @@ static void unlock(void)
 static void clog(const char *fmt, ...);
 
 /* ------------------------------------------------------------------------- */
+/* Per-run round bookkeeping                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* 一次运行 = 一轮检测：节点表里每个非终态节点在本轮被检一次，全部完成后
+ * 自动停止。队列（s_queue）每秒从节点表重载，所以"本轮已检"的标记不能放在
+ * 队列条目上——那样下一次重载又把 next_due 归零，同一批节点就会被反复检测
+ * （现场看到的"循环处理"）。集合放在队列之外，按指纹记。
+ *
+ * 开放寻址哈希：8192 槽对应 4096 个节点的上限（装载因子 0.5），键为节点
+ * 指纹（collector 保证非 0）。槽状态单独放一个字节数组：指纹是 CRC32，任何
+ * 哨兵值都可能正好是一个真实节点的编号，空槽与墓碑只能另用一张位图区分。
+ * 两张表都在 PSRAM：40 KB 静态表不能占内部 DRAM。 */
+#define PI_CHECKER_DONE_SLOTS 8192u
+#define PI_DONE_SLOT_EMPTY 0u
+#define PI_DONE_SLOT_USED 1u
+#define PI_DONE_SLOT_TOMB 2u
+static EXT_RAM_BSS_ATTR uint32_t s_done_fp[PI_CHECKER_DONE_SLOTS];
+static EXT_RAM_BSS_ATTR uint8_t s_done_st[PI_CHECKER_DONE_SLOTS];
+
+/* 集合归属的运行编号（见 pi_state.h 的 run_id）。0 = 还没归属任何一轮。 */
+static uint32_t s_round_run_id;
+static bool s_round_active;
+static int s_round_checked;
+static bool s_round_stopping;
+/* "本轮已经做完"的稳定计时起点（ms）。队列清空与数据源拉完之间存在
+ * fetch → collector → store → reload 的时序空隙，没有这个宽限期会在新节点
+ * 刚被拉到的前一刻就把运行停掉。 */
+static uint32_t s_round_idle_ms;
+
+/* 8192 槽 = 2^13，取哈希的高 13 位。 */
+static unsigned done_slot(uint32_t fp)
+{
+    return (unsigned)((fp * 2654435761u) >> 19);
+}
+
+static bool round_done_has(uint32_t fp)
+{
+    if (fp == 0) {
+        return false;
+    }
+    unsigned i = done_slot(fp);
+    for (unsigned n = 0; n < PI_CHECKER_DONE_SLOTS; n++) {
+        if (s_done_st[i] == PI_DONE_SLOT_EMPTY) {
+            return false;
+        }
+        if (s_done_st[i] == PI_DONE_SLOT_USED && s_done_fp[i] == fp) {
+            return true;
+        }
+        i = (i + 1u) % PI_CHECKER_DONE_SLOTS;
+    }
+    return false;
+}
+
+static void round_done_add(uint32_t fp)
+{
+    if (fp == 0) {
+        return;
+    }
+    unsigned i = done_slot(fp);
+    unsigned tomb = PI_CHECKER_DONE_SLOTS; /* 第一个可复用的墓碑 */
+    for (unsigned n = 0; n < PI_CHECKER_DONE_SLOTS; n++) {
+        if (s_done_st[i] == PI_DONE_SLOT_USED) {
+            if (s_done_fp[i] == fp) {
+                return; /* 已记录 */
+            }
+        } else if (s_done_st[i] == PI_DONE_SLOT_TOMB) {
+            if (tomb == PI_CHECKER_DONE_SLOTS) {
+                tomb = i;
+            }
+        } else {
+            if (tomb < PI_CHECKER_DONE_SLOTS) {
+                i = tomb; /* 先把墓碑用掉，别让表被墓碑填满 */
+            }
+            s_done_fp[i] = fp;
+            s_done_st[i] = PI_DONE_SLOT_USED;
+            return;
+        }
+        i = (i + 1u) % PI_CHECKER_DONE_SLOTS;
+    }
+    if (tomb < PI_CHECKER_DONE_SLOTS) {
+        s_done_fp[tomb] = fp;
+        s_done_st[tomb] = PI_DONE_SLOT_USED;
+    }
+}
+
+/* 移除一条记录（手动重检单个节点时用）：把槽清成空会切断线性探测链，所以
+ * 留墓碑而不是清空。 */
+static void round_done_del(uint32_t fp)
+{
+    if (fp == 0) {
+        return;
+    }
+    unsigned i = done_slot(fp);
+    for (unsigned n = 0; n < PI_CHECKER_DONE_SLOTS; n++) {
+        if (s_done_st[i] == PI_DONE_SLOT_EMPTY) {
+            return;
+        }
+        if (s_done_st[i] == PI_DONE_SLOT_USED && s_done_fp[i] == fp) {
+            s_done_st[i] = PI_DONE_SLOT_TOMB;
+            return;
+        }
+        i = (i + 1u) % PI_CHECKER_DONE_SLOTS;
+    }
+}
+
+static void round_done_clear(void)
+{
+    /* 只清状态数组：fp 只在 USED 槽里被读，清空就是全表空。 */
+    memset(s_done_st, 0, sizeof(s_done_st));
+}
+
+/* 队列里还有本轮未检的条目（调用者持锁）。 */
+static bool queue_pending_locked(void)
+{
+    for (int i = 0; i < s_queue_len; i++) {
+        if (s_queue[i].next_due != PI_SCHED_DONE_FAR) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* 队列里正在跑的条目数（调用者持锁）。自动停止必须等它归零：否则会在最后
+ * 一个节点刚被认领、结果还没落盘的时候就把运行停掉。 */
+static int queue_in_flight_locked(void)
+{
+    int n = 0;
+    for (int i = 0; i < s_queue_len; i++) {
+        if (s_queue[i].in_flight) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* 本轮已经没有待检条目、也没有在跑的（调用者持锁）。 */
+static bool round_drained_locked(void)
+{
+    return s_round_active && !queue_pending_locked() && queue_in_flight_locked() == 0;
+}
+
+/* 新一轮开始时清掉上一轮留下的完成记录。状态机在每次「开始运行」（armed
+ * 由 false 变 true）时递增 run_id，所以这里比对编号就够了。
+ * 调用者不能持 s_lock：本函数内部取锁。 */
+static void round_sync_run_id(void)
+{
+    pi_state_snapshot_t snap;
+    pi_state_snapshot(&snap);
+    lock();
+    if (snap.run_id == s_round_run_id) {
+        unlock();
+        return;
+    }
+    s_round_run_id = snap.run_id;
+    round_done_clear();
+    s_round_checked = 0;
+    s_round_idle_ms = 0;
+    s_round_stopping = false;
+    s_round_active = true;
+    unlock();
+    clog("开始第 %u 次运行：本轮每个节点检测一次，全部完成后自动停止",
+         (unsigned)s_round_run_id);
+}
+
+/* 本轮"已经做完"的宽限期（ms）：队列清空与数据源拉完之间存在
+ * fetch → collector → store → reload 的时序空隙，没有这个宽限期会在新节点
+ * 刚被拉到的前一刻就把运行停掉。 */
+#define PI_ROUND_IDLE_MS 3000u
+
+/* 本轮已检完、也没有待拉取的在线源时自动停止运行。调用者不持锁。
+ *
+ * 先 post PI_EV_STOP（armed 立刻变 false，checker 不再认领），紧跟一个
+ * PI_EV_DRAINED 让状态从 PAUSING 直接落到 STOPPED，不必等 30 秒的 drain
+ * 超时。两个事件按 FIFO 顺序被状态机处理。 */
+static void round_maybe_auto_stop(void)
+{
+    lock();
+    if (s_round_stopping) {
+        unlock();
+        return;
+    }
+    const bool drained = round_drained_locked();
+    const int checked = s_round_checked;
+    unlock();
+    if (!drained) {
+        lock();
+        s_round_idle_ms = 0;
+        unlock();
+        return;
+    }
+    /* 还有启用的在线源没拉完：等它。拉到的节点会经过 collector → store →
+     * 下一次 reload 进入队列，这时候停止会漏检。只在队列已经清空时才问，
+     * 免得每个 tick 都去拷贝一遍数据源表。
+     *
+     * Wi-Fi 断开时不等待：fetch 任务在离线时不推进（每 tick 直接 continue），
+     * 那种情况下等下去会让本轮永远停在 RUNNING 不停止。 */
+    if (pi_wifi_is_connected() && pi_fetch_run_pending()) {
+        lock();
+        s_round_idle_ms = 0;
+        unlock();
+        return;
+    }
+    const uint32_t now = now_ms();
+    lock();
+    if (s_round_idle_ms == 0) {
+        s_round_idle_ms = now != 0 ? now : 1u;
+        unlock();
+        return;
+    }
+    if ((uint32_t)(now - s_round_idle_ms) < PI_ROUND_IDLE_MS) {
+        unlock();
+        return;
+    }
+    s_round_stopping = true;
+    unlock();
+    clog("本轮检测完成：%d 个节点已检，自动停止运行", checked);
+    if (!pi_state_post(PI_EV_STOP)) {
+        /* 事件队列满：下一 tick 再试，别把本轮锁死在 stopping。 */
+        lock();
+        s_round_stopping = false;
+        s_round_idle_ms = 0;
+        unlock();
+        return;
+    }
+    pi_state_post(PI_EV_DRAINED);
+}
+
+/* ------------------------------------------------------------------------- */
 /* Queue maintenance                                                          */
 /* ------------------------------------------------------------------------- */
 
 /* Copy the node table into the scheduler's queue view. Terminal states keep
- * their DONE_FAR marker so a finished node is never claimed again this boot. */
+ * their DONE_FAR marker so a finished node is never claimed again this boot.
+ *
+ * 一轮（一次运行）的语义在这里落地：终态节点、以及本轮已经检测过的节点
+ * 都是 DONE_FAR，剩下的全部 next_due = 0 立刻可检。旧写法给 RETEST 节点算
+ * 退避、给 VALID 节点归零，配合每秒重载就把同一批节点一遍遍重检（循环
+ * 处理）；现在每轮只检一遍，检完由 checker_task 自动停止运行。 */
 void pi_checker_reload(void)
 {
     const pi_cfg_t *c = pi_cfg_get();
@@ -168,13 +402,13 @@ void pi_checker_reload(void)
         if (pi_check_state_terminal(k->state)) {
             /* INVALID/UNSUPPORTED/CONFIG_ERROR: nothing left to prove. */
             e->next_due = PI_SCHED_DONE_FAR;
-        } else if (k->state == PI_CHECK_RETEST && k->fail_count > 0u) {
-            /* Back off from the last attempt rather than retrying at once: a
-             * node that failed twice must not be hit on every reload. */
-            e->next_due = k->last_check +
-                          pi_sched_backoff_s(cfg.retest_s, k->fail_count);
+        } else if (round_done_has(k->fingerprint)) {
+            /* 本轮已经检测过：保持完成标记。旧写法在这里给 VALID 归零、
+             * 给 RETEST 算退避，配合每秒重载把同一批节点一遍遍重检，就是
+             * 现场看到的「循环处理」。 */
+            e->next_due = PI_SCHED_DONE_FAR;
         } else {
-            e->next_due = 0; /* pending / never checked / known good */
+            e->next_due = 0; /* pending / never checked this round */
         }
     }
     const int new_len = s_queue_len;
@@ -201,6 +435,14 @@ bool pi_checker_request(uint32_t fingerprint)
             break;
         }
     }
+    /* 手动重检的节点要回到本轮待检集合里：否则下一次 reload 依据完成集合
+     * 又把它标成 DONE_FAR，重检请求就丢了。空闲计时也清零，免得刚排进来的
+     * 重检被上一次的自动停止宽限期带走。 */
+    if (found) {
+        round_done_del(fingerprint);
+        s_round_idle_ms = 0;
+        s_round_stopping = false;
+    }
     const int queued = s_queue_len;
     unlock();
     /* A manual request while stopped is refused rather than logged: writing
@@ -224,6 +466,12 @@ void pi_checker_request_all(void)
         return;
     }
     lock();
+    /* 全部重检 = 重新开一轮：本轮完成集合必须清空，否则下一次 reload 又把
+     * 所有节点标回 DONE_FAR，重检请求立刻被覆盖。 */
+    round_done_clear();
+    s_round_checked = 0;
+    s_round_idle_ms = 0;
+    s_round_stopping = false;
     for (int i = 0; i < s_queue_len; i++) {
         s_queue[i].next_due = 0;
         s_queue[i].priority = 1;
@@ -566,6 +814,10 @@ static void run_one(int index)
         lock();
         pi_sched_complete(s_queue, s_queue_len, index, PI_RESULT_TOO_MANY,
                           &s_cfg, now_s());
+        /* URI 不在去重环里 = 本轮也检不了它：记进本轮完成集合，否则它会以
+         * 1 秒的 NO_RETRO 间隔被反复认领，永远不满足自动停止的条件。 */
+        round_done_add(fp);
+        s_round_checked++;
         unlock();
         return;
     }
@@ -598,8 +850,16 @@ static void run_one(int index)
     known.fingerprint = fp;
     known.last_check = now_s();
     if (!pi_store_node_get(fp, &known)) {
-        /* The row vanished (web delete) between reload and check: drop it. */
+        /* The row vanished (web delete) between reload and check: drop it.
+         * 槽位必须释放并记进本轮完成集合：否则 in_flight 永远为 1，队列
+         * 也永远「有待检条目」，自动停止触发不了。 */
         ESP_LOGD(TAG, "node %08x deleted mid-check", (unsigned)fp);
+        lock();
+        s_queue[index].in_flight = 0;
+        s_queue[index].next_due = PI_SCHED_DONE_FAR;
+        round_done_add(fp);
+        s_round_checked++;
+        unlock();
         return;
     }
     pi_check_apply(&known, out.result, now_s(), effective_ms);
@@ -661,6 +921,13 @@ static void run_one(int index)
              pi_result_name(out.result));
     snprintf(s_stats.last_reason, sizeof(s_stats.last_reason), "%s", out.reason);
     pi_sched_complete(s_queue, s_queue_len, index, out.result, &s_cfg, now_s());
+    /* 本轮已检：记进完成集合，并直接把队列条目钉成 DONE_FAR。
+     * pi_sched_complete 对 OK 会给 next_due = now + retest_s（默认 30 分钟），
+     * 那既不是"本轮已完"也不等于"不再检"，queue_pending_locked() 会一直认为
+     * 还有待检条目，自动停止永远触发不了。本轮语义是每个节点只检一次。 */
+    round_done_add(fp);
+    s_round_checked++;
+    s_queue[index].next_due = PI_SCHED_DONE_FAR;
     unlock();
 
     ESP_LOGI(TAG, "%08x -> %s (reach %s, %u ms lat / %u ms total, %s)",
@@ -722,6 +989,7 @@ static void checker_task(void *arg)
         /* Re-read the queue when the node table may have changed. The collector
          * bumps a generation counter; reloading on a timer as well keeps the
          * cost bounded and picks up config edits made through the web UI. */
+        round_sync_run_id();
         const uint32_t t = now_s();
         if (t != last_reload_s) {
             pi_checker_reload();
@@ -758,6 +1026,10 @@ static void checker_task(void *arg)
                      (int)s_queue[overdue].fingerprint);
             pi_sched_complete(s_queue, s_queue_len, overdue, PI_RESULT_TIMEOUT,
                               &s_cfg, t);
+            /* 超时回收也是"本轮已尝试过"：不记进完成集合的话，它会被退避
+             * 重新排期，queue_pending_locked() 永远为真，自动停止触发不了。 */
+            round_done_add(s_queue[overdue].fingerprint);
+            s_queue[overdue].next_due = PI_SCHED_DONE_FAR;
         }
 
         /* Claim as many slots as the concurrency allows this tick. */
@@ -796,6 +1068,10 @@ static void checker_task(void *arg)
             lock();
         }
         unlock();
+
+        /* 本轮该检的都检完了、启用的在线源也拉完了 → 自动停止运行。放在
+         * 认领循环之后：本 tick 刚认领的节点已经跑完，队列状态是最新的。 */
+        round_maybe_auto_stop();
 
         vTaskDelay(pdMS_TO_TICKS(PI_CHECKER_TICK_MS));
     }

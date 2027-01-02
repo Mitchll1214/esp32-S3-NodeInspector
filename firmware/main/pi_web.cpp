@@ -365,6 +365,11 @@ typedef struct {
     bool internet_ok;          /* a built-in 204 endpoint answered from here */
     bool data_ok;              /* an enabled source or a checkable node exists */
     int sources_enabled;
+    /* Enabled online sources: the downloader pulls these once the run starts,
+     * so they are a reason START may arm even while the node table is still
+     * empty. Local (pasted) rows are not counted: nothing fetches them, so an
+     * empty paste never produces work on its own. */
+    int sources_online_enabled;
     uint32_t nodes_total;
     uint32_t nodes_checkable;
     char internet_detail[48];  /* endpoint that answered, or why none did */
@@ -471,18 +476,22 @@ static void preflight_run(pi_preflight_t *pf)
         for (int i = 0; i < n; i++) {
             if (rows[i].enabled) {
                 pf->sources_enabled++;
+                if (!pi_source_is_local(&rows[i])) {
+                    pf->sources_online_enabled++;
+                }
             }
         }
         free(rows);
     }
     pf->nodes_total = pi_store_node_count();
     pf->nodes_checkable = pi_store_node_count_checkable();
-    /* A run only does something when there is a checkable proxy in the node
-     * table. An enabled source whose body parsed to zero checkable entries
-     * (for example a socks5-only list) used to pass this gate, so START armed
-     * RUNNING with an empty scheduler queue and the overview showed no check
-     * activity at all. Require the queue to have work instead. */
-    pf->data_ok = pf->nodes_checkable > 0;
+    /* 开始运行不要求节点表里已经有可检节点：启用的在线源会在运行中被下载并
+     * 解析成节点，所以「只有在线源、尚未导入过节点」也必须能开始。旧门只看
+     * nodes_checkable，首启/换源后在线源场景下开始按钮永远被挡住（现场看到
+     * 的「只有在线源时无法开始检测」）。
+     *
+     * 本地（粘贴）源不算数：它没有下载路径，空粘贴不会自己产出工作。 */
+    pf->data_ok = pf->nodes_checkable > 0 || pf->sources_online_enabled > 0;
 
     if (pf->wifi_ok) {
         pf->internet_ok = preflight_internet_cached(pf->internet_detail,
@@ -506,10 +515,12 @@ static int preflight_collect(const pi_preflight_t *pf, const char **why, int max
         why[n++] = "无法访问外部网络";
     }
     if (!pf->data_ok && n < max) {
+        /* 走到这里说明既没有可检节点，也没有启用的在线源：本地（粘贴）源
+         * 启用着但没有解析出节点，或者根本没有启用的数据源。 */
         if (pf->sources_enabled > 0) {
-            why[n++] = "数据源未解析出可检测的代理（仅支持 HTTP/HTTPS/SOCKS4/SOCKS5）";
+            why[n++] = "启用的本地源没有解析出可检测的代理（仅支持 HTTP/HTTPS/SOCKS4/SOCKS5）";
         } else {
-            why[n++] = "没有需要检测的代理（请启用数据源或导入代理）";
+            why[n++] = "没有需要检测的代理（请启用在线数据源或粘贴代理列表）";
         }
     }
     return n;
@@ -570,19 +581,21 @@ static esp_err_t api_preflight(httpd_req_t *req)
     preflight_run(&pf);
     char blockers[256];
     const int nb = preflight_blockers_json(&pf, blockers, sizeof(blockers));
-    char json[768];
+    char json[896];
     snprintf(json, sizeof(json),
              "{\"ok\":true,\"ready\":%s,"
              "\"wifi\":{\"ok\":%s,\"state\":\"%s\"},"
              "\"internet\":{\"ok\":%s,\"detail\":\"%s\"},"
-             "\"data\":{\"ok\":%s,\"sources_enabled\":%d,\"nodes_total\":%lu,"
+             "\"data\":{\"ok\":%s,\"sources_enabled\":%d,"
+             "\"sources_online_enabled\":%d,\"nodes_total\":%lu,"
              "\"nodes_checkable\":%lu},"
              "\"blockers\":%s}",
              nb == 0 ? "true" : "false",
              pf.wifi_ok ? "true" : "false", pi_wifi_state_name(),
              pf.internet_ok ? "true" : "false", pf.internet_detail,
              pf.data_ok ? "true" : "false", pf.sources_enabled,
-             (unsigned long)pf.nodes_total, (unsigned long)pf.nodes_checkable,
+             pf.sources_online_enabled, (unsigned long)pf.nodes_total,
+             (unsigned long)pf.nodes_checkable,
              nb > 0 ? blockers : "[]");
     return send_json(req, json);
 }

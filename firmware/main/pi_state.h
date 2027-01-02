@@ -27,6 +27,11 @@ typedef struct {
     /* counters surfaced through /api/state */
     uint32_t cycles;
     uint32_t events_dropped;
+    /* 一次「开始运行」= 一个 run_id。激活（armed 由 false 变 true）时递增，
+     * checker 与 fetch 都用它判断"本轮"是否已经换人：新一轮开始时各自清掉
+     * 上一轮的「已检 / 已拉」标记，否则第二次开始运行会被上一轮的记录当成
+     * 全部做完而立刻自动停止。 */
+    uint32_t run_id;
     /* Wall time the device actually spent detecting: the sum of every armed
      * (RUNNING/PAUSING/SYNCING) stretch, persisted across reboots. This is not
      * power-on time — a board that boots at 09:00 and starts at 15:00 has zero

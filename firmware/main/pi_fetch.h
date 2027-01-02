@@ -39,6 +39,13 @@ typedef struct {
 /* Create the downloader task. Runs only when the state machine is RUNNING. */
 void pi_fetch_start(void);
 
+/* 本轮（当前 run_id）还有启用的在线源没拉过吗？
+ *
+ * 一次「开始运行」= 一轮：每个启用的在线源在本轮被拉一次。checker 用这个
+ * 回答来决定能不能自动停止运行 —— 源还没拉完就停会漏检新拉到的节点，而
+ * 拉完且节点都检过之后不停止就会循环处理（现场看到的现象）。 */
+bool pi_fetch_run_pending(void);
+
 void pi_fetch_stats(pi_fetch_stats_t *out);
 
 /* Collector hook: called once per successful download, before the body buffer

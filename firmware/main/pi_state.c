@@ -28,6 +28,10 @@ static pi_state_t s_state = PI_STATE_BOOT;
 static pi_state_shell_t s_shell;
 static uint32_t s_since_ms;
 static uint32_t s_cycles;
+/* 一次「开始运行」的编号：armed 由 false 变 true 时递增。checker 和 fetch 都
+ * 用 pi_state_snapshot().run_id 判断"本轮"是否换了人，从而在每一次开始运行
+ * 时清掉上一轮留下的「已检 / 已拉」标记。只由 runner_task 写。 */
+static uint32_t s_run_id;
 static portMUX_TYPE s_snap_mux = portMUX_INITIALIZER_UNLOCKED;
 
 /* Ring of recent transitions: "<t>ms <from>-><to> <reason>". The queue task
@@ -220,6 +224,7 @@ static void history_add(pi_state_t from, pi_state_t to, const char *reason, uint
 static void apply_event(const pi_event_msg_t *m)
 {
     const pi_state_t from = s_state;
+    const bool was_armed = s_shell.armed;
     pi_state_t to = from;
     if (pi_shell_event(&s_state, &s_shell, m->ev, m->at_ms, &to)) {
         s_since_ms = m->at_ms;
@@ -228,6 +233,15 @@ static void apply_event(const pi_event_msg_t *m)
             ESP_LOGI(TAG, "state %s -> %s (%s)", pi_state_name(from),
                      pi_state_name(to), s_shell.last_reason);
             run_ms_switch(state_is_armed(to), m->at_ms);
+        }
+        /* 激活的瞬间就是「新一轮」的开始：run_id 递增，checker / fetch 看到
+         * 编号变化就清掉上一轮留下的「已检 / 已拉」标记。只在 armed 由 false
+         * 变 true 时递增，所以运行中发生的 RUNNING↔READY 之类的转换不会
+         * 把同一轮切成两轮。 */
+        if (!was_armed && s_shell.armed) {
+            taskENTER_CRITICAL(&s_snap_mux);
+            s_run_id++;
+            taskEXIT_CRITICAL(&s_snap_mux);
         }
         if (to == PI_STATE_RUNNING || to == PI_STATE_READY) {
             taskENTER_CRITICAL(&s_snap_mux);
@@ -335,6 +349,7 @@ void pi_state_snapshot(pi_state_snapshot_t *out)
     out->since_ms = s_since_ms;
     out->transitions = s_shell.transitions;
     out->cycles = s_cycles;
+    out->run_id = s_run_id;
     taskEXIT_CRITICAL(&s_snap_mux);
     /* Outside the critical section: run_ms_total takes its own lock and must
      * not nest, and the value is only ever read as a snapshot. */
