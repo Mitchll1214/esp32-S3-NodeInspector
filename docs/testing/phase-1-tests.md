@@ -1,6 +1,6 @@
 # 阶段 1 测试记录（进行中）
 
-## 主机测试：状态机（nodeinsp_core）
+## 主机测试：状态机（proxyinsp_core）
 
 - 工具链：临时目录中的 w64devkit gcc 16.2（未写入仓库、未安装到系统；会话结束即删除）
 - 命令：`sh tools/host_test.sh`（PATH 中带 gcc）

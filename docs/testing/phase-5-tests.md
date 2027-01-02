@@ -13,7 +13,7 @@ CC=/path/to/gcc sh tools/host_test.sh
 - 工具链：w64devkit GCC（仅写入临时目录，不落仓库）
 - 编译选项：`-std=c11 -O1 -Wall -Wextra -Werror`
 - 新增于阶段 5 的测试源码：`test_cloud.c` 里的 `test_parse_results`
-- 被测源码：`firmware/components/nodeinsp_core/src/cloud.c`
+- 被测源码：`firmware/components/proxyinsp_core/src/cloud.c`
 
 当前结果（17 个套件，全部通过，共 1829 个断言）：
 
@@ -49,7 +49,7 @@ vmess: 136 checks, 0 failures
 | GHASH GF(2^128) | 公开的 H/X 乘积向量 | 单独钉乘法，归约常数或移位方向写错只在这里暴露 |
 | VMess KDF | 自洽性质（确定性、路径影响输出、salt 影响输出） | 防"有人顺手改标签字符串" |
 
-### 2.1 `ni_aes_cfb128_fields` 的方向参数（本阶段修掉的真实缺陷）
+### 2.1 `pi_aes_cfb128_fields` 的方向参数（本阶段修掉的真实缺陷）
 
 VMess AEAD 头分两段加密：2 字节长度用 length key/IV，其后的请求头用 header
 key/IV，两段是**互相独立**的 CFB 流。原实现把两段都硬编码 `encrypt=true`，
@@ -62,13 +62,13 @@ key/IV，两段是**互相独立**的 CFB 流。原实现把两段都硬编码 `
 签名是
 
 ```c
-bool ni_aes_cfb128_fields(const uint8_t *hdr_key, const uint8_t hdr_iv[16],
+bool pi_aes_cfb128_fields(const uint8_t *hdr_key, const uint8_t hdr_iv[16],
                           const uint8_t *len_key, const uint8_t len_iv[16],
                           uint8_t *head, size_t head_len, uint8_t *body, size_t body_len,
                           bool encrypt);
 ```
 
-返回 `bool` 是为了让参数非法时可被 `NI_CHECK` 断言，而不是静默不动缓冲区。
+返回 `bool` 是为了让参数非法时可被 `PI_CHECK` 断言，而不是静默不动缓冲区。
 
 ### 2.2 帧布局断言
 
@@ -89,26 +89,26 @@ security 改变帧、`chacha20`（0x04）与非法参数被拒绝。
 
 - `node.c` 的 `parse_hysteria2` 接受 `hysteria2://` 与 `hy2://`，填 server /
   credential / sni / obfs，`transport = QUIC`；
-- `classify()` 对 QUIC 直接给 `NI_NODE_UNSUPPORTED`，reason
+- `classify()` 对 QUIC 直接给 `PI_NODE_UNSUPPORTED`，reason
   `quic (cloud required)`；
-- `ni_exec_supported()` 对 Hysteria2 返回 false，检测器不会为它开 socket。
+- `pi_exec_supported()` 对 Hysteria2 返回 false，检测器不会为它开 socket。
 
 云端回填链路（本阶段补齐）：
 
 ```
 cloud_task  ──(results_next)──> GET /api/v1/device/checks
    │                                   │
-   │                         ni_cloud_parse_results()
+   │                         pi_cloud_parse_results()
    │                                   │
-   └── merge_cloud_result() ──> ni_check_apply + ni_store_node_put
-                                ni_checker_history_add(via=cloud)
+   └── merge_cloud_result() ──> pi_check_apply + pi_store_node_put
+                                pi_checker_history_add(via=cloud)
 ```
 
 设计要点：
 
-- `ni_cloud_result_from_name()` 把服务器报的状态名映射回 `ni_result_t`；
-  **认不出的名字一律 `NI_RESULT_REMOTE_ERROR`**，绝不读作成功。
-- `ni_cloud_parse_results()` 只合并 `via:"cloud"` 的行：设备自己产生的结果若被
+- `pi_cloud_result_from_name()` 把服务器报的状态名映射回 `pi_result_t`；
+  **认不出的名字一律 `PI_RESULT_REMOTE_ERROR`**，绝不读作成功。
+- `pi_cloud_parse_results()` 只合并 `via:"cloud"` 的行：设备自己产生的结果若被
   回灌一次，会被重复计一次成功/失败。
 - 没有可用 `fingerprint` 的行直接跳过。
 - `results` 是空数组 → 返回 0（"没有可合并的"）；整个体畸形 → 返回 -1，两者
@@ -125,7 +125,7 @@ cloud_task  ──(results_next)──> GET /api/v1/device/checks
 
 | 项 | 怎么验 |
 | --- | --- |
-| TLS 握手到真实节点 | 串口日志 `ni_tls` / `ni_exec` 的 `reach` 到 `tls` |
+| TLS 握手到真实节点 | 串口日志 `pi_tls` / `pi_exec` 的 `reach` 到 `tls` |
 | VLESS / Trojan / VMess 真实 L3 | 节点状态变 `VALID`，`http_status` 非 0 |
 | RAM / PSRAM 占用 | `idf.py size`，以及运行时的 heap 心跳 |
 | Hysteria2 云端回填 | 设备上传节点后云端 `cloud_check_tasks` 有行，结果回来后节点脱离 UNSUPPORTED |

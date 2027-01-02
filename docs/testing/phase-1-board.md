@@ -7,7 +7,7 @@
 
 ```bash
 IP=<设备 IP>          # 串口打印 "station connected, IP ..." 的地址
-                      # 未配置 Wi-Fi 时为 192.168.4.1（先连热点 NodeInspector-XXXX）
+                      # 未配置 Wi-Fi 时为 192.168.4.1（先连热点 ProxyInspector-XXXX）
 ```
 
 Windows 用 Git Bash（自带 curl）；PowerShell 可用 `Invoke-RestMethod` 对应改写。
@@ -17,13 +17,13 @@ Windows 用 Git Bash（自带 curl）；PowerShell 可用 `Invoke-RestMethod` �
 期望（数值来自芯片，不是板子名字）：
 
 ```
-ni_hwinfo: chip: 2 core(s), rev <n>
-ni_hwinfo: flash: 16777216 bytes (16 MB)
-ni_hwinfo: psram: 8388608 bytes (8 MB), free ..., largest ...
-ni_hwinfo: internal heap: free ..., largest block ...
-ni_app: device '<name>', config loaded
-ni_state: state BOOT -> IDLE (boot done)
-ni_web: http server on port 80
+pi_hwinfo: chip: 2 core(s), rev <n>
+pi_hwinfo: flash: 16777216 bytes (16 MB)
+pi_hwinfo: psram: 8388608 bytes (8 MB), free ..., largest ...
+pi_hwinfo: internal heap: free ..., largest block ...
+pi_app: device '<name>', config loaded
+pi_state: state BOOT -> IDLE (boot done)
+pi_web: http server on port 80
 ```
 
 ```bash
@@ -45,11 +45,11 @@ curl -s http://$IP/api/state | grep -o '"state":"[A-Z]*","armed":[a-z]*'
 curl -s -X POST http://$IP/api/config -H 'Content-Type: application/json' \
   -d '{"admin_pass":"hunter2","wifi_ssid":"MyWifi","wifi_pass":"secret123"}'
 # 期望：{"ok":true,"saved":true}
-# 串口：ni_wifi: station credentials updated, connecting to 'MyWifi'
+# 串口：pi_wifi: station credentials updated, connecting to 'MyWifi'
 #       随后 "station connected, IP ..."（无需重启）
 
-curl -s -c /tmp/ni_cookie.txt -X POST http://$IP/api/login -d '{"password":"hunter2"}'
-# 期望：{"ok":true,"session":true} 且响应头 Set-Cookie: ni_sess=...
+curl -s -c /tmp/pi_cookie.txt -X POST http://$IP/api/login -d '{"password":"hunter2"}'
+# 期望：{"ok":true,"session":true} 且响应头 Set-Cookie: pi_sess=...
 
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://$IP/api/login -d '{"password":"wrong"}'
 # 期望：401
@@ -58,7 +58,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://$IP/api/login -d '{"pass
 ## 4. 手动启动
 
 ```bash
-curl -s -b /tmp/ni_cookie.txt -X POST http://$IP/api/control/start
+curl -s -b /tmp/pi_cookie.txt -X POST http://$IP/api/control/start
 # 期望：{"ok":true,"state":"running"}
 curl -s http://$IP/api/state | grep -o '"history":"[^"]*"'
 # 期望：history 中含 "IDLE->RUNNING start"
@@ -67,12 +67,12 @@ curl -s http://$IP/api/state | grep -o '"history":"[^"]*"'
 ## 5. 手动停止
 
 ```bash
-curl -s -b /tmp/ni_cookie.txt -X POST http://$IP/api/control/stop
+curl -s -b /tmp/pi_cookie.txt -X POST http://$IP/api/control/stop
 # 期望：{"ok":true,"state":"stopping"}
 sleep 2
 curl -s http://$IP/api/state | grep -o '"state":"[A-Z]*","armed":[a-z]*'
 # 期望："state":"STOPPED","armed":false
-# 若仍有短连接，先 PAUSING，最迟 NI_STOP_DRAIN_TIMEOUT_MS(30s) 后强制 STOPPED
+# 若仍有短连接，先 PAUSING，最迟 PI_STOP_DRAIN_TIMEOUT_MS(30s) 后强制 STOPPED
 ```
 
 ## 6. 断电重启（必须回 IDLE）
@@ -83,7 +83,7 @@ curl -s http://$IP/api/state | grep -o '"state":"[A-Z]*","armed":[a-z]*'
 期望：
 
 ```
-ni_state: state BOOT -> IDLE (boot done)
+pi_state: state BOOT -> IDLE (boot done)
 ```
 
 且 `/api/state` 为 `"state":"IDLE","armed":false`，**不恢复**之前的 RUNNING，不自动采集/检测（PRD §9.4）。
@@ -91,8 +91,8 @@ ni_state: state BOOT -> IDLE (boot done)
 ## 7. 重复停止不卡死
 
 ```bash
-curl -s -b /tmp/ni_cookie.txt -X POST http://$IP/api/control/stop
-curl -s -b /tmp/ni_cookie.txt -X POST http://$IP/api/control/stop
+curl -s -b /tmp/pi_cookie.txt -X POST http://$IP/api/control/stop
+curl -s -b /tmp/pi_cookie.txt -X POST http://$IP/api/control/stop
 # 两次都返回 {"ok":true}；第二次被状态机忽略，设备不得停在 PAUSING
 ```
 
@@ -102,7 +102,7 @@ curl -s -b /tmp/ni_cookie.txt -X POST http://$IP/api/control/stop
 curl -s -o /dev/null -w '%{http_code}\n' -X POST http://$IP/api/control/start
 # 期望：401（无会话/无密码头）
 
-curl -s -b /tmp/ni_cookie.txt -X POST http://$IP/api/config \
+curl -s -b /tmp/pi_cookie.txt -X POST http://$IP/api/config \
   -H 'Content-Type: application/json' -d '{"batch_size":10}'
 # 期望：400 invalid config: batch_size must be 50..500
 ```

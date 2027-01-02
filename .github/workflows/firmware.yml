@@ -1,4 +1,4 @@
-# Node Inspector — 固件构建与发布
+# ProxyInspector — 固件构建与发布
 #
 # 目标板：ESP32-S3-R8N16（8 MB 八线 PSRAM + 16 MB flash），ESP-IDF v5.5.x。
 #
@@ -35,7 +35,7 @@ permissions:
 env:
   IDF_PATH: /opt/esp/idf
   IDF_TARGET: esp32s3
-  APP_NAME: nodeinspector
+  APP_NAME: esp32-s3-proxy-inspector
   # 统一存一份，避免各 job 各自拼装导致版本不一致。
   IDF_VER: ${{ inputs.idf_version || 'v5.5.1' }}
 
@@ -56,7 +56,7 @@ jobs:
           set -eu
           CC=gcc sh tools/host_test.sh
 
-      # rust/nodeinsp-core 是与 C 核心同一套模型的 Rust 实现（无 std、无依赖、
+      # rust/proxyinsp-core 是与 C 核心同一套模型的 Rust 实现（无 std、无依赖、
       # 无 unsafe）。runner 自带 stable 工具链，只需要 cargo test。
       - name: 运行 Rust 核心测试套件
         working-directory: rust
@@ -78,7 +78,7 @@ jobs:
         with:
           name: 主机测试日志
           path: |
-            /tmp/nodeinsp_host_test/*.log
+            /tmp/proxyinsp_host_test/*.log
           if-no-files-found: ignore
 
   # ---------------------------------------------------------------------
@@ -113,11 +113,11 @@ jobs:
           echo "commit=$sha" >> "$GITHUB_OUTPUT"
           echo "Release tag / Firmware version: $version"
 
-      # Rust 核心（rust/nodeinsp-core）以静态库形式链接进固件，目标架构是
+      # Rust 核心（rust/proxyinsp-core）以静态库形式链接进固件，目标架构是
       # Xtensa，IDF 镜像里没有 Rust 工具链，所以在构建前装一份：
       #   espup 装的是 esp-rs 维护的 Xtensa 专用工具链（stable 版 rustc 不支持
       #   xtensa-esp32s3-none-elf）。
-      # 归档本身已提交在 firmware/components/nodeinsp_core/lib/<triple>/；这里
+      # 归档本身已提交在 firmware/components/proxyinsp_core/lib/<triple>/；这里
       # 重新构建一次，保证产物与本次提交的源码一致（不让旧归档混进固件）。
       - name: 安装 Rust（Xtensa 目标）
         shell: bash
@@ -168,9 +168,9 @@ jobs:
           # `can't find crate for core`（看不出是工具链问题）。
           export RUSTUP_TOOLCHAIN=esp
           rustc --version
-          NI_RUST_TARGET=xtensa-esp32s3-none-elf sh tools/build_rust_lib.sh
+          PI_RUST_TARGET=xtensa-esp32s3-none-elf sh tools/build_rust_lib.sh
           # 归档必须真的被产出，否则 idf.py 会在 CMake 配置阶段报缺文件。
-          test -s firmware/components/nodeinsp_core/lib/xtensa-esp32s3-none-elf/libnodeinsp_core.a
+          test -s firmware/components/proxyinsp_core/lib/xtensa-esp32s3-none-elf/libproxyinsp_core.a
 
       - name: 缓存托管组件与 ccache
         uses: actions/cache@v4
@@ -190,8 +190,8 @@ jobs:
           cd firmware
           # 每次构建都把这个提交号编进固件：启动日志首行与 /api/version 会
           # 报出它，用来确认板上跑的到底是哪一次构建（旧 bin 一眼可辨）。
-          export NI_GIT_COMMIT="${{ steps.ver.outputs.commit }}"
-          echo "NI_GIT_COMMIT=$NI_GIT_COMMIT"
+          export PI_GIT_COMMIT="${{ steps.ver.outputs.commit }}"
+          echo "PI_GIT_COMMIT=$PI_GIT_COMMIT"
           # 每次都从 sdkconfig.defaults 重新生成，避免缓存里残留旧配置。
           rm -f sdkconfig sdkconfig.old
           idf.py set-target esp32s3
@@ -209,9 +209,9 @@ jobs:
         run: |
           set -euo pipefail
           # 产物只保留真正会用到的烧录包 + 两个排查文件：
-          #   nodeinspector-factory-16MB.bin  —— 整片烧录（USB），含 bootloader /
+          #   esp32-s3-proxy-inspector-factory-16MB.bin  —— 整片烧录（USB），含 bootloader /
           #                                     分区表 / 应用，一次写完整片
-          #   nodeinspector.elf / .map        —— 串口 backtrace 反解地址用
+          #   esp32-s3-proxy-inspector.elf / .map        —— 串口 backtrace 反解地址用
           #   build-info.txt                  —— 版本、提交、IDF 版本对照
           # 不再产出分片 bin 与 flasher_args.json（内容已被 factory 镜像全部包含）。
           # 也不产出 ota.bin：本固件不支持 OTA，升级一律 USB 重烧。
@@ -224,11 +224,11 @@ jobs:
           . "$IDF_PATH/export.sh" >/dev/null
           python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
             --chip esp32s3 merge_bin --fill-flash-size 16MB \
-            -o "$out/nodeinspector-factory-16MB.bin" \
+            -o "$out/esp32-s3-proxy-inspector-factory-16MB.bin" \
             @firmware/build/flash_args 2>/dev/null \
             || python "$IDF_PATH/components/esptool_py/esptool/esptool.py" \
                  --chip esp32s3 merge_bin --fill-flash-size 16MB \
-                 -o "$out/nodeinspector-factory-16MB.bin" \
+                 -o "$out/esp32-s3-proxy-inspector-factory-16MB.bin" \
                  0x0 firmware/build/bootloader/bootloader.bin \
                  0x8000 firmware/build/partition_table/partition-table.bin \
                  0x20000 firmware/build/"$APP_NAME".bin
@@ -278,7 +278,7 @@ jobs:
           tag_name: ${{ needs.build.outputs.version }}
           # 新 tag 指向本次构建的提交（tag 已存在时 GitHub 会忽略此值，保持不动）。
           target_commitish: ${{ github.sha }}
-          name: Node Inspector ${{ needs.build.outputs.version }}
+          name: ProxyInspector ${{ needs.build.outputs.version }}
           # 同一提交重跑时，覆盖已有的 Release 与同名 tag，而不是报 "already exists"。
           make_latest: true
           overwrite_files: true
@@ -290,21 +290,21 @@ jobs:
             **整片烧录（USB）**
             ```sh
             esptool.py --chip esp32s3 -p <PORT> -b 460800 \
-              write_flash 0x0 nodeinspector-factory-16MB.bin
+              write_flash 0x0 esp32-s3-proxy-inspector-factory-16MB.bin
             ```
-            `nodeinspector-factory-16MB.bin` 是从 0x0 起、按 16 MB 填满的合并镜像，
+            `esp32-s3-proxy-inspector-factory-16MB.bin` 是从 0x0 起、按 16 MB 填满的合并镜像，
             已含 bootloader、分区表和应用，一次写完整片即可。
 
             > 注意：整片烧录会覆盖 `nvs`（Wi-Fi、后台密码、数据源、云端设置）
             > 和 `storage`（代理表、检测历史、同步队列）。
 
-            崩溃时串口 backtrace 的地址，用同一版本的 `nodeinspector.elf`
-            （或 `nodeinspector.map`）反解。
+            崩溃时串口 backtrace 的地址，用同一版本的 `esp32-s3-proxy-inspector.elf`
+            （或 `esp32-s3-proxy-inspector.map`）反解。
 
             构建信息见 `build-info.txt`，详细步骤见仓库 `docs/testing/gha-build.md`。
           files: |
-            dist/nodeinspector-factory-16MB.bin
-            dist/nodeinspector.elf
-            dist/nodeinspector.map
+            dist/esp32-s3-proxy-inspector-factory-16MB.bin
+            dist/esp32-s3-proxy-inspector.elf
+            dist/esp32-s3-proxy-inspector.map
             dist/build-info.txt
           fail_on_unmatched_files: false

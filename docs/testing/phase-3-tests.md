@@ -14,7 +14,7 @@ CC=/path/to/gcc sh tools/host_test.sh
 - 编译选项：`-std=c11 -O1 -Wall -Wextra -Werror`
 - 新增于阶段 3 的测试源码：`test_check.c`、`test_sched.c`、`test_vless.c`、
   `test_trojan.c`、`test_l3.c`
-- 被测源码：`firmware/components/nodeinsp_core/src/{check,sched,vless,trojan,l3}.c`
+- 被测源码：`firmware/components/proxyinsp_core/src/{check,sched,vless,trojan,l3}.c`
   （纯 C，无 ESP-IDF 依赖）
 
 当前结果（14 个套件，全部通过）：
@@ -37,7 +37,7 @@ vless: 79 checks, 0 failures
 
 ## 2. 模块划分（为什么这样切）
 
-阶段 3 的全部协议逻辑都是**纯 C、零分配**，放在 `nodeinsp_core` 里；设备层
+阶段 3 的全部协议逻辑都是**纯 C、零分配**，放在 `proxyinsp_core` 里；设备层
 （`firmware/main`）只负责 I/O：
 
 | 层 | 位置 | 职责 |
@@ -46,7 +46,7 @@ vless: 79 checks, 0 failures
 | 结果分类 | `check.c/.h` | 把一次传输结果映射为 PRD §6.3 的统一状态 |
 | 协议帧 | `vless.c/.h`、`trojan.c/.h` | 生成字节，不碰 socket |
 | L3 判定 | `l3.c/.h` | 测试请求内容 + 响应解析 + 通过判据 |
-| 传输 | `firmware/main/ni_tls.c/.h` | TCP 连接、TLS 握手、SNI、证书摘要、预算收发 |
+| 传输 | `firmware/main/pi_tls.c/.h` | TCP 连接、TLS 握手、SNI、证书摘要、预算收发 |
 
 好处：帧格式与「什么算通过」可以在主机上逐字节验证，板上只剩网络不确定性。
 
@@ -54,23 +54,23 @@ vless: 79 checks, 0 failures
 
 | 套件 | 契约 |
 |---|---|
-| `test_check` | `ni_result_t` → `ni_check_state_t` 一一映射；`UNSUPPORTED` / `CONFIG_ERROR` 永不落入 `INVALID`；设备侧失败（离线 / OOM）不计入节点失败计数；超时与复检间隔被 clamp 到允许区间；失败阈值前节点停在 `RETEST`，不会一次超时就删除 |
+| `test_check` | `pi_result_t` → `pi_check_state_t` 一一映射；`UNSUPPORTED` / `CONFIG_ERROR` 永不落入 `INVALID`；设备侧失败（离线 / OOM）不计入节点失败计数；超时与复检间隔被 clamp 到允许区间；失败阈值前节点停在 `RETEST`，不会一次超时就删除 |
 | `test_sched` | 并发 clamp 1..2；离线时不认领任何节点（`BLOCKED_OFFLINE`）；优先级 → 到期的复检 → FIFO → 指纹的稳定选择顺序；看门狗把超期 in-flight 节点交回；空队列返回 `EMPTY` |
 | `test_node` | 代理 URI 解析：http / https / socks4 / socks4a / socks5；无 scheme 的行（含裸 `host:port`）判 `CONFIG_ERROR` 并注明 `no scheme`；`tls=1` 与 `security=` 的 TLS 判定；`user:pass` 百分号解码；封装传输与 REALITY 标 `UNSUPPORTED`；外来 scheme 标 `NOT_TARGET` |
-| `test_l3` | 只在「2xx + 正文含 `nodeinsp-ok` + 正文完整」时判 OK；分块编码与 Content-Length 两种长度语义；token 跨 recv 边界仍能匹配；captive portal 的 200、3xx、407、5xx 分别归类；头部超限、非 HTTP 响应判 `PROTOCOL_ERROR`；超预算判 `TIMEOUT` 而不是 OK |
+| `test_l3` | 只在「2xx + 正文含 `proxyinsp-ok` + 正文完整」时判 OK；分块编码与 Content-Length 两种长度语义；token 跨 recv 边界仍能匹配；captive portal 的 200、3xx、407、5xx 分别归类；头部超限、非 HTTP 响应判 `PROTOCOL_ERROR`；超预算判 `TIMEOUT` 而不是 OK |
 
 ## 4. 关键判定（锁定在测试里，不是口头承诺）
 
 1. **L3 才算 VALID。** 只完成握手（L2）的节点停在 `RETEST`/失败分类，无法进入
    有效节点库（PRD §6.2）。
-2. **UNCERTAIN 不等于 DEAD。** 设备自身离线或内存不足时，`ni_check_apply()`
+2. **UNCERTAIN 不等于 DEAD。** 设备自身离线或内存不足时，`pi_check_apply()`
    不推进失败计数，节点状态保持不变（PRD §6.3）。
 3. **UNSUPPORTED / CONFIG_ERROR 是终态。** 不对无法检测的模式反复重试
    （PRD §6.5）。
-4. **一次超时不删除节点。** 连续失败达到 `NI_CHECK_FAIL_THRESHOLD`（3）才转
+4. **一次超时不删除节点。** 连续失败达到 `PI_CHECK_FAIL_THRESHOLD`（3）才转
    `INVALID`；此前保持在 `RETEST` 与退避队列中。
 
-## 5. 设备侧传输层（`ni_tls.c`）
+## 5. 设备侧传输层（`pi_tls.c`）
 
 按已确认的路线（D：直接用 mbedTLS，而非 `esp_tls`）实现：
 
@@ -81,15 +81,15 @@ vless: 79 checks, 0 failures
 - 握手与读写共用 `started_ms + budget_ms` 预算，超预算返回超时而不是挂住
   `WANT_READ` 循环。
 - CA：IDF 的证书包只以 esp-tls attach 函数暴露，不提供 PEM 符号，因此设备使用
-  可选的 pinned PEM（`ni_tls_ca_pem`，weak 符号，默认 NULL）。没有 CA 时验证状态
+  可选的 pinned PEM（`pi_tls_ca_pem`，weak 符号，默认 NULL）。没有 CA 时验证状态
   记 `skipped`，与 D4 的默认策略一致，不把设备自身缺 CA 记成节点故障。
 
 ## 6. 尚未验证（需 IDF 环境或实板）
 
 - `idf.py build`（本机没有 ESP-IDF；见 `phase-1-build.md` 的构建步骤）。
-- `ni_tls.c` 的真实握手：需在板上对已知可用的 VLESS/Trojan 节点跑一次
+- `pi_tls.c` 的真实握手：需在板上对已知可用的 VLESS/Trojan 节点跑一次
   L1→L3，并在 `/api` 检测历史里看到 `reach=proxy`。
-- `ni_tls_ca_pem` 未被填充时 `verify=true` 的行为：预期该配置下所有 TLS 节点
+- `pi_tls_ca_pem` 未被填充时 `verify=true` 的行为：预期该配置下所有 TLS 节点
   都不能通过验证，属于配置错误而非节点错误，需在板上确认 UI 的提示。
 - 检测器的板上内存峰值：一次检查预期占用为 mbedTLS 上下文 + 16 KB 记录缓冲，
   需用 `heap_caps_get_largest_free_block()` 在检测前后采样确认。

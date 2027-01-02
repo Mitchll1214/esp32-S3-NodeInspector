@@ -1,7 +1,7 @@
--- Node Inspector — Cloudflare D1 schema (reference backend).
+-- ProxyInspector — Cloudflare D1 schema (reference backend).
 --
 -- Apply with:
---   npx wrangler d1 execute nodeinspector --file=cloud/schema.sql --remote
+--   npx wrangler d1 execute proxyinspector --file=cloud/schema.sql --remote
 --
 -- Design notes that the firmware depends on (see docs/api/CLOUD_API.md):
 --   * records are keyed by (device, seq) so a replayed batch is idempotent

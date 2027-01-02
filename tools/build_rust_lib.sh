@@ -3,8 +3,8 @@
 #
 #   sh tools/build_rust_lib.sh [--target T] [--out DIR] [--debug]
 #
-# Produces `libnodeinsp_core.a` and regenerates `nodeinsp/ffi.h`. ESP-IDF links
-# the archive into the firmware (firmware/components/nodeinsp_core/CMakeLists.txt).
+# Produces `libproxyinsp_core.a` and regenerates `proxyinsp/ffi.h`. ESP-IDF links
+# the archive into the firmware (firmware/components/proxyinsp_core/CMakeLists.txt).
 #
 # Host tests do not come through here: they run `cargo test` against the rlib,
 # which is what keeps the crate dependency-free and std-testable. That is also
@@ -23,23 +23,23 @@
 # compile core/alloc from rust-src. CI installs that toolchain in the build job.
 #
 # Options:
-#   --target T   Rust target triple (default $NI_RUST_TARGET or
+#   --target T   Rust target triple (default $PI_RUST_TARGET or
 #                xtensa-esp32s3-none-elf)
-#   --out DIR    where libnodeinsp_core.a lands (default
-#                firmware/components/nodeinsp_core/lib/<target>/)
+#   --out DIR    where libproxyinsp_core.a lands (default
+#                firmware/components/proxyinsp_core/lib/<target>/)
 #   --debug      build unoptimised (default: release)
 #
-# The archive is committed under firmware/components/nodeinsp_core/lib/<target>/
+# The archive is committed under firmware/components/proxyinsp_core/lib/<target>/
 # so a checkout without the Xtensa toolchain still links. Re-run this script
-# (CI does) whenever rust/nodeinsp-core changes; `git status` shows a stale
+# (CI does) whenever rust/proxyinsp-core changes; `git status` shows a stale
 # archive.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 RUST_DIR="$ROOT/rust"
-CRATE="nodeinsp-core"
+CRATE="proxyinsp-core"
 
-TARGET="${NI_RUST_TARGET:-xtensa-esp32s3-none-elf}"
+TARGET="${PI_RUST_TARGET:-xtensa-esp32s3-none-elf}"
 OUT=""
 PROFILE="release"
 
@@ -54,7 +54,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$OUT" ]; then
-  OUT="$ROOT/firmware/components/nodeinsp_core/lib/$TARGET"
+  OUT="$ROOT/firmware/components/proxyinsp_core/lib/$TARGET"
 fi
 
 CARGO="${CARGO:-cargo}"
@@ -137,7 +137,7 @@ RELEASE_FLAG="--release"
 # flag forwarded after `--`. With `-Z build-std` the rustc-level flag makes
 # rustc see core/alloc only as `.rmeta` and fail with "crate `core` required
 # to be available in rlib format"; the cargo-level flag compiles them as rlib
-# and also places the archive at target/<triple>/<profile>/libnodeinsp_core.a
+# and also places the archive at target/<triple>/<profile>/libproxyinsp_core.a
 # (the rustc-level flag leaves it only in target/.../build/<crate>/<hash>/out).
 # `-C panic=abort` after `--` still applies to the final crate only.
 set -- --manifest-path "$RUST_DIR/Cargo.toml" -p "$CRATE" \
@@ -151,7 +151,7 @@ else
   "$CARGO" rustc "$@" -- -C panic=abort
 fi
 
-ARCHIVE="$RUST_DIR/target/$TARGET/$PROFILE/libnodeinsp_core.a"
+ARCHIVE="$RUST_DIR/target/$TARGET/$PROFILE/libproxyinsp_core.a"
 if [ ! -f "$ARCHIVE" ]; then
   echo "build_rust_lib: expected archive not found: $ARCHIVE" >&2
   ls -la "$RUST_DIR/target/$TARGET/$PROFILE" 2>/dev/null >&2 || true
@@ -159,5 +159,5 @@ if [ ! -f "$ARCHIVE" ]; then
 fi
 
 mkdir -p "$OUT"
-cp "$ARCHIVE" "$OUT/libnodeinsp_core.a"
-echo "wrote $OUT/libnodeinsp_core.a"
+cp "$ARCHIVE" "$OUT/libproxyinsp_core.a"
+echo "wrote $OUT/libproxyinsp_core.a"

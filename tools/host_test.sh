@@ -1,4 +1,4 @@
-# Host test build for nodeinsp_core.
+# Host test build for proxyinsp_core.
 #
 #   sh tools/host_test.sh            # finds cc / gcc / clang on PATH
 #   CC=/path/to/gcc sh tools/host_test.sh
@@ -7,8 +7,8 @@
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-CORE="$ROOT/firmware/components/nodeinsp_core"
-OUT="${TMPDIR:-/tmp}/nodeinsp_host_test"
+CORE="$ROOT/firmware/components/proxyinsp_core"
+OUT="${TMPDIR:-/tmp}/proxyinsp_host_test"
 mkdir -p "$OUT"
 
 if [ -z "${CC:-}" ]; then

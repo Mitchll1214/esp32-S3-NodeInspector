@@ -1,14 +1,14 @@
 #:schema node_modules/wrangler/config-schema.json
-name = "nodeinspector-cloud"
+name = "proxyinspector-cloud"
 main = "src/index.js"
 compatibility_date = "2024-11-01"
 
 # D1 binding used by src/index.js (env.DB). Create the database with:
-#   npx wrangler d1 create nodeinspector
+#   npx wrangler d1 create proxyinspector
 # and paste the id printed by that command below.
 [[d1_databases]]
 binding = "DB"
-database_name = "nodeinspector"
+database_name = "proxyinspector"
 database_id = "00000000-0000-0000-0000-000000000000"
 
 [observability]

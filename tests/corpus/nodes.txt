@@ -1,4 +1,4 @@
-# Node Inspector phase-2 corpus (TXT container)
+# ProxyInspector phase-2 corpus (TXT container)
 #
 # Hand-trimmed from public proxy-list shapes so every branch the device
 # parser claims to handle appears at least once. Passwords are synthetic; hosts
@@ -6,7 +6,7 @@
 # resolves or reaches a real proxy.
 #
 # Expected classification is recorded in corpus_expected.json next to this
-# file and checked by firmware/components/nodeinsp_core/test/test_corpus.c.
+# file and checked by firmware/components/proxyinsp_core/test/test_corpus.c.
 
 # --- HTTP: supported set -------------------------------------------------
 http://user:pass@http-auth.example.com:8080#HTTP-AUTH

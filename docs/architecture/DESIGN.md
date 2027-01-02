@@ -66,20 +66,20 @@ firmware/
   sdkconfig.defaults             # N16R8：16MB flash / Octal 8MB PSRAM / 16 socket
   partitions.csv                 # nvs, factory 7MB（单应用槽，无 OTA）, littlefs 8.81MB
   components/
-    nodeinsp_core/               # 纯 C11，零 ESP-IDF 依赖 —— 可在 PC 上测试
-      include/nodeinsp/*.h       # json subparse node check l3 sched fetch
+    proxyinsp_core/               # 纯 C11，零 ESP-IDF 依赖 —— 可在 PC 上测试
+      include/proxyinsp/*.h       # json subparse node check l3 sched fetch
                                  # collect cache probe cloud
                                  # state_machine
       src/
       test/                      # 13 个主机测试套件（不依赖框架，自写断言）
   main/                          # 设备层（C/C++）：只做 I/O 与调度
-    app_main.c  ni_wifi.cpp  ni_tls.c  ni_http_client.cpp  ni_fetch.c
-    ni_store.cpp  ni_config.c  ni_state.c  ni_hwinfo.c  ni_diag.c
-    ni_collector.c  ni_checker.c  ni_checker_exec.c  ni_probe.c
-    ni_sources_api.c  ni_cloud.c  ni_web.cpp
+    app_main.c  pi_wifi.cpp  pi_tls.c  pi_http_client.cpp  pi_fetch.c
+    pi_store.cpp  pi_config.c  pi_state.c  pi_hwinfo.c  pi_diag.c
+    pi_collector.c  pi_checker.c  pi_checker_exec.c  pi_probe.c
+    pi_sources_api.c  pi_cloud.c  pi_web.cpp
 rust/
-  Cargo.toml                     # workspace：成员只有 nodeinsp-core
-  nodeinsp-core/                 # 同一套判定模型的 Rust 实现：no_std、零三方依赖、禁 unsafe
+  Cargo.toml                     # workspace：成员只有 proxyinsp-core
+  proxyinsp-core/                 # 同一套判定模型的 Rust 实现：no_std、零三方依赖、禁 unsafe
     src/                         # node subparse base64 clash json fixed crc32
                                  # check sched store api
     tests/                       # 语料回归（与 C 版共用同一份期望结果）
@@ -88,7 +88,7 @@ docs/                            # 本目录
 ```
 
 约定：
-- **解析/指纹/状态机/协议头构造/失败分类全部放 `nodeinsp_core`**（C 版由固件直接调用，Rust 版是等价实现），ESP-IDF 层只做 I/O（socket、TLS）。这样“机制正确性”可以在没有开发板的机器上被证明。
+- **解析/指纹/状态机/协议头构造/失败分类全部放 `proxyinsp_core`**（C 版由固件直接调用，Rust 版是等价实现），ESP-IDF 层只做 I/O（socket、TLS）。这样“机制正确性”可以在没有开发板的机器上被证明。
 - 两份核心都不 include 任何 `esp_*` 头；C 版 `cc -I include test/*.c src/*.c`、Rust 版 `cargo test` 都能在主机上跑。
 - 不做 OTA：分区表只有一个 `factory` 应用槽，升级一律 USB 重烧整片镜像。
 
@@ -120,10 +120,10 @@ detect task (并发1, 后台可调2)
 typedef struct {
   protocol_id_t id;
   const char *version;
-  ni_support_t (*support)(const ni_node_t *n, char *why, size_t cap);  /* 返回本机支持与否 */
-  ni_result_t  (*check)(ni_netif_t *net, const ni_node_t *n,
-                        const ni_check_req_t *req, ni_check_out_t *out);
-} ni_protocol_vt;
+  pi_support_t (*support)(const pi_node_t *n, char *why, size_t cap);  /* 返回本机支持与否 */
+  pi_result_t  (*check)(pi_netif_t *net, const pi_node_t *n,
+                        const pi_check_req_t *req, pi_check_out_t *out);
+} pi_protocol_vt;
 ```
 - 测试目标：`targets[]`（后台可配，≥3 个），按成功率加权轮换；`generate_204` 与 `GET /` 两种校验方式。
 
@@ -138,8 +138,8 @@ VALID → node_cache(LittleFS, 按协议分文件, 带版本头) → upload_queu
 
 | 位置 | 内容 | 说明 |
 |---|---|---|
-| NVS (`ni_cfg`) | Wi-Fi、后台参数、数据源列表、API 地址/Token 引用、协议开关 | 配置版本号，写入"双缓冲 + 版本"防掉电半写 |
-| NVS (`ni_sec`) | API Token、Wi-Fi 密码 | `nvs` 未开加密则**至少不明文入日志**；文档说明启 `CONFIG_NVS_ENCRYPTION` 的方式 |
+| NVS (`pi_cfg`) | Wi-Fi、后台参数、数据源列表、API 地址/Token 引用、协议开关 | 配置版本号，写入"双缓冲 + 版本"防掉电半写 |
+| NVS (`pi_sec`) | API Token、Wi-Fi 密码 | `nvs` 未开加密则**至少不明文入日志**；文档说明启 `CONFIG_NVS_ENCRYPTION` 的方式 |
 | LittleFS | `nodes/<proto>.dat`（有效代理条目+统计）、`progress.json`、`sync_queue/<n>.json`、`history.ndjson`（环形，上限 5 万行/2MB） | 掉电一致性：写 `.tmp` + rename |
 | 内存 | 去重 LRU（指纹→状态）、检测队列（有界 200）、DEAD_CACHE（失败配置记忆） | 队列/缓存有硬上限，满了背压而非增长 |
 
@@ -182,7 +182,7 @@ POST /v1/heartbeat              → {server_time}
 
 ## 10. 可测试性设计（D5 / D9 的关键）
 
-1. `nodeinsp_core` 主机测试：URI 解析（4 协议 × 支持/不支持/坏配置）、指纹、状态机（含掉电语义）、VMess AEAD **用 RFC 测试向量 + 与 PC 参考实现的已知向量对照**、失败分类决策表。
+1. `proxyinsp_core` 主机测试：URI 解析（4 协议 × 支持/不支持/坏配置）、指纹、状态机（含掉电语义）、VMess AEAD **用 RFC 测试向量 + 与 PC 参考实现的已知向量对照**、失败分类决策表。
 2. 离线语料：`tests/corpus/` 存放**手工裁剪**的真实代理条目样本（脱敏 UUID），阶段 2 交付；`scripts/analyze_corpus.mjs` 离线统计。
 3. 网络路径（TLS、代理访问）必须上板验证：每阶段给出“板上验收脚本/步骤 + 预期输出”，结果由用户回贴日志后我归档到 `docs/testing/`。
 4. 不做任何“模拟代理/假检测结果”冒充验收（PRD 十六 / 十七-14）。

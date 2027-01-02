@@ -68,10 +68,10 @@
 - **走线**：标准 AEAD（VDLX/VMess AES-128-GCM）请求头，`esp_aes_gcm` 硬件加速；`KDF`= HMAC-SHA256 自实现（mbedTLS 有原语）；传输 `tcp / ws`，TLS 由 `esp_tls` 承担；响应头为 AEAD，随后是明文 HTTP 响应。
 - **风险**：① 协议头实现细节多（时间戳容差 ±30s、aid 兼容、length 字段），需要精确的单测向量对照 PC 端 mihomo 的结果；② 旧 non-AEAD VMess 不实现（明确标 UNSUPPORTED）；③ 时钟必须通过 SNTP 同步，否则 headers 被拒。
 - **结论**：模式清单：`tcp / tcp+tls / ws / ws+tls`，**仅 aid=0 的 AEAD**。
-- **实现现状（已对齐）**：`ni_checker_exec.c` 的 `check_vmess` 接收 `ws_rx_t *`，AEAD 帧的每一次
+- **实现现状（已对齐）**：`pi_checker_exec.c` 的 `check_vmess` 接收 `ws_rx_t *`，AEAD 帧的每一次
   写走 `ws_send`、每一次读走 `ws_read`，与 VLESS/Trojan 共用同一套 WS 帧封装/解包（帧边界与
-  协议边界无关，`ws_rx_t` 跨请求与响应全程持有状态）；`ni_exec_supported()` 由原来的仅
-  `NI_TRANSPORT_NONE` 放宽为 `NONE | WS`。`chacha20-poly1305` 与 `alterId > 0` 仍为 UNSUPPORTED。
+  协议边界无关，`ws_rx_t` 跨请求与响应全程持有状态）；`pi_exec_supported()` 由原来的仅
+  `PI_TRANSPORT_NONE` 放宽为 `NONE | WS`。`chacha20-poly1305` 与 `alterId > 0` 仍为 UNSUPPORTED。
 
 ### C.5 Hysteria2
 
@@ -85,7 +85,7 @@
   2. 即便密钥可得，仍需 QUIC v1 帧/握手 + H3 HEADERS + 最小 QPACK + `SETTINGS_HYSTERIA_AUTH` + BBR，
      远超时间盒且无法在主机侧验证。
   3. 因此 `node.c::classify()` 对 Hysteria2 **永久**返回 `UNSUPPORTED`、reason `quic (cloud required)`，
-     由 `cloud.h` 的云端结果回填链路（`ni_cloud_parse_results`）补充状态；绝不返回 INVALID/CONFIG_ERROR。
+     由 `cloud.h` 的云端结果回填链路（`pi_cloud_parse_results`）补充状态；绝不返回 INVALID/CONFIG_ERROR。
 
 ## E. 阶段计划、依赖与验收计划
 

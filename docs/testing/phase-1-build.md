@@ -1,4 +1,4 @@
-# Node Inspector — build notes
+# ProxyInspector — build notes
 
 Three kinds of build, cheapest first. Only the third needs the ESP-IDF
 toolchain; the project installs nothing on its own (decision D9 in
@@ -33,7 +33,7 @@ not be committed.
 ST="$TMPDIR/stubs"
 for f in firmware/main/*.c; do
   gcc -fsyntax-only -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-comment \
-      -I"$ST" -Ifirmware/main -Ifirmware/components/nodeinsp_core/include "$f"
+      -I"$ST" -Ifirmware/main -Ifirmware/components/proxyinsp_core/include "$f"
 done
 ```
 
@@ -51,7 +51,7 @@ idf.py -p COMx flash monitor     # Linux usually /dev/ttyACM0
 
 What the build must show:
 
-- `App "nodeinspector"` fits the single 7 MB `factory` slot (`partitions.csv`); OTA is not supported.
+- `App "esp32-s3-proxy-inspector"` fits the single 7 MB `factory` slot (`partitions.csv`); OTA is not supported.
 - `Target: esp32s3`, flash 16 MB, `SPI RAM: Enabled, Octal`.
 - No warnings from `firmware/main/*.c` (the component is built with `-Wall
   -Wextra`).
@@ -65,5 +65,5 @@ clean build directory.
 | Risk | Symptom | Handling |
 |---|---|---|
 | ESP-IDF version drift | `esp_http_client` / `esp_random` include paths differ | default is IDF 5.5 LTS; adjust the `#include` not the logic |
-| `esp_psram_get_size` signature | a different header in older IDF | it is a one-line call in `ni_hwinfo.c` |
+| `esp_psram_get_size` signature | a different header in older IDF | it is a one-line call in `pi_hwinfo.c` |
 | LVGL/assets | none used in stage 1 | — |

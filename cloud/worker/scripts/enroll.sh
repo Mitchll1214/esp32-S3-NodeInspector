@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Enrol a device into the Node Inspector cloud database.
+# Enrol a device into the ProxyInspector cloud database.
 #
 #   ./enroll.sh <device_name> <token> [--remote]
 #
@@ -42,7 +42,7 @@ SQL="INSERT INTO devices (name, token_hash, enabled, created_at, cfg_version)
 
 cd "$(dirname "$0")/.."
 echo "enrolling '$NAME' ($SCOPE) ..."
-npx --yes wrangler d1 execute nodeinspector --command "$SQL" $SCOPE
+npx --yes wrangler d1 execute proxyinspector --command "$SQL" $SCOPE
 
 echo "done. In the device web admin set:"
 echo "  api_base_url = (your worker URL)"

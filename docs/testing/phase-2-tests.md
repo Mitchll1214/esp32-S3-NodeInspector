@@ -12,9 +12,9 @@ CC=/path/to/gcc sh tools/host_test.sh
 
 - 工具链：w64devkit GCC 16.2.0（仅本次会话临时目录，不写入仓库，不安装到系统）
 - 编译选项：`-std=c11 -O1 -Wall -Wextra -Werror`
-- 产物：`$TMPDIR/nodeinsp_host_test/`，仓库保持干净
-- 测试源码：`firmware/components/nodeinsp_core/test/test_*.c`
-- 被测源码：`firmware/components/nodeinsp_core/src/*.c`（纯 C，无 ESP-IDF 依赖）
+- 产物：`$TMPDIR/proxyinsp_host_test/`，仓库保持干净
+- 测试源码：`firmware/components/proxyinsp_core/test/test_*.c`
+- 被测源码：`firmware/components/proxyinsp_core/src/*.c`（纯 C，无 ESP-IDF 依赖）
 
 当前结果（8 个套件，561 项断言，全部通过）：
 
@@ -34,9 +34,9 @@ subparse: 126 checks, 0 failures
 | 套件 | 契约 |
 |---|---|
 | `test_json` | 有界 JSON 解析（池 + arena），超限返回失败而不是越界 |
-| `test_node` | 四协议解析进同一 `ni_node_t`；「识别但不可检测」必须 `UNSUPPORTED` 而不是 `CONFIG_ERROR`；`ss://` 等为 `NOT_TARGET`，永不进检测队列 |
+| `test_node` | 四协议解析进同一 `pi_node_t`；「识别但不可检测」必须 `UNSUPPORTED` 而不是 `CONFIG_ERROR`；`ss://` 等为 `NOT_TARGET`，永不进检测队列 |
 | `test_subparse` | AUTO 自动识别 TXT/BASE64/JSON/YAML；分块边界不改变结果；README/markdown/HTML 正文被忽略；各状态桶之和恒等于 `candidates` |
-| `test_collect` | 只有 `NI_NODE_OK` 进入 sink；`known` 备忘抑制未变更的重复入库、放行变更后的配置；单行被拒不影响后续条目 |
+| `test_collect` | 只有 `PI_NODE_OK` 进入 sink；`known` 备忘抑制未变更的重复入库、放行变更后的配置；单行被拒不影响后续条目 |
 | `test_fetch` | ETag / Last-Modified / 内容哈希的增量判定；退避与重试；单源失败隔离 |
 | `test_cache`（`cache.c`） | LittleFS 之上的节点缓存、去重表、断点读写 |
 | `test_state_machine` | 上电必 IDLE；断电不恢复 RUNNING；停止超时兜底；错误恢复不自动运行 |
@@ -98,7 +98,7 @@ TCP+TLS、WS+TLS（`aes-128-gcm`）。
 
 - `idf.py build` 与实板烧录（见 `docs/testing/phase-1-build.md`、
   `docs/testing/phase-1-board.md`）。
-- 设备侧 `ni_fetch` / `ni_collector` 走真实 `esp_http_client` 的下载路径：
+- 设备侧 `pi_fetch` / `pi_collector` 走真实 `esp_http_client` 的下载路径：
   主机只验证了纯 C 的判定逻辑，HTTP 传输层在板上验证。
 - 真实 GitHub 订阅的覆盖率：语料是裁剪样本，不代表全部野生态。接入真实数据源
   后应以 `/api/collect/stats` 的统计回填本节。

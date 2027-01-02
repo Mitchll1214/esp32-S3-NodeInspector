@@ -70,8 +70,8 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
 # optional (a pinned PEM may be configured instead).
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
-# Explicit buffer ceiling (ni_tls.c documents this as coming from sdkconfig,
-# not from the Kconfig default): 16 KB in/out, matching NI_TLS_IN_MAX.
+# Explicit buffer ceiling (pi_tls.c documents this as coming from sdkconfig,
+# not from the Kconfig default): 16 KB in/out, matching PI_TLS_IN_MAX.
 CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=16384
 CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=16384
 # Do not retain the peer certificate after the handshake: several KB of

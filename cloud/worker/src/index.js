@@ -1,5 +1,5 @@
 /**
- * Node Inspector — Cloudflare Worker reference backend.
+ * ProxyInspector — Cloudflare Worker reference backend.
  *
  * This is a *reference* implementation of the cloud API the firmware talks
  * to (docs/api/CLOUD_API.md). It is deliberately small and dependency-free:
@@ -390,7 +390,7 @@ export default {
     const path = url.pathname.replace(/\/+$/, "");
 
     if (path === "/health") {
-      return json(200, { ok: true, service: "nodeinspector-cloud" });
+      return json(200, { ok: true, service: "proxyinspector-cloud" });
     }
 
     const m = /^\/api\/v1\/device\/([a-z_]+)$/.exec(path);

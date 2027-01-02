@@ -1,4 +1,4 @@
-# 云端 API 契约（Node Inspector v2）
+# 云端 API 契约（ProxyInspector v2）
 
 固件与云端之间的**通信只有一个方向**：设备 → 云端。**保存与删除共用同一个写入地址**，
 设备不拉取任何云端配置或数据——本文档按「你要写的 CF Worker」组织，可以直接照着实现。
@@ -66,7 +66,7 @@
 - **响应格式**：`{"ok":true,...}` 或 `{"ok":false,"error":"..."}`，**UTF-8 JSON**。
 - **超时**：设备 15 秒，超过算网络失败并重试。
 - **幂等**：以 `(device, seq)` 为主键，重放同一批不会产生重复行。
-- **重试语义**（设备侧 `ni_cloud_classify_status`）：
+- **重试语义**（设备侧 `pi_cloud_classify_status`）：
   - `2xx` + `ok:true` → 成功，本地删除；
   - `2xx` + `ok:false` → **按永久拒绝处理**：设备删掉这批（避免一条毒数据堵死队列），
     并在 Web 后台「最近状态」里显示 `rejected`；
@@ -91,7 +91,7 @@ Accept: application/json
 ```json
 {
   "v": 2,
-  "device": "ni-one",
+  "device": "pi-one",
   "seq": 41,
   "kind": "checks",
   "count": 10,
@@ -176,7 +176,7 @@ Accept: application/json
 | `reason` | string | 失败原因或成功说明，≤47 字符，日志安全，**不含密钥** |
 | `checked_at` | int | unix 秒；上面示例里同时也给了 `checkedAt` 别名，以 `checked_at` 为准 |
 
-`state` 取值（与固件 `ni_check_state_t` 一一对应）：
+`state` 取值（与固件 `pi_check_state_t` 一一对应）：
 `pending, checking, valid, retest, invalid, unsupported, config_error, network_error,
 auth_failed, timeout, tls_error, remote_error`
 
@@ -224,7 +224,7 @@ auth_failed, timeout, tls_error, remote_error`
 
 ```json
 {
-  "device": "ni-one",
+  "device": "pi-one",
   "uptime_s": 3600,
   "fw": "1.0.0",
   "ip": "192.168.1.42",
@@ -361,7 +361,7 @@ export default {
 2. 在 `devices` 表登记设备：
    ```sql
    INSERT INTO devices (name, token_hash, enabled, created_at, cfg_version)
-   VALUES ('ni-one', '<sha256 hex of token>', 1, unixepoch(), 0);
+   VALUES ('pi-one', '<sha256 hex of token>', 1, unixepoch(), 0);
    ```
 3. Web 后台「配置」页填写写入地址与令牌（写入地址填你的保存/删除端点），
    `batch_upload_size` 按额度选 10 / 50 / 100，保存后点「立即同步」刷新队列。

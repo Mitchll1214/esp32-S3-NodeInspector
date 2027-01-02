@@ -1,4 +1,4 @@
-## Managed components for the Node Inspector firmware.
+## Managed components for the ProxyInspector firmware.
 ##
 ## The ESP-IDF core does not ship LittleFS. joltwallet/esp_littlefs is the
 ## maintained port; the version is pinned so a future release cannot change the

@@ -23,7 +23,7 @@ Actions 页面选 `firmware` → Run workflow，CI 在 Linux + ESP-IDF 容器里
 
 - GitHub Release 的 tag 和标题；
 - 写进固件的 `PROJECT_VER`（真机 `/api/version` 与 Web 后台的 `fw.version` 直接可见）；
-- 启动日志首行的提交号（`NI_GIT_COMMIT`），与版本号里的 SHA 一致。
+- 启动日志首行的提交号（`PI_GIT_COMMIT`），与版本号里的 SHA 一致。
 
 同一个提交重复构建：**覆盖**同名 tag 与 Release，附件替换成最新那次的产物；
 不同提交各留一个 Release，历史全部保留。
@@ -39,8 +39,8 @@ push / PR / 打 tag 都不会自动触发，避免每次提交都消耗 CI 时�
 
 | 文件 | 用途 |
 | --- | --- |
-| `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：从 0x0 起、按 16 MB 填满的合并镜像，含 bootloader、分区表和应用 |
-| `nodeinspector.elf` / `nodeinspector.map` | 串口崩溃 backtrace 的地址反解，必须与镜像同一次构建 |
+| `esp32-s3-proxy-inspector-factory-16MB.bin` | **整片烧录（USB）**：从 0x0 起、按 16 MB 填满的合并镜像，含 bootloader、分区表和应用 |
+| `esp32-s3-proxy-inspector.elf` / `esp32-s3-proxy-inspector.map` | 串口崩溃 backtrace 的地址反解，必须与镜像同一次构建 |
 | `build-info.txt` | 版本号、提交、IDF 版本、构建序号对照 |
 
 不再产出分片 `bootloader.bin` 等单体 bin 与 `flasher_args.json`：
@@ -55,7 +55,7 @@ Windows / macOS / Linux 都需要 Python + esptool：
 ```sh
 pip install esptool
 esptool.py --chip esp32s3 -p <PORT> -b 460800 \
-  write_flash 0x0 nodeinspector-factory-16MB.bin
+  write_flash 0x0 esp32-s3-proxy-inspector-factory-16MB.bin
 ```
 
 `<PORT>` 在 Windows 上是 `COM3` 之类，在 macOS 上是 `/dev/cu.usbserial-*`，
@@ -75,7 +75,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ```sh
 esptool.py --chip esp32s3 -p <PORT> -b 460800 \
-  write_flash 0x0 nodeinspector-factory-16MB.bin
+  write_flash 0x0 esp32-s3-proxy-inspector-factory-16MB.bin
 ```
 
 > 注意：整片烧录会覆盖 `nvs`（Wi-Fi 凭据、后台密码、数据源、云端设置）和
@@ -85,7 +85,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ## 5. 第一次上电
 
-1. 设备广播**开放热点** **NodeInspector-XXXX**（`WIFI_AUTH_OPEN`，无密码）；
+1. 设备广播**开放热点** **ProxyInspector-XXXX**（`WIFI_AUTH_OPEN`，无密码）；
 2. 连上热点后浏览器打开 `http://192.168.4.1`，配 Wi-Fi 名称/密码与后台密码；
 3. 保存后设备立即切到 STA 连接（**无需重启**），热点随即关闭；
 4. 在同一网段访问 `http://<设备IP>/` 进入后台（用刚设的后台密码登录）；
@@ -102,9 +102,9 @@ CC=gcc sh tools/host_test.sh          # C 核心
 
 # Rust 核心静态库（固件链接的就是它）
 # 归档按目标架构编译，不能跨板共用；仓库里提交的是 CI 构建出的那一份。
-# 改过 rust/nodeinsp-core 之后必须重新生成，否则固件链接的是旧代码。
+# 改过 rust/proxyinsp-core 之后必须重新生成，否则固件链接的是旧代码。
 sh tools/build_rust_lib.sh            # 需要 esp-rs（espup install -t esp32s3）
-# 同时会重新生成 include/nodeinsp/ffi.h；只改导出时也可以单独跑：
+# 同时会重新生成 include/proxyinsp/ffi.h；只改导出时也可以单独跑：
 node tools/gen_ffi_header.mjs
 
 # 固件
@@ -113,8 +113,8 @@ cd firmware
 rm -f sdkconfig sdkconfig.old
 idf.py set-target esp32s3
 # 版本号与 CI 规则相同：v1.0-<7 位短 SHA>。不传 PROJECT_VER 时固件会落到默认值 "1"。
-export NI_GIT_COMMIT="$(git rev-parse --short=7 HEAD)"
-idf.py -DPROJECT_VER="v1.0-$NI_GIT_COMMIT" build
+export PI_GIT_COMMIT="$(git rev-parse --short=7 HEAD)"
+idf.py -DPROJECT_VER="v1.0-$PI_GIT_COMMIT" build
 idf.py -p <PORT> flash monitor
 ```
 
@@ -132,4 +132,4 @@ CI 里的命令与上面完全一致，唯一的差别是：CI 每次都会先�
 | 同一提交重跑后 Release 附件是旧的 | 看该次运行里 `创建 / 覆盖 Release` 步骤是否成功；同 tag 的发布会串行（`concurrency`），等前一次结束再重试 |
 | 管理器组件下载失败 | 缓存键含 `idf_component.yml`，重试一次；`joltwallet/littlefs` 版本已固定 |
 | 烧录后反复重启 | 多半是 PSRAM 配置：必须用 R8N16 板（八线 PSRAM），串口日志会打印 `SPIRAM` 初始化失败 |
-| 设备连不上 Wi-Fi | 串口日志看 `ni_wifi` 的失败原因；热点不会关闭，可重新进 192.168.4.1 重新配网 |
+| 设备连不上 Wi-Fi | 串口日志看 `pi_wifi` 的失败原因；热点不会关闭，可重新进 192.168.4.1 重新配网 |

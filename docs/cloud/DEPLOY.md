@@ -19,9 +19,9 @@
 ```bash
 cd cloud/worker
 npm install
-npx wrangler d1 create nodeinspector
+npx wrangler d1 create proxyinspector
 # 输出里会有一行 database_id，复制到 wrangler.toml 的 database_id =
-npx wrangler d1 execute nodeinspector --file=../schema.sql --remote
+npx wrangler d1 execute proxyinspector --file=../schema.sql --remote
 ```
 
 `schema.sql` 会建出 PRD §七 要求的全部表，并写入四条协议配置的初始行：
@@ -42,25 +42,25 @@ npx wrangler d1 execute nodeinspector --file=../schema.sql --remote
 
 ```bash
 npx wrangler deploy
-# 得到 https://nodeinspector-cloud.<你的账号>.workers.dev
+# 得到 https://proxyinspector-cloud.<你的账号>.workers.dev
 ```
 
 自检：
 
 ```bash
-curl https://nodeinspector-cloud.<账号>.workers.dev/health
-# {"ok":true,"service":"nodeinspector-cloud"}
+curl https://proxyinspector-cloud.<账号>.workers.dev/health
+# {"ok":true,"service":"proxyinspector-cloud"}
 ```
 
 ## 4. 登记设备
 
 ```bash
-./scripts/enroll.sh ni-one '一个至少24字符的随机令牌'
+./scripts/enroll.sh pi-one '一个至少24字符的随机令牌'
 ```
 
 脚本只把 `sha256(令牌)` 写进数据库。然后在设备 Web 后台「云端同步」里填：
 
-- `api_base_url` = `https://nodeinspector-cloud.<账号>.workers.dev`
+- `api_base_url` = `https://proxyinspector-cloud.<账号>.workers.dev`
 - `api_token` = 上面那个令牌
 
 保存后点「立即同步」。设备开机 20 秒后会先拉一次配置，之后按 `sync_interval_s` 周期拉取。
@@ -70,7 +70,7 @@ curl https://nodeinspector-cloud.<账号>.workers.dev/health
 ```sql
 -- 配置：只写你想改的字段，其余留 NULL（设备保留自己的值）
 INSERT INTO system_configs (device, version, batch_size, check_timeout_ms, sync_interval_s, updated_at)
-VALUES ('ni-one', 1, 100, 12000, 300, unixepoch())
+VALUES ('pi-one', 1, 100, 12000, 300, unixepoch())
 ON CONFLICT(device) DO UPDATE SET
   version = system_configs.version + 1,
   batch_size = excluded.batch_size,
@@ -82,8 +82,8 @@ ON CONFLICT(device) DO UPDATE SET
 INSERT INTO github_sources
   (device, source_id, name, url, type, parser, priority, enabled, fetch_interval_s, max_download, updated_at)
 VALUES
-  ('ni-one', 1, 'list-a', 'https://raw.githubusercontent.com/<user>/<repo>/main/list.txt', 'online', 'auto', 0, 1, 3600, 262144, unixepoch()),
-  ('ni-one', 2, 'sub-b',  'https://example.com/sub/base64.txt', 'online', 'auto', 1, 1, 7200, 262144, unixepoch());
+  ('pi-one', 1, 'list-a', 'https://raw.githubusercontent.com/<user>/<repo>/main/list.txt', 'online', 'auto', 0, 1, 3600, 262144, unixepoch()),
+  ('pi-one', 2, 'sub-b',  'https://example.com/sub/base64.txt', 'online', 'auto', 1, 1, 7200, 262144, unixepoch());
 ```
 
 > 每次修改 `system_configs` 记得 `version = version + 1`，方便在设备 `/api/cloud` 里核对。
@@ -91,9 +91,9 @@ VALUES
 ## 6. 查数据
 
 ```bash
-npx wrangler d1 execute nodeinspector --command "SELECT device, state, COUNT(*) n FROM nodes GROUP BY device, state" --remote
-npx wrangler d1 execute nodeinspector --command "SELECT device, kind, records, at FROM sync_logs ORDER BY id DESC LIMIT 20" --remote
-npx wrangler d1 execute nodeinspector --command "SELECT name, state, firmware, nodes_valid, last_seen FROM devices" --remote
+npx wrangler d1 execute proxyinspector --command "SELECT device, state, COUNT(*) n FROM nodes GROUP BY device, state" --remote
+npx wrangler d1 execute proxyinspector --command "SELECT device, kind, records, at FROM sync_logs ORDER BY id DESC LIMIT 20" --remote
+npx wrangler d1 execute proxyinspector --command "SELECT name, state, firmware, nodes_valid, last_seen FROM devices" --remote
 ```
 
 ## 7. 保留期
@@ -105,7 +105,7 @@ npx wrangler d1 execute nodeinspector --command "SELECT name, state, firmware, n
 ## 8. 本地调试
 
 ```bash
-npx wrangler d1 execute nodeinspector --file=../schema.sql --local
+npx wrangler d1 execute proxyinspector --file=../schema.sql --local
 wrangler dev --local
 # 本地时可在 wrangler.toml 的 [vars] 里临时加 ALLOW_ANON = "1" 免鉴权联调，
 # 生产环境不要设这个变量。

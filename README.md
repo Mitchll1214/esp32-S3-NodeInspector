@@ -1,4 +1,4 @@
-# ESP32-S3 Node Inspector
+# ESP32-S3 ProxyInspector
 
 把代理出口体检这件事，交给一个常年插在桌上、用浏览器管理的小盒子。
 
@@ -116,13 +116,13 @@
 
 ### 1. 烧录
 
-从 [Releases](https://github.com/Mitchll1214/esp32-S3-NodeInspector/releases) 下载
-`nodeinspector-factory-16MB.bin`（或按[从源码构建](#从源码构建)自己生成）：
+从 [Releases](https://github.com/Mitchll1214/esp32-s3-proxy-inspector/releases) 下载
+`esp32-s3-proxy-inspector-factory-16MB.bin`（或按[从源码构建](#从源码构建)自己生成）：
 
 ```sh
 pip install esptool
 esptool.py --chip esp32s3 -p <PORT> -b 460800 \
-  write_flash 0x0 nodeinspector-factory-16MB.bin
+  write_flash 0x0 esp32-s3-proxy-inspector-factory-16MB.bin
 ```
 
 `<PORT>`：Windows 如 `COM3`，macOS 如 `/dev/cu.usbserial-*`，Linux 如 `/dev/ttyUSB0`。
@@ -134,7 +134,7 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 
 ### 2. 配网
 
-1. 设备广播**开放热点**，SSID 形如 `NodeInspector-3F2A`（无密码）；
+1. 设备广播**开放热点**，SSID 形如 `ProxyInspector-3F2A`（无密码）；
 2. 连上后打开 <http://192.168.4.1>，填 Wi-Fi 名称 / 密码与**后台管理密码**；
 3. 保存后设备**立即**切到 STA 连接，热点关闭，无需重启；
 4. 在同一网段访问 `http://<设备IP>/`，用刚设的密码登录。
@@ -252,8 +252,8 @@ esptool.py --chip esp32s3 -p <PORT> -b 460800 \
 - **TLS 证书状态是独立结论。** 握手完成但证书链不被信任，记 `TLS_ERROR` 状态但 `reach = TLS`——
   它确实跑完了一次 TLS 会话，不能和「对端根本不是 TLS」混为一谈。
 - **分段计时。** 执行器分别记录首字节时间（TTFB）与总耗时，能区分「连不上」和「连上了很慢」。
-- **核心与设备层分离。** 判定逻辑有两份等价实现：`firmware/components/nodeinsp_core`（纯 C，
-  固件直接调用）与 `rust/nodeinsp-core`（`no_std`、零三方依赖、禁 `unsafe`）。两者都不依赖
+- **核心与设备层分离。** 判定逻辑有两份等价实现：`firmware/components/proxyinsp_core`（纯 C，
+  固件直接调用）与 `rust/proxyinsp-core`（`no_std`、零三方依赖、禁 `unsafe`）。两者都不依赖
   ESP-IDF，共用同一份语料期望结果，`tools/host_test.sh` 与 `cargo test` 都能在 PC 上逐条断言；
   设备层只做 I/O，然后把传输结果喂回核心。
 
@@ -367,6 +367,13 @@ Flash 布局见 [`firmware/partitions.csv`](firmware/partitions.csv)：
 保持 v1（升级后运营者配置的数据源不会丢）；`nodes.dat` / `seen.dat` 为 v2，因为指纹算法在
 v2 中把每个影响线路的字段都算进去了，旧指纹在新固件里永远不会再命中，留着只会占满代理表。
 
+> **从 Node Inspector 更名为 ProxyInspector 的兼容性**：设备内的持久化与协议标识已随更名一起
+> 更换——NVS 命名空间 `pxicfg`、缓存文件头 `pxisrc` / `pxinod` / `pxiseen` / `pxiprg`、
+> TLS DRBG 标签 `proxyinsp-tls`、L3 token `proxyinsp-ok`（内置检测走公共 204 端点，
+> 不使用 token；该 token 只出现在核心库测试与语料里）。旧固件升级到本版后：旧 NVS 命名空间
+> 里的配置读不到（表现为设备重新进入配网），`storage` 里的旧缓存文件因文件头不匹配会被整份
+> 忽略并重建。这是**有意不保留旧数据兼容**的取舍。
+
 NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密会让 IDF 的
 `nvs_sec_provider.c` 直接编译失败（`HMAC_EFUSE_KEY_ID out of range`）。
 
@@ -414,7 +421,7 @@ NVS **故意不加密**：本布局没有 `nvs_keys` 分区，开启 NVS 加密�
 --    唯一键 (device, fingerprint, checked_at) 让重复上传天然幂等
 CREATE TABLE IF NOT EXISTS node_checks_checks (
   id          BIGINT UNSIGNED  NOT NULL AUTO_INCREMENT COMMENT '自增主键',
-  device      VARCHAR(32)      NOT NULL COMMENT '设备名，固定为设备广播的热点名（NodeInspector-XXXX，由 MAC 派生，不可改）',
+  device      VARCHAR(32)      NOT NULL COMMENT '设备名，固定为设备广播的热点名（ProxyInspector-XXXX，由 MAC 派生，不可改）',
   fingerprint CHAR(8)          NOT NULL COMMENT '代理指纹，出口地址 + 协议参数的 crc32，8 位十六进制；不是 URI 本身',
   protocol    VARCHAR(16)      NOT NULL COMMENT '协议：http / https / socks4 / socks4a / socks5 / other',
   state       VARCHAR(16)      NOT NULL COMMENT '检测状态：valid / invalid / retest / timeout / auth_failed 等',
@@ -492,8 +499,8 @@ DELETE FROM node_checks_checks WHERE checked_at < UNIX_TIMESTAMP() - 30 * 86400;
 ```sh
 cd cloud/worker
 npm install
-npx wrangler d1 create nodeinspector      # 把 database_id 填进 wrangler.toml
-npx wrangler d1 execute nodeinspector --file=../schema.sql --remote
+npx wrangler d1 create proxyinspector      # 把 database_id 填进 wrangler.toml
+npx wrangler d1 execute proxyinspector --file=../schema.sql --remote
 npx wrangler deploy
 ```
 
@@ -506,8 +513,8 @@ npx wrangler deploy
 INSERT INTO github_sources
   (device, source_id, name, url, type, parser, priority, enabled, fetch_interval_s, max_download, updated_at)
 VALUES
-  ('ni-one', 1, 'list-a', 'https://raw.githubusercontent.com/<user>/<repo>/main/list.txt', 'online', 'auto', 0, 1, 3600, 262144, unixepoch()),
-  ('ni-one', 2, 'paste',  'local://', 'local', 'auto', 1, 1, 3600, 262144, unixepoch());
+  ('pi-one', 1, 'list-a', 'https://raw.githubusercontent.com/<user>/<repo>/main/list.txt', 'online', 'auto', 0, 1, 3600, 262144, unixepoch()),
+  ('pi-one', 2, 'paste',  'local://', 'local', 'auto', 1, 1, 3600, 262144, unixepoch());
 ```
 
 **固件只认 HTTP 契约**：换 Supabase、自建服务、任何能实现上表的东西都可以，
@@ -535,8 +542,8 @@ Release 标题与固件内的版本标识（真机 `GET /api/version` 可直接�
 
 | 文件 | 用途 |
 | --- | --- |
-| `nodeinspector-factory-16MB.bin` | **整片烧录（USB）**：`0x0` 起、按 16 MB 填满的合并镜像 |
-| `nodeinspector.elf` / `nodeinspector.map` | 崩溃 backtrace 地址反解 |
+| `esp32-s3-proxy-inspector-factory-16MB.bin` | **整片烧录（USB）**：`0x0` 起、按 16 MB 填满的合并镜像 |
+| `esp32-s3-proxy-inspector.elf` / `esp32-s3-proxy-inspector.map` | 崩溃 backtrace 地址反解 |
 | `build-info.txt` | 版本、提交、IDF 版本、构建序号 |
 
 不再产出分片 `bootloader.bin` 等单体 bin 与 `flasher_args.json`：内容已全部包含在 factory 镜像里。
@@ -550,8 +557,8 @@ cd firmware
 rm -f sdkconfig sdkconfig.old        # 从 sdkconfig.defaults 重新生成
 idf.py set-target esp32s3
 # 版本号与 CI 规则一致：v1.0-<7 位短 SHA>；不传时落到默认值 "1"
-export NI_GIT_COMMIT="$(git rev-parse --short=7 HEAD)"
-idf.py -DPROJECT_VER="v1.0-$NI_GIT_COMMIT" build
+export PI_GIT_COMMIT="$(git rev-parse --short=7 HEAD)"
+idf.py -DPROJECT_VER="v1.0-$PI_GIT_COMMIT" build
 idf.py -p <PORT> flash monitor
 ```
 
@@ -569,7 +576,7 @@ idf.py -p <PORT> flash monitor
 | `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` | 4 KB | 网络栈与 TLS 缓冲不能跨 PSRAM 总线 |
 | `CONFIG_LWIP_MAX_SOCKETS` | 16 | 后台 + 下载器 + 检测器 + 云上传 + DNS 并发 |
 | `CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240` | 240 | 显式固定，不依赖 Kconfig 默认值 |
-| `CONFIG_MBEDTLS_SSL_IN/OUT_CONTENT_LEN` | 16 KB | 与 `ni_tls.c` 的缓冲上限一致 |
+| `CONFIG_MBEDTLS_SSL_IN/OUT_CONTENT_LEN` | 16 KB | 与 `pi_tls.c` 的缓冲上限一致 |
 | `CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE` | 关 | 每个连接省下数 KB 内部 RAM |
 | `CONFIG_HEAP_POISONING_COMPREHENSIVE` | 开 | 临时：用于定位一次写悬垂指针的崩溃，问题确认后可关 |
 
@@ -587,7 +594,7 @@ CC=/path/to/gcc sh tools/host_test.sh # 指定编译器
 ```
 
 - 编译选项：`-std=c11 -O1 -g -Wall -Wextra -Werror`；目标文件写入 `$TMPDIR`，不污染仓库
-- 13 个功能套件（`test/*.c`，另有 `ni_test.h` 断言头，不计入套件数）
+- 13 个功能套件（`test/*.c`，另有 `pi_test.h` 断言头，不计入套件数）
 
 | 套件 | 覆盖 |
 | --- | --- |
@@ -614,7 +621,7 @@ cd rust && cargo test                 # 单测 + tests/corpus.rs 语料回归
 cd rust && cargo clippy --all-targets -- -D warnings
 ```
 
-Rust 侧同样带语料回归（`rust/nodeinsp-core/tests/corpus_cases.json`），与 C 版共用同一份
+Rust 侧同样带语料回归（`rust/proxyinsp-core/tests/corpus_cases.json`），与 C 版共用同一份
 `tests/corpus/corpus_expected.json` 的判定结论：一边改了判定、另一边没跟上，测试会直接失败。
 
 真机端到端检查清单见 [`docs/testing/phase-5-tests.md`](docs/testing/phase-5-tests.md)，
@@ -629,22 +636,22 @@ firmware/
 ├── CMakeLists.txt                  # ESP-IDF 工程入口
 ├── partitions.csv                  # 16 MB 分区表（单应用 7 MB + 8.81 MB LittleFS）
 ├── sdkconfig.defaults              # R8N16 默认配置（Octal PSRAM、16 MB flash）
-├── components/nodeinsp_core/       # ★ 纯 C 核心：零 IDF 依赖，可主机测试
-│   ├── include/nodeinsp/           #   json subparse node check l3 sched fetch
+├── components/proxyinsp_core/       # ★ 纯 C 核心：零 IDF 依赖，可主机测试
+│   ├── include/proxyinsp/           #   json subparse node check l3 sched fetch
 │   │                               #   collect cache probe cloud
 │   │                               #   state_machine
 │   ├── src/
 │   └── test/                       #   13 个主机测试套件
 └── main/                           # 设备层（C/C++）：只做 I/O 与调度
     ├── app_main.c
-    ├── ni_wifi.cpp  ni_tls.c  ni_http_client.cpp  ni_fetch.c
-    ├── ni_store.cpp  ni_config.c  ni_state.c  ni_hwinfo.c  ni_diag.c
-    ├── ni_collector.c  ni_checker.c  ni_checker_exec.c
-    ├── ni_probe.c  ni_sources_api.c  ni_cloud.c
-    └── ni_web.cpp                  # 内置 SPA + JSON API
+    ├── pi_wifi.cpp  pi_tls.c  pi_http_client.cpp  pi_fetch.c
+    ├── pi_store.cpp  pi_config.c  pi_state.c  pi_hwinfo.c  pi_diag.c
+    ├── pi_collector.c  pi_checker.c  pi_checker_exec.c
+    ├── pi_probe.c  pi_sources_api.c  pi_cloud.c
+    └── pi_web.cpp                  # 内置 SPA + JSON API
 rust/
 ├── Cargo.toml                     # workspace（成员只有核心库，主机 cargo test 直接可用）
-└── nodeinsp-core/                 # ★ 同一套判定模型的 Rust 实现：no_std、零依赖、禁 unsafe
+└── proxyinsp-core/                 # ★ 同一套判定模型的 Rust 实现：no_std、零依赖、禁 unsafe
     ├── src/                       #   node subparse base64 clash json fixed crc32
     │                              #   check sched store api
     └── tests/                     #   语料回归（与 C 版共用同一份期望结果）
@@ -666,7 +673,7 @@ docs/
 .github/workflows/firmware.yml      # 主机测试 + 固件构建 + Release
 ```
 
-**分层原则**：`nodeinsp_core` 里不出现任何 `esp_*` 符号；`main/` 里不出现判定规则。
+**分层原则**：`proxyinsp_core` 里不出现任何 `esp_*` 符号；`main/` 里不出现判定规则。
 判定改了，主机测试必须跟着改；传输改了，判定不该动。这条边界是这套代码能被验证的前提。
 
 ---
@@ -722,7 +729,7 @@ docs/
 | 条目全是 `TIMEOUT` | 先确认设备自己能上网，再看 L3 目标是否可达 |
 | 后台某页 404 或空 | 先「停止」，再回到该页刷新 |
 | CI 构建失败 | [`docs/testing/gha-build.md`](docs/testing/gha-build.md) |
-| 崩溃需要反解地址 | 用同一版本的 `nodeinspector.elf` / `.map` |
+| 崩溃需要反解地址 | 用同一版本的 `esp32-s3-proxy-inspector.elf` / `.map` |
 
 ---
 
@@ -758,11 +765,12 @@ docs/
 | D7 | 收敛检测面：只检测 HTTP / HTTPS / SOCKS 代理，VLESS / VMess / Trojan / SS / Hysteria2 的解析与检测代码整体移除，行记为 `NOT_TARGET` |
 | D8 | 增加阶段 5.5 端到端验证与质量闸门 |
 | D9 | 不强制安装 ESP-IDF / 主机编译器；构建与测试在需要时自行执行 |
-| D10 | 设备层 `main/` 改为 C/C++，`nodeinsp_core` 保留纯 C 由 C++ 调用 |
+| D10 | 设备层 `main/` 改为 C/C++，`proxyinsp_core` 保留纯 C 由 C++ 调用 |
 | D11 | 固件自报构建身份（启动首行 + 免登录 `GET /api/version`），用于区分「旧 bin 重烧」与「新代码真有问题」 |
-| D12 | 判定核心增加 **Rust 实现**（`rust/nodeinsp-core`，`no_std`、零依赖、禁用 unsafe、主机测试），与 C 核心共用同一份语料期望 |
+| D12 | 判定核心增加 **Rust 实现**（`rust/proxyinsp-core`，`no_std`、零依赖、禁用 unsafe、主机测试），与 C 核心共用同一份语料期望 |
 | D13 | **不支持 OTA**：分区表只有一个 `factory` 应用槽，升级一律 USB 重烧整片镜像 |
 | D14 | 数据源类型简化为 **在线 / 本地** 两种，正文格式恒为自动识别；旧类型码升级后按在线读取 |
+| D15 | 项目更名为 **ESP32-S3 ProxyInspector**：固件工程 `esp32-s3-proxy-inspector`，内部前缀 `pi_`/`PI_`，持久化与协议标识（NVS / 缓存文件头 / L3 token）同步更换，不保留旧数据兼容 |
 
 完整表格（含用户确认来源）见该文件。
 

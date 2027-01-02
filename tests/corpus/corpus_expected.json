@@ -1,5 +1,5 @@
 {
-  "_comment": "Expected classification of every entry in nodes.txt, in file order. Checked by firmware/components/nodeinsp_core/test/test_corpus.c so a parser change that widens or narrows device support cannot land silently.",
+  "_comment": "Expected classification of every entry in nodes.txt, in file order. Checked by firmware/components/proxyinsp_core/test/test_corpus.c so a parser change that widens or narrows device support cannot land silently.",
   "entries": [
     { "name": "HTTP-AUTH",             "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "none", "server": "http-auth.example.com",       "port": 8080 },
     { "name": "HTTP-PLAIN",            "protocol": "http",    "status": "OK",          "transport": "tcp", "security": "none", "server": "http-plain.example.net",      "port": 3128 },

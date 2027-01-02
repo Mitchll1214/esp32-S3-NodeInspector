@@ -42,7 +42,7 @@ idf.py -p COMx flash monitor     # Windows；Linux 一般是 /dev/ttyACM0 或 /d
 ## 4. 首次上电（阶段 1 之后）
 
 1. 上电 → 串口打印 `BOOT` 和硬件自检（Flash/PSRAM/连续堆块）。
-2. 设备会以 AP 模式广播热点（SSID 形如 `NodeInspector-XXXX`）；若 `NVS` 已有 Wi-Fi 配置则直接 STA 连接。
+2. 设备会以 AP 模式广播热点（SSID 形如 `ProxyInspector-XXXX`）；若 `NVS` 已有 Wi-Fi 配置则直接 STA 连接。
 3. 连接热点 → 打开 `http://192.168.4.1` → 填写 Wi-Fi 名称/密码/后台密码 → 设备重启进入 STA。
 4. 等待 STA 获得 IP（串口或 API 查看），浏览器访问 `http://<设备IP>`。
 5. **首次接通后设备处于 IDLE**，不会自动检测任何节点。

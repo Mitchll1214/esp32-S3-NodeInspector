@@ -36,7 +36,7 @@ CC=/path/to/gcc sh tools/host_test.sh
 powershell -File noreset_serial.ps1 -Seconds 45 -Com COM4
 ```
 
-## 2. 路由清单（`ni_web.cpp` 注册顺序即匹配顺序）
+## 2. 路由清单（`pi_web.cpp` 注册顺序即匹配顺序）
 
 IDF 的 handler 表是线性扫描、首个匹配即命中，且 URI 比较是**整串比较**
 （只有以 `*` 结尾才做前缀匹配）。因此“精确路径必须先于通配路径注册”。
@@ -108,13 +108,13 @@ POST   /api/config                   -> 200 {"ok":true,"saved":true}
 
 ### A. `GET /api/wifi/scan` 恒返回 409 `ESP_FAIL`
 
-根因：首次开机没有任何 station 凭据，`s_state == NI_WIFI_AP_ONLY`，station 接口
+根因：首次开机没有任何 station 凭据，`s_state == PI_WIFI_AP_ONLY`，station 接口
 从未启动；此时 `esp_wifi_scan_start()` 由驱动直接拒绝，返回的 `ESP_FAIL` 被原样
 透传给前端，网页上表现为“扫描按钮永远没反应”。
 
-修复（`ni_wifi.cpp`，提交 `b45494b`）：
+修复（`pi_wifi.cpp`，提交 `b45494b`）：
 
-- 扫描前若处于 AP-only，临时下发一个占位 station 配置（SSID `ni-scan`）并
+- 扫描前若处于 AP-only，临时下发一个占位 station 配置（SSID `pi-scan`）并
   `esp_wifi_start()`，让驱动允许扫描；
 - 结果收集后立刻把 station 配置恢复为空，AP-only 的外观不变；
 - `on_wifi_event()` 在 `s_scan_running` 期间忽略 `STA_START` / `STA_DISCONNECTED`，
@@ -129,7 +129,7 @@ POST   /api/config                   -> 200 {"ok":true,"saved":true}
 前缀匹配，因此这三条路由从未命中，回的都是 httpd 内置的
 `Nothing matches the given URI`。
 
-修复（`ni_web.cpp`，提交 `5e6eace`）：id 改走查询串，注册**精确路径**
+修复（`pi_web.cpp`，提交 `5e6eace`）：id 改走查询串，注册**精确路径**
 `/api/sources/local`，由 `parse_local_id()` 只接受 `?id=<n>`（1..0xFFFF），
 前端同步改为 `api('/api/sources/local?id='+id)`。
 
@@ -141,38 +141,38 @@ POST   /api/config                   -> 200 {"ok":true,"saved":true}
 根因：SSID 后缀取自 `esp_timer_get_time()`，该计数每次上电归零，于是同一块板每次
 复位都换名（实测见过 `-392A` / `-41D1` / `-8D47`）。
 
-修复（`ni_wifi.cpp`，提交 `5e6eace`）：首次生成后写入 NVS `nodeinsp_ap` 命名空间，
+修复（`pi_wifi.cpp`，提交 `5e6eace`）：首次生成后写入 NVS `proxyinsp_ap` 命名空间，
 之后一直沿用；`start_setup_ap()` 改为幂等，只在 SSID 为空时才取名。
 
 ### D. 保存 Wi-Fi 凭据会把 AP 与 station 一起打掉
 
-根因：`ni_wifi_apply_credentials()` 每次都调用 `esp_wifi_set_mode(WIFI_MODE_APSTA)`，
+根因：`pi_wifi_apply_credentials()` 每次都调用 `esp_wifi_set_mode(WIFI_MODE_APSTA)`，
 而该调用会重建 station 接口，正在进行的连接被拆掉，192.168.4.1 一度不可达。
 
-修复（`ni_wifi.cpp`，提交 `5e6eace`）：`set_mode()` 只在驱动尚未启动的首次开机时下发。
+修复（`pi_wifi.cpp`，提交 `5e6eace`）：`set_mode()` 只在驱动尚未启动的首次开机时下发。
 
 ### E. HTTP 客户端读到的响应体恒为 0 字节
 
-根因：`ni_http_fetch()` 建了 `ctx_t` 却从未 `esp_http_client_set_user_data()`，
+根因：`pi_http_fetch()` 建了 `ctx_t` 却从未 `esp_http_client_set_user_data()`，
 事件回调里 `ev->user_data == NULL` 直接返回，所有 body 都被判为“空”。
 
-修复（`ni_http_client.cpp`）：绑定 `ctx`，并在失败时 `cleanup` 后再返回；
+修复（`pi_http_client.cpp`）：绑定 `ctx`，并在失败时 `cleanup` 后再返回；
 同时把收尾拷贝的边界从 `<` 改成 `<=`（调用方已按 `max_bytes + 1` 预留 NUL 位）。
 
 ## 5. 设备层 C++ 重构（D10）
 
 按 `docs/requirements/DECISIONS.md` 的 D10，`main/` 设备层改写为 C++，
-`components/nodeinsp_core` 保持纯 C 并由 C++ 调用（协议内核的 1350+ 条主机断言
+`components/proxyinsp_core` 保持纯 C 并由 C++ 调用（协议内核的 1350+ 条主机断言
 一条不重写）。
 
 本次完成用户点名的四个模块，一块一提交：
 
 | 提交 | 模块 | 改动 |
 |------|------|------|
-| `12acbb4` | `ni_http_client` | `.c` → `.cpp`，指定初始化器改零初始化 + 逐字段赋值 |
-| `d0598b6` | `ni_store` | 同上，另补 `void*` → 具体指针 `static_cast` 共 19 处 |
-| `b5687f3` | `ni_wifi` | `.c` → `.cpp`，无指定初始化器 |
-| `c75d50f` | `ni_web` | `.c` → `.cpp`，补 1 处 `static_cast` |
+| `12acbb4` | `pi_http_client` | `.c` → `.cpp`，指定初始化器改零初始化 + 逐字段赋值 |
+| `d0598b6` | `pi_store` | 同上，另补 `void*` → 具体指针 `static_cast` 共 19 处 |
+| `b5687f3` | `pi_wifi` | `.c` → `.cpp`，无指定初始化器 |
+| `c75d50f` | `pi_web` | `.c` → `.cpp`，补 1 处 `static_cast` |
 
 `6245c78` / `7d6ee06` 同步了 README、`gha-build.md`、CMakeLists 与头文件注释里
 指向旧 `.c` 文件名的引用。
@@ -182,7 +182,7 @@ C 与 C++ 的差异在这一层只有两处，都属机械替换、不改语义�
 1. C++ 没有指定初始化器（designated initializer）→ 改成 `= {}` 后逐字段赋值；
 2. C++ 不允许 `void*` 隐式转成具体指针类型 → 补 `static_cast`。
 
-其余模块（`app_main.c`、`ni_checker*.c`、`ni_tls.c` 等）本轮未动，仍是 C；
+其余模块（`app_main.c`、`pi_checker*.c`、`pi_tls.c` 等）本轮未动，仍是 C；
 它们与四个 `.cpp` 之间通过头文件里既有的 `extern "C"` 衔接，链接层面无需调整。
 
 ## 6. 验证状态（重要）
@@ -211,7 +211,7 @@ json:        29 checks, 0 failures      trojan:        191 checks, 0 failures
 ### 判断镜像是否为新版
 
 板上旧镜像的 `/api/version` 报 `commit:"unknown"`，无法据此区分“旧 bin 被重复
-烧录”与“新代码真有 BUG”。新镜像起 CI 会注入 `NI_GIT_COMMIT`，因此：
+烧录”与“新代码真有 BUG”。新镜像起 CI 会注入 `PI_GIT_COMMIT`，因此：
 
 ```bash
 curl -s http://192.168.4.1/api/version

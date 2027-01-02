@@ -1,4 +1,4 @@
-# ESP32-S3 Node Inspector — 需求文档（归档）
+# ESP32-S3 ProxyInspector — 需求文档（归档）
 
 > 本文是用户提供的 V1.0 需求文档原文归档，作为开发依据。
 > 与原文的**实际差异**（均经用户确认）记录在 `docs/requirements/DECISIONS.md`，以 DECISIONS.md 为准。

@@ -1,5 +1,5 @@
 [
-{ "line": 1, "text": "# Node Inspector phase-2 corpus (TXT container)" },
+{ "line": 1, "text": "# ProxyInspector phase-2 corpus (TXT container)" },
 { "line": 2, "text": "#" },
 { "line": 3, "text": "# Hand-trimmed from public subscription shapes so every branch the device" },
 { "line": 4, "text": "# parser claims to handle appears at least once. UUIDs and passwords are" },
@@ -7,7 +7,7 @@
 { "line": 6, "text": "# nothing here resolves or reaches a real proxy." },
 { "line": 7, "text": "#" },
 { "line": 8, "text": "# Expected classification is recorded in corpus_expected.json next to this" },
-{ "line": 9, "text": "# file and checked by firmware/components/nodeinsp_core/test/test_corpus.c." },
+{ "line": 9, "text": "# file and checked by firmware/components/proxyinsp_core/test/test_corpus.c." },
 { "line": 10, "text": "# --- VLESS: supported set ------------------------------------------------" },
 { "line": 11, "text": "vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-tcp.example.com:443?encryption=none&security=tls&sni=vless-tcp.example.com&type=tcp#VLESS-TCP-TLS" },
 { "line": 12, "text": "vless://b831381d-6324-4d53-ad4f-8cda48b30811@vless-plain.example.com:80?encryption=none&security=none&type=tcp#VLESS-TCP-PLAIN" },
