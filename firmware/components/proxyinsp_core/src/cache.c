@@ -86,7 +86,7 @@ void pi_source_defaults(pi_source_t *s, uint16_t id)
     s->priority = 100;
     s->type = PI_SRC_TYPE_ONLINE;
     s->parser = 0;
-    s->fetch_interval_s = 3600;
+    s->fetch_interval_s = 0;
     s->max_download = 512u * 1024u;
     s->batch_size = 0;
     s->status = PI_SRC_STATUS_NEW;
@@ -128,8 +128,9 @@ bool pi_source_sanitize(pi_source_t *s)
         s->parser = 0;
         changed = true;
     }
-    /* 60 s .. 7 days: a shorter interval would hammer GitHub's rate limit. */
-    if (s->fetch_interval_s < 60) {
+    /* 0 = 只做单次运行时拉取（不循环拉取），or 60 s .. 7 days. A non-zero
+     * interval below a minute would hammer GitHub's rate limit. */
+    if (s->fetch_interval_s != 0 && s->fetch_interval_s < 60) {
         s->fetch_interval_s = 60;
         changed = true;
     } else if (s->fetch_interval_s > 7u * 24u * 3600u) {
@@ -261,8 +262,10 @@ int pi_cache_unescape(const char *in, size_t in_len, char *out, size_t cap)
  * files keep v1. See PI_CACHE_VERSION_FP in cache.h for why. */
 static unsigned cache_version_of(const char *tag)
 {
-    if (strcmp(tag, PI_CACHE_TAG_NODES) == 0 ||
-        strcmp(tag, PI_CACHE_TAG_SEEN) == 0) {
+    if (strcmp(tag, PI_CACHE_TAG_NODES) == 0) {
+        return PI_CACHE_VERSION_NODES;
+    }
+    if (strcmp(tag, PI_CACHE_TAG_SEEN) == 0) {
         return PI_CACHE_VERSION_FP;
     }
     return PI_CACHE_VERSION;
@@ -343,11 +346,42 @@ static bool cur_next(cur_t *c, const char **f, size_t *flen)
     return true;
 }
 
+/* Same as cur_next(), except that a missing field at the very end of the line
+ * reads as an empty string. The writer always emits a leading tab per column
+ * (see put_str), so a row whose last columns are empty ends with the
+ * separators: "...\t\t\t\t". Refusing those would make a row with no
+ * enrichment data undecodable, which is the normal state of every node while
+ * 二次信息更新 is switched off. A row that stops *before* its last column is
+ * still refused (cur_u32 keeps the strict form), so a truncated or v1 line is
+ * never half-read. */
+static bool cur_next_tail(cur_t *c, const char **f, size_t *flen)
+{
+    if (c->left == 0) {
+        *f = c->p;
+        *flen = 0;
+        return true;
+    }
+    return cur_next(c, f, flen);
+}
+
 static bool cur_str(cur_t *c, char *out, size_t cap)
 {
     const char *f;
     size_t flen;
     if (!cur_next(c, &f, &flen)) {
+        return false;
+    }
+    return pi_cache_unescape(f, flen, out, cap) >= 0;
+}
+
+/* A string column that may legitimately be the last thing on the line. Only
+ * the trailing enrichment strings need this; every numeric column keeps the
+ * strict cur_u32(), so a line that stops early is still refused. */
+static bool cur_str_tail(cur_t *c, char *out, size_t cap)
+{
+    const char *f;
+    size_t flen;
+    if (!cur_next_tail(c, &f, &flen)) {
         return false;
     }
     return pi_cache_unescape(f, flen, out, cap) >= 0;
@@ -593,17 +627,34 @@ int pi_proxy_row_encode(const pi_proxy_row_t *k, char *out, size_t cap)
     const uint32_t nums[] = {k->fingerprint, k->endpoint, k->kind,
                              k->first_seen, k->last_seen, k->last_check,
                              k->latency_ms, k->success_count, k->fail_count,
-                             k->state, k->source_id, k->config_crc};
+                             k->state, k->source_id, k->config_crc,
+                             /* 二次信息更新 tail: state, risk, conn, flags,
+                              * lookup timestamp. The strings follow below. */
+                             k->enrich_state, k->enrich_risk, k->enrich_conn,
+                             (uint32_t)k->enrich_datacenter | (k->enrich_vpn ? 2u : 0u) |
+                                 (k->enrich_proxy ? 4u : 0u) | (k->enrich_tor ? 8u : 0u) |
+                                 (k->enrich_threat ? 16u : 0u),
+                             k->enrich_at};
     int o = snprintf(out, cap, "%lu", (unsigned long)nums[0]);
     if (o < 0 || (size_t)o >= cap) {
         return -1;
     }
     size_t pos = (size_t)o;
     for (size_t i = 1; i < sizeof(nums) / sizeof(nums[0]); i++) {
-        pos = (size_t)put_u32(out, cap, pos, nums[i]);
-        if (pos == (size_t)-1) {
+        const int w = put_u32(out, cap, pos, nums[i]);
+        if (w < 0) {
             return -1;
         }
+        pos = (size_t)w;
+    }
+    const char *strs[] = {k->enrich_ip, k->enrich_country, k->enrich_cc,
+                          k->enrich_city};
+    for (size_t i = 0; i < sizeof(strs) / sizeof(strs[0]); i++) {
+        const int w = put_str(out, cap, pos, strs[i]);
+        if (w < 0) {
+            return -1;
+        }
+        pos = (size_t)w;
     }
     return (int)pos;
 }
@@ -629,7 +680,6 @@ bool pi_proxy_row_decode(const char *line, size_t len, pi_proxy_row_t *out)
     if (!cur_u32(&c, &st) || st > 0xFF) return false;
     if (!cur_u32(&c, &src) || src > 0xFFFF) return false;
     if (!cur_u32(&c, &crc)) return false;
-    if (!cur_end(&c)) return false;
     k.fingerprint = fp;
     k.endpoint = ep;
     k.kind = (uint8_t)proto;
@@ -642,9 +692,39 @@ bool pi_proxy_row_decode(const char *line, size_t len, pi_proxy_row_t *out)
     k.state = (uint8_t)st;
     k.source_id = (uint16_t)src;
     k.config_crc = crc;
+
+    /* 二次信息更新 tail. Every column is required: a row that stops early is
+     * a v1 record (discarded by the header check before it gets here) or a
+     * truncated line, and either way it is refused rather than half-read. */
+    uint32_t est, risk, conn, flags, at;
+    if (!cur_u32(&c, &est) || est > 0xFF) return false;
+    if (!cur_u32(&c, &risk) || risk > 0xFF) return false;
+    if (!cur_u32(&c, &conn) || conn > 0xFF) return false;
+    if (!cur_u32(&c, &flags) || flags > 0x1F) return false;
+    if (!cur_u32(&c, &at)) return false;
+    k.enrich_state = (uint8_t)est;
+    k.enrich_risk = (uint8_t)risk;
+    k.enrich_conn = (uint8_t)conn;
+    k.enrich_datacenter = (flags & 1u) != 0;
+    k.enrich_vpn = (flags & 2u) != 0;
+    k.enrich_proxy = (flags & 4u) != 0;
+    k.enrich_tor = (flags & 8u) != 0;
+    k.enrich_threat = (flags & 16u) != 0;
+    k.enrich_at = at;
+    if (!cur_str_tail(&c, k.enrich_ip, sizeof(k.enrich_ip))) return false;
+    if (!cur_str_tail(&c, k.enrich_country, sizeof(k.enrich_country))) return false;
+    if (!cur_str_tail(&c, k.enrich_cc, sizeof(k.enrich_cc))) return false;
+    if (!cur_str_tail(&c, k.enrich_city, sizeof(k.enrich_city))) return false;
+    if (!cur_end(&c)) return false;
     *out = k;
     return true;
 }
+
+bool pi_proxy_row_is_enriched(const pi_proxy_row_t *k)
+{
+    return k != NULL && k->enrich_state == 1; /* PI_ENRICH_STATE_OK */
+}
+
 
 /* ------------------------------------------------------------------------- */
 /* seen.dat                                                                   */

@@ -35,7 +35,7 @@ extern "C" {
  * is device-only. */
 #define PI_TIMEOUT_MIN_MS 3000
 #define PI_TIMEOUT_MAX_MS 30000
-#define PI_RETEST_MIN 5
+#define PI_RETEST_MIN 0
 #define PI_RETEST_MAX 1440
 #define PI_CONCURRENCY_MIN 1
 #define PI_CONCURRENCY_MAX 2
@@ -53,6 +53,9 @@ extern "C" {
 #define PI_SQLPUB_DB_MAX 64
 #define PI_SQLPUB_TABLE_MAX 48
 #define PI_SQLPUB_TABLE_DEFAULT "node_checks"
+/* Enrichment (二次信息更新): the api key for ipinfo.dkly.net. Same shape as the
+ * SQLPub key — 128 bytes is more than the service ever issues. */
+#define PI_ENRICH_KEY_MAX 128
 
 typedef struct {
     /* identity */
@@ -66,7 +69,7 @@ typedef struct {
     uint16_t batch_size;          /* 50..500 */
     uint16_t check_concurrency;   /* 1..2 */
     uint16_t check_timeout_ms;    /* 3000..30000 */
-    uint16_t retest_interval_min; /* 5..1440 */
+    uint16_t retest_interval_min; /* 0..1440: 0 = 即时关闭（只查一次，不复检） */
     uint16_t batch_upload_size;   /* 1..100: records per upload (threshold) */
     uint16_t max_retry;           /* 0..5: consecutive node faults before the
                                    * node is deleted from the store (0 = keep
@@ -83,6 +86,19 @@ typedef struct {
     uint32_t sync_interval_s;     /* 30..86400 */
     uint32_t upload_min_interval_s; /* 0..3600: gap between two uploads */
     bool cloud_heartbeat_enabled; /* send the heartbeat with sync */
+    /* 二次信息更新 (enrichment): once a proxy passes L3, look up its exit IP
+     * at ipinfo.dkly.net and store country / city / risk / line type next to
+     * the check counters. Off by default: while the switch is off nothing is
+     * requested and the 有效代理 page hides those columns. */
+    bool enrich_enabled;
+    char enrich_key[PI_ENRICH_KEY_MAX + 1]; /* never logged, never echoed back */
+    /* Runtime progress, persisted so the UI can show what happened:
+     *   0 = nothing done yet this config, 1 = run in progress, 2 = finished,
+     *   3 = stopped because the api key was rejected / quota exhausted. */
+    uint8_t enrich_state;
+    uint32_t enrich_at; /* unix seconds of the last enrichment pass */
+    uint16_t enrich_done; /* lookups completed in the last pass */
+    uint16_t enrich_total; /* lookups queued in the last pass */
 } pi_cfg_t;
 
 void pi_cfg_defaults(pi_cfg_t *c);
@@ -112,6 +128,11 @@ const char *pi_build_time(void);
 /* True when cloud sync is switched on AND has everything it needs (key +
  * database name + table name). The sync task stays idle otherwise. */
 bool pi_cfg_cloud_ready(void);
+
+/* True when 二次信息更新 is switched on AND has an api key. The enrichment task
+ * stays idle otherwise — and the 有效代理 page hides its columns when
+ * pi_cfg_get()->enrich_enabled is false, so nothing is requested or shown. */
+bool pi_cfg_enrich_ready(void);
 
 #ifdef __cplusplus
 }

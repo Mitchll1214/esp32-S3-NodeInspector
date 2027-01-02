@@ -1,5 +1,6 @@
 #include "proxyinsp/fetch.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -27,8 +28,10 @@ uint32_t pi_source_body_cap(const pi_source_t *s)
 
 static uint32_t source_interval(const pi_source_t *s)
 {
-    /* Sanitisation clamps this to >= 60 s, but a row decoded from a foreign
-     * file may bypass it: never treat a zero interval as "always due". */
+    /* 0 = "pull once per run, never loop": the caller (pi_collector.c) treats
+     * this source as fetched once and then never due again. Sanitisation
+     * clamps a non-zero interval to >= 60 s, but a row decoded from a foreign
+     * file may bypass it, so the floor is repeated here. */
     return s->fetch_interval_s < 60u ? 60u : s->fetch_interval_s;
 }
 
@@ -59,6 +62,12 @@ uint32_t pi_source_wait_s(const pi_source_t *s, uint32_t now)
     }
     if (s->last_fetch == PI_FETCH_NEVER) {
         return 0;
+    }
+    /* 0 = pull once per run: after a successful first attempt the source is
+     * never due again. A failure still gets the normal retry backoff below,
+     * because "one pull" should not mean one transient error and silence. */
+    if (s->fetch_interval_s == 0u && !last_attempt_failed(s)) {
+        return UINT32_MAX;
     }
     uint32_t interval = source_interval(s);
     if (last_attempt_failed(s)) {

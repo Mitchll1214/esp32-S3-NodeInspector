@@ -19,6 +19,7 @@ idf_component_register(
         "pi_checker_exec.c"
         "pi_checker.c"
         "pi_cloud.c"
+        "pi_enrich_task.c"
     INCLUDE_DIRS "."
     REQUIRES
         proxyinsp_core

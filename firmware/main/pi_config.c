@@ -96,8 +96,10 @@ void pi_cfg_defaults(pi_cfg_t *c)
     device_name_from_mac(c->device_name, sizeof(c->device_name));
     c->batch_size = 100;
     c->check_concurrency = 1;
-    c->check_timeout_ms = 12000;
-    c->retest_interval_min = 45;
+    c->check_timeout_ms = 3000;
+    /* 0 = 即时关闭：a proxy is checked once and never retested, so a finished
+     * run does not keep spending radio time on nodes that already passed. */
+    c->retest_interval_min = 0;
     c->batch_upload_size = 20;
     /* Consecutive node faults allowed before the node is dropped from the
      * store (see pi_checker.c). 3 is the documented default. */
@@ -110,6 +112,10 @@ void pi_cfg_defaults(pi_cfg_t *c)
     c->sync_interval_s = 300;
     c->upload_min_interval_s = 60;
     c->cloud_heartbeat_enabled = false;
+    /* 二次信息更新 is opt-in: with no switch and no api key the device must not
+     * call the lookup service at all. */
+    c->enrich_enabled = false;
+    c->enrich_state = 0;
 }
 
 /* A bare MySQL identifier: letters, digits and underscore, not starting with a
@@ -161,6 +167,7 @@ bool pi_cfg_sanitize(pi_cfg_t *c)
     c->sqlpub_key[sizeof(c->sqlpub_key) - 1] = '\0';
     c->sqlpub_db[sizeof(c->sqlpub_db) - 1] = '\0';
     c->sqlpub_table[sizeof(c->sqlpub_table) - 1] = '\0';
+    c->enrich_key[sizeof(c->enrich_key) - 1] = '\0';
 
     /* The device name is not operator-editable: it is the hotspot the device
      * broadcasts, so it is always re-derived from the factory MAC. A stored
@@ -193,6 +200,10 @@ bool pi_cfg_sanitize(pi_cfg_t *c)
         c->upload_min_interval_s = PI_UPLOAD_GAP_MAX;
         changed = true;
     }
+    if (c->enrich_state > 3) {
+        c->enrich_state = 0;
+        changed = true;
+    }
     return changed;
 }
 
@@ -213,9 +224,8 @@ const char *pi_cfg_validate(const pi_cfg_t *c)
         c->check_timeout_ms > PI_TIMEOUT_MAX_MS) {
         return "check_timeout_ms must be 3000..30000";
     }
-    if (c->retest_interval_min < PI_RETEST_MIN ||
-        c->retest_interval_min > PI_RETEST_MAX) {
-        return "retest_interval_min must be 5..1440";
+    if (c->retest_interval_min > PI_RETEST_MAX) {
+        return "retest_interval_min must be 0..1440";
     }
     if (c->batch_upload_size < PI_UPLOAD_MIN ||
         c->batch_upload_size > PI_UPLOAD_MAX) {
@@ -243,6 +253,11 @@ const char *pi_cfg_validate(const pi_cfg_t *c)
     if (c->upload_min_interval_s > PI_UPLOAD_GAP_MAX) {
         return "upload_min_interval_s must be 0..3600";
     }
+    if (c->enrich_enabled && c->enrich_key[0] == '\0') {
+        /* The switch on with no key would make every lookup answer 401 and
+         * look like "the service is down". Refuse at save time instead. */
+        return "二次信息更新已开启，但 API Key 为空";
+    }
     return NULL;
 }
 
@@ -269,7 +284,10 @@ static bool cfg_to_json(const pi_cfg_t *c, char *out, size_t cap)
         "\"cloud_enabled\":%s,\"sqlpub_key\":\"%s\",\"sqlpub_db\":\"%s\","
         "\"sqlpub_table\":\"%s\","
         "\"sync_interval_s\":%lu,\"upload_min_interval_s\":%lu,"
-        "\"cloud_heartbeat_enabled\":%s}",
+        "\"cloud_heartbeat_enabled\":%s,"
+        "\"enrich_enabled\":%s,\"enrich_key\":\"%s\","
+        "\"enrich_state\":%u,\"enrich_at\":%lu,\"enrich_done\":%u,"
+        "\"enrich_total\":%u}",
         PI_CFG_VERSION, c->device_name, c->wifi_ssid, c->wifi_pass,
         c->admin_pass, (unsigned)c->batch_size, (unsigned)c->check_concurrency,
         (unsigned)c->check_timeout_ms, (unsigned)c->retest_interval_min,
@@ -279,7 +297,10 @@ static bool cfg_to_json(const pi_cfg_t *c, char *out, size_t cap)
         c->sqlpub_key, c->sqlpub_db, c->sqlpub_table,
         (unsigned long)c->sync_interval_s,
         (unsigned long)c->upload_min_interval_s,
-        c->cloud_heartbeat_enabled ? "true" : "false");
+        c->cloud_heartbeat_enabled ? "true" : "false",
+        c->enrich_enabled ? "true" : "false", c->enrich_key,
+        (unsigned)c->enrich_state, (unsigned long)c->enrich_at,
+        (unsigned)c->enrich_done, (unsigned)c->enrich_total);
     if (n < 0 || (size_t)n >= cap) {
         return false;
     }
@@ -294,7 +315,7 @@ static bool cfg_strings_safe(const pi_cfg_t *c)
 {
     const char *fields[] = {c->device_name, c->wifi_ssid, c->wifi_pass,
                             c->admin_pass, c->sqlpub_key, c->sqlpub_db,
-                            c->sqlpub_table};
+                            c->sqlpub_table, c->enrich_key};
     for (size_t f = 0; f < sizeof(fields) / sizeof(fields[0]); f++) {
         for (const char *p = fields[f]; *p; p++) {
             if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20) {
@@ -351,6 +372,15 @@ static void cfg_from_json(pi_cfg_t *c, const pi_json_value_t *root)
         root, "upload_min_interval_s", (long)c->upload_min_interval_s);
     c->cloud_heartbeat_enabled = pi_json_get_bool(root, "cloud_heartbeat_enabled",
                                                  c->cloud_heartbeat_enabled);
+    copy_str(c->enrich_key, sizeof(c->enrich_key),
+             pi_json_get_str(root, "enrich_key", c->enrich_key));
+    c->enrich_enabled = pi_json_get_bool(root, "enrich_enabled", c->enrich_enabled);
+    c->enrich_state = (uint8_t)pi_json_get_int(root, "enrich_state", c->enrich_state);
+    c->enrich_at = (uint32_t)pi_json_get_int(root, "enrich_at", (long)c->enrich_at);
+    c->enrich_done =
+        (uint16_t)pi_json_get_int(root, "enrich_done", c->enrich_done);
+    c->enrich_total =
+        (uint16_t)pi_json_get_int(root, "enrich_total", c->enrich_total);
 }
 
 void pi_cfg_load(void)
@@ -447,4 +477,9 @@ bool pi_cfg_cloud_ready(void)
 {
     return s_cfg.cloud_enabled && s_cfg.sqlpub_key[0] != '\0' &&
            s_cfg.sqlpub_db[0] != '\0' && s_cfg.sqlpub_table[0] != '\0';
+}
+
+bool pi_cfg_enrich_ready(void)
+{
+    return s_cfg.enrich_enabled && s_cfg.enrich_key[0] != '\0';
 }

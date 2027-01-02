@@ -22,6 +22,7 @@
 
 #include "pi_checker.h"
 #include "pi_cloud.h"
+#include "pi_enrich_task.h"
 #include "pi_collector.h"
 #include "pi_config.h"
 #include "pi_diag.h"
@@ -102,6 +103,12 @@ void app_main(void)
      * results, sends the heartbeat. Disabled until api_base_url is set. */
     if (!pi_cloud_start()) {
         ESP_LOGE(TAG, "cloud task failed to start");
+    }
+    /* 二次信息更新: idle while the switch is off; once a check pass has
+     * finished it looks up the exit address of every valid proxy, at most
+     * 60 per minute (the service's shared limit). */
+    if (!pi_enrich_start()) {
+        ESP_LOGE(TAG, "enrichment task failed to start");
     }
     pi_diag_mark("tasks-started");
 

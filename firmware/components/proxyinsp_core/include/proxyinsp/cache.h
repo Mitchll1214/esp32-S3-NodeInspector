@@ -43,6 +43,11 @@ extern "C" {
  * upgrade. sources.dat / progress.dat hold no fingerprint and stay on v1, so
  * the operator's configuration survives. */
 #define PI_CACHE_VERSION_FP 2u
+/* nodes.dat carries the exit-IP facts of 二次信息更新 from v2 on. A v1 row has
+ * no such columns, and it is not worth a migration: the lookup is cheap to
+ * repeat and the file is rebuilt by the next check run. seen.dat stays on the
+ * fingerprint version (the raw URI is what a re-check needs). */
+#define PI_CACHE_VERSION_NODES 2u
 
 /* Worst-case encoded line: nodes carry names, hosts and paths. 512 is enough
  * for two escaped 96-byte fields plus the numeric tail. */
@@ -226,12 +231,36 @@ typedef struct {
     uint8_t state;             /* pi_check_state_t */
     uint16_t source_id;
     uint32_t config_crc;       /* crc32 of the line text, for change detection */
+
+    /* 二次信息更新: what the exit-IP lookup said about this node. All zero when
+     * the switch was off or the node never passed L3, which the UI reports as
+     * "待更新". `enrich_state` is a pi_enrich_state_t, `enrich_risk` a
+     * pi_enrich_risk_t and `enrich_conn` a pi_enrich_conn_t; the counters are
+     * kept as plain numbers here so cache.h stays free of enrich.h. */
+    uint8_t enrich_state;
+    uint8_t enrich_risk;
+    uint8_t enrich_conn;
+    bool enrich_datacenter;    /* exit address is a hosting range */
+    bool enrich_vpn;
+    bool enrich_proxy;
+    bool enrich_tor;
+    bool enrich_threat;
+    uint32_t enrich_at;        /* unix seconds of the successful lookup */
+    char enrich_ip[46];        /* resolved exit address (IPv6 text fits) */
+    char enrich_country[48];   /* Chinese-less proper name from the service */
+    char enrich_cc[3];         /* ISO alpha-2, shown next to the name */
+    char enrich_city[48];
 } pi_proxy_row_t;
 
 /* Encode/decode the statistic record. The proxy's identity and config live in
  * seen.dat as the raw line, so it is not duplicated here. */
 int pi_proxy_row_encode(const pi_proxy_row_t *k, char *out, size_t cap);
 bool pi_proxy_row_decode(const char *line, size_t len, pi_proxy_row_t *out);
+
+/* True when the row carries a successful 二次信息更新 lookup (enrich_state
+ * OK). Kept here so callers that only include cache.h can ask the question
+ * without also pulling in enrich.h. */
+bool pi_proxy_row_is_enriched(const pi_proxy_row_t *k);
 
 /* --- seen.dat: one fingerprint + raw URI per line --- */
 int pi_seen_encode(uint32_t fingerprint, const char *uri, size_t uri_len,

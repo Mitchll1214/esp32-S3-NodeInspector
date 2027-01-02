@@ -249,6 +249,20 @@ static void test_known_node_roundtrip(void)
     k.state = 2;
     k.source_id = 5;
     k.config_crc = 0xFEEDFACEu;
+    /* 二次信息更新 tail: every column, including the escaped strings. */
+    k.enrich_state = 1;
+    k.enrich_risk = 0;
+    k.enrich_conn = 1;
+    k.enrich_datacenter = false;
+    k.enrich_vpn = false;
+    k.enrich_proxy = true;
+    k.enrich_tor = false;
+    k.enrich_threat = true;
+    k.enrich_at = 1700000300u;
+    strcpy(k.enrich_ip, "203.0.113.7");
+    strcpy(k.enrich_country, "Netherlands");
+    strcpy(k.enrich_cc, "NL");
+    strcpy(k.enrich_city, "Amsterdam");
 
     char line[PI_CACHE_LINE_MAX];
     const int n = pi_proxy_row_encode(&k, line, sizeof(line));
@@ -266,13 +280,74 @@ static void test_known_node_roundtrip(void)
     PI_CHECK(back.state == k.state);
     PI_CHECK(back.source_id == k.source_id);
     PI_CHECK(back.config_crc == k.config_crc);
+    PI_CHECK(back.enrich_state == k.enrich_state);
+    PI_CHECK(back.enrich_risk == k.enrich_risk);
+    PI_CHECK(back.enrich_conn == k.enrich_conn);
+    PI_CHECK(back.enrich_datacenter == k.enrich_datacenter);
+    PI_CHECK(back.enrich_vpn == k.enrich_vpn);
+    PI_CHECK(back.enrich_proxy == k.enrich_proxy);
+    PI_CHECK(back.enrich_tor == k.enrich_tor);
+    PI_CHECK(back.enrich_threat == k.enrich_threat);
+    PI_CHECK(back.enrich_at == k.enrich_at);
+    PI_CHECK_STR_EQ(back.enrich_ip, k.enrich_ip);
+    PI_CHECK_STR_EQ(back.enrich_country, k.enrich_country);
+    PI_CHECK_STR_EQ(back.enrich_cc, k.enrich_cc);
+    PI_CHECK_STR_EQ(back.enrich_city, k.enrich_city);
+    PI_CHECK(pi_proxy_row_is_enriched(&back));
+
+    /* A row with no lookup yet round-trips as "待更新" rather than a success. */
+    pi_proxy_row_t fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.fingerprint = 7;
+    const int nf = pi_proxy_row_encode(&fresh, line, sizeof(line));
+    PI_CHECK(nf > 0);
+    PI_CHECK(pi_proxy_row_decode(line, (size_t)nf, &back));
+    PI_CHECK(back.enrich_state == 0);
+    PI_CHECK_STR_EQ(back.enrich_ip, "");
+    PI_CHECK(!pi_proxy_row_is_enriched(&back));
+
+    /* An empty column in the middle is fine as long as a later column carries
+     * text: the writer separates with a leading tab and the reader needs a tab
+     * to see a field at all. The last column of a writer output is therefore
+     * always terminated: it carries text, or the row ends right after a tab. */
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.fingerprint = 8;
+    fresh.enrich_state = 1;
+    strcpy(fresh.enrich_cc, "DE");
+    const int nf2 = pi_proxy_row_encode(&fresh, line, sizeof(line));
+    PI_CHECK(nf2 > 0);
+    PI_CHECK(pi_proxy_row_decode(line, (size_t)nf2, &back));
+    PI_CHECK_STR_EQ(back.enrich_ip, "");
+    PI_CHECK_STR_EQ(back.enrich_country, "");
+    PI_CHECK_STR_EQ(back.enrich_cc, "DE");
+    PI_CHECK_STR_EQ(back.enrich_city, "");
 
     /* Fingerprint 0 is not a valid identity. */
     PI_CHECK(!pi_proxy_row_decode("0\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0", 30, &back));
     /* Overflowing a 16-bit column is refused rather than truncated. */
     PI_CHECK(!pi_proxy_row_decode("1\t1\t1\t0\t0\t0\t0\t70000\t0\t0\t1\t0", 33, &back));
-    /* Missing columns. */
+    /* Missing columns: a v1 row (no enrichment tail) is refused whole. */
     PI_CHECK(!pi_proxy_row_decode("1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1", 21, &back));
+    /* A row that stops in the numeric tail is refused: only the trailing string
+     * columns may be absent (the writer leaves them as bare separators). */
+    PI_CHECK(!pi_proxy_row_decode(
+        "1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0\t1\t0\t1\t0",
+        strlen("1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0\t1\t0\t1\t0"), &back));
+    /* Dropping only the final string column is the writer's own shape for an
+     * empty city, so it decodes. */
+    PI_CHECK(pi_proxy_row_decode(
+        "1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0\t1\t0\t1\t0\t1700000300\t"
+        "203.0.113.7\tNetherlands\tNL",
+        strlen("1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0\t1\t0\t1\t0\t1700000300\t"
+               "203.0.113.7\tNetherlands\tNL"),
+        &back));
+    PI_CHECK_STR_EQ(back.enrich_cc, "NL");
+    PI_CHECK_STR_EQ(back.enrich_city, "");
+    /* Unknown flag bits are refused instead of being read as new booleans. */
+    PI_CHECK(!pi_proxy_row_decode(
+        "1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0\t1\t0\t1\t99\t0\t\t\t\t",
+        strlen("1\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0\t1\t0\t1\t99\t0\t\t\t\t"),
+        &back));
 }
 
 static void test_seen_roundtrip(void)

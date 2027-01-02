@@ -56,12 +56,19 @@ static void test_due_rules(void)
     PI_CHECK(!pi_source_due(&s, 999999));
     PI_CHECK(pi_source_wait_s(&s, 0) == 0);
 
-    /* Zero interval from a foreign file behaves as the 60 s floor. */
+    /* 0 = 不循环拉取：the source is fetched once per run, so it must never
+     * become due again after that first attempt. */
     s.enabled = true;
     s.fetch_interval_s = 0;
     s.status = PI_SRC_STATUS_OK;
     s.last_fetch = 100;
-    PI_CHECK(pi_source_wait_s(&s, 100) == 60);
+    PI_CHECK(!pi_source_due(&s, 100));
+    PI_CHECK(!pi_source_due(&s, 1000000));
+    /* A failed first attempt is still retried: the operator asked for one pull
+     * per run, not for a source that silently stays empty forever. */
+    s.status = PI_SRC_STATUS_NETWORK_ERROR;
+    PI_CHECK(pi_source_wait_s(&s, 100) == 60u * PI_FETCH_BACKOFF_FACTOR);
+    PI_CHECK(pi_source_due(&s, 100 + 60u * PI_FETCH_BACKOFF_FACTOR));
 
     /* A stored stamp in the future must not park the source. */
     s.fetch_interval_s = 600;
