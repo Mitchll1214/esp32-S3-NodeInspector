@@ -1,5 +1,6 @@
 #include "pi_web.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -264,6 +265,32 @@ static void json_escape(const char *in, char *out, size_t cap)
         }
     }
     out[o] = '\0';
+}
+
+/* Appends formatted text to a bounded buffer. snprintf() alone would make
+ * every caller that builds JSON out of variable-length strings trip
+ * -Wformat-truncation (a compile error here); this stops at the end instead
+ * and never overflows or reads past the buffer. */
+static void buf_add(char *out, size_t cap, size_t *used, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+static void buf_add(char *out, size_t cap, size_t *used, const char *fmt, ...)
+{
+    if (*used >= cap) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(out + *used, cap - *used, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        out[*used] = '\0';
+        return;
+    }
+    if ((size_t)n >= cap - *used) {
+        *used = cap - 1;
+    } else {
+        *used += (size_t)n;
+    }
 }
 
 static esp_err_t api_state(httpd_req_t *req)
@@ -1262,33 +1289,47 @@ static esp_err_t api_nodes_get(httpd_req_t *req)
         /* 二次信息更新: the exit facts are emitted only while the feature is
          * on. With the switch off the page must not show the columns either,
          * so the JSON omits them entirely rather than sending blanks that a
-         * later UI could mistake for "unknown". */
+         * later UI could mistake for "unknown".
+         *
+         * Built piece by piece rather than with one snprintf: every value
+         * here is variable-length (and the escaped ones can double), so a
+         * single format string made the compiler assume a worst case larger
+         * than this buffer and fail the build under -Werror=format-truncation.
+         * buf_add() stops at the end of the buffer instead of overflowing. */
         char enrich_json[560];
+        size_t ej = 0;
         enrich_json[0] = '\0';
         if (enrich_on) {
-            char ip_esc[100];
-            char country_esc[128];
-            char city_esc[128];
+            char ip_esc[96];
+            char country_esc[96];
+            char city_esc[96];
             char cc_esc[16];
             json_escape(k->enrich_ip, ip_esc, sizeof(ip_esc));
             json_escape(k->enrich_country, country_esc, sizeof(country_esc));
             json_escape(k->enrich_city, city_esc, sizeof(city_esc));
             json_escape(k->enrich_cc, cc_esc, sizeof(cc_esc));
-            snprintf(enrich_json, sizeof(enrich_json),
-                     ",\"enrich_state\":\"%s\",\"enrich_risk\":\"%s\","
-                     "\"enrich_risk_label\":\"%s\","
-                     "\"enrich_conn\":\"%s\",\"enrich_conn_label\":\"%s\","
-                     "\"enrich_datacenter\":%s,"
-                     "\"exit_ip\":\"%s\",\"exit_country\":\"%s\","
-                     "\"exit_cc\":\"%s\",\"exit_city\":\"%s\","
-                     "\"enrich_at\":%u",
-                     pi_enrich_state_name((pi_enrich_state_t)k->enrich_state),
-                     pi_enrich_risk_name((pi_enrich_risk_t)k->enrich_risk),
-                     pi_enrich_risk_name((pi_enrich_risk_t)k->enrich_risk),
-                     pi_enrich_conn_name((pi_enrich_conn_t)k->enrich_conn),
-                     pi_enrich_conn_name((pi_enrich_conn_t)k->enrich_conn),
-                     k->enrich_datacenter ? "true" : "false", ip_esc,
-                     country_esc, cc_esc, city_esc, (unsigned)k->enrich_at);
+            buf_add(enrich_json, sizeof(enrich_json), &ej,
+                    ",\"enrich_state\":\"%s\",\"enrich_risk\":\"%s\",",
+                    pi_enrich_state_name((pi_enrich_state_t)k->enrich_state),
+                    pi_enrich_risk_name((pi_enrich_risk_t)k->enrich_risk));
+            buf_add(enrich_json, sizeof(enrich_json), &ej,
+                    "\"enrich_risk_label\":\"%s\",",
+                    pi_enrich_risk_name((pi_enrich_risk_t)k->enrich_risk));
+            buf_add(enrich_json, sizeof(enrich_json), &ej,
+                    "\"enrich_conn\":\"%s\",\"enrich_conn_label\":\"%s\",",
+                    pi_enrich_conn_name((pi_enrich_conn_t)k->enrich_conn),
+                    pi_enrich_conn_name((pi_enrich_conn_t)k->enrich_conn));
+            buf_add(enrich_json, sizeof(enrich_json), &ej,
+                    "\"enrich_datacenter\":%s,",
+                    k->enrich_datacenter ? "true" : "false");
+            buf_add(enrich_json, sizeof(enrich_json), &ej,
+                    "\"exit_ip\":\"%s\",\"exit_country\":\"%s\",", ip_esc,
+                    country_esc);
+            buf_add(enrich_json, sizeof(enrich_json), &ej,
+                    "\"exit_cc\":\"%s\",\"exit_city\":\"%s\",", cc_esc,
+                    city_esc);
+            buf_add(enrich_json, sizeof(enrich_json), &ej, "\"enrich_at\":%u",
+                    (unsigned)k->enrich_at);
         }
 
         const int n = snprintf(
