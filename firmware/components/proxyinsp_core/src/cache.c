@@ -617,7 +617,8 @@ bool pi_source_decode(const char *line, size_t len, pi_source_t *out)
 /* nodes.dat                                                                  */
 /* ------------------------------------------------------------------------- */
 /* Order: fingerprint endpoint protocol first_seen last_seen last_check
- *        latency success fail state source_id config_crc           (11 cols) */
+ *        latency success fail state source_id config_crc
+ *        enrich_state enrich_at country cc city               (14 cols + 3) */
 
 int pi_proxy_row_encode(const pi_proxy_row_t *k, char *out, size_t cap)
 {
@@ -628,13 +629,9 @@ int pi_proxy_row_encode(const pi_proxy_row_t *k, char *out, size_t cap)
                              k->first_seen, k->last_seen, k->last_check,
                              k->latency_ms, k->success_count, k->fail_count,
                              k->state, k->source_id, k->config_crc,
-                             /* 二次信息更新 tail: state, risk, conn, flags,
-                              * lookup timestamp. The strings follow below. */
-                             k->enrich_state, k->enrich_risk, k->enrich_conn,
-                             (uint32_t)k->enrich_datacenter | (k->enrich_vpn ? 2u : 0u) |
-                                 (k->enrich_proxy ? 4u : 0u) | (k->enrich_tor ? 8u : 0u) |
-                                 (k->enrich_threat ? 16u : 0u),
-                             k->enrich_at};
+                             /* 二次信息更新 tail: state + lookup timestamp.
+                              * The strings follow below. */
+                             k->enrich_state, k->enrich_at};
     int o = snprintf(out, cap, "%lu", (unsigned long)nums[0]);
     if (o < 0 || (size_t)o >= cap) {
         return -1;
@@ -647,8 +644,7 @@ int pi_proxy_row_encode(const pi_proxy_row_t *k, char *out, size_t cap)
         }
         pos = (size_t)w;
     }
-    const char *strs[] = {k->enrich_ip, k->enrich_country, k->enrich_cc,
-                          k->enrich_city};
+    const char *strs[] = {k->enrich_country, k->enrich_cc, k->enrich_city};
     for (size_t i = 0; i < sizeof(strs) / sizeof(strs[0]); i++) {
         const int w = put_str(out, cap, pos, strs[i]);
         if (w < 0) {
@@ -694,24 +690,13 @@ bool pi_proxy_row_decode(const char *line, size_t len, pi_proxy_row_t *out)
     k.config_crc = crc;
 
     /* 二次信息更新 tail. Every column is required: a row that stops early is
-     * a v1 record (discarded by the header check before it gets here) or a
+     * a v1/v2 record (discarded by the header check before it gets here) or a
      * truncated line, and either way it is refused rather than half-read. */
-    uint32_t est, risk, conn, flags, at;
+    uint32_t est, at;
     if (!cur_u32(&c, &est) || est > 0xFF) return false;
-    if (!cur_u32(&c, &risk) || risk > 0xFF) return false;
-    if (!cur_u32(&c, &conn) || conn > 0xFF) return false;
-    if (!cur_u32(&c, &flags) || flags > 0x1F) return false;
     if (!cur_u32(&c, &at)) return false;
     k.enrich_state = (uint8_t)est;
-    k.enrich_risk = (uint8_t)risk;
-    k.enrich_conn = (uint8_t)conn;
-    k.enrich_datacenter = (flags & 1u) != 0;
-    k.enrich_vpn = (flags & 2u) != 0;
-    k.enrich_proxy = (flags & 4u) != 0;
-    k.enrich_tor = (flags & 8u) != 0;
-    k.enrich_threat = (flags & 16u) != 0;
     k.enrich_at = at;
-    if (!cur_str_tail(&c, k.enrich_ip, sizeof(k.enrich_ip))) return false;
     if (!cur_str_tail(&c, k.enrich_country, sizeof(k.enrich_country))) return false;
     if (!cur_str_tail(&c, k.enrich_cc, sizeof(k.enrich_cc))) return false;
     if (!cur_str_tail(&c, k.enrich_city, sizeof(k.enrich_city))) return false;

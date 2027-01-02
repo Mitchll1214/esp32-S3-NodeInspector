@@ -1,122 +1,61 @@
-/* Host tests for proxy enrichment (proxyinsp/enrich.h). */
+/* Host tests for proxy enrichment (proxyinsp/enrich.h), geojs edition. */
 #include <string.h>
 
 #include "pi_test.h"
 #include "proxyinsp/enrich.h"
 
-/* The documented 200 response for a hosting address, trimmed to the members
- * the device reads. */
-static const char *DOC_BODY =
-    "{\"ip\":\"8.8.8.8\",\"type\":\"IPv4\",\"hostname\":\"dns.google\","
-    "\"connection\":{\"asn\":15169,\"organization\":\"Google LLC\","
-    "\"type\":\"hosting\"},"
-    "\"location\":{\"continent\":{\"code\":\"NA\",\"name\":\"North America\"},"
-    "\"country\":{\"code\":\"US\",\"name\":\"United States\","
-    "\"flag\":{\"emoji\":\"x\"}},"
-    "\"region\":{\"code\":\"US-CA\",\"name\":\"California\"},"
-    "\"city\":\"Mountain View\",\"postal\":\"94043\","
-    "\"latitude\":37.4056,\"longitude\":-122.0775},"
-    "\"time_zone\":{\"id\":\"America/Los_Angeles\",\"abbreviation\":\"PST\","
-    "\"offset\":-28800},"
-    "\"security\":{\"is_vpn\":false,\"is_proxy\":false,\"is_tor\":false,"
-    "\"is_threat\":false}}";
+/* The real response shape of https://get.geojs.io/v1/ip/geo/8.8.8.8.json. */
+static const char *GEOJS_BODY =
+    "{\"accuracy\":4,\"asn\":15169,\"city\":\"Mountain View\","
+    "\"continent_code\":\"NA\",\"country\":\"United States\","
+    "\"country_code\":\"US\",\"country_code3\":\"USA\",\"ip\":\"8.8.8.8\","
+    "\"latitude\":\"37.4056\",\"longitude\":\"-122.0775\","
+    "\"organization\":\"AS15169 Google LLC\",\"organization_name\":\"Google LLC\","
+    "\"region\":\"California\",\"timezone\":\"America/Los_Angeles\"}";
 
-static void test_parse_documented(void)
+static void test_parse_geojs(void)
 {
     pi_enrich_info_t e;
-    PI_CHECK(pi_enrich_parse(DOC_BODY, strlen(DOC_BODY), &e));
+    PI_CHECK(pi_enrich_parse(GEOJS_BODY, strlen(GEOJS_BODY), &e));
     PI_CHECK(e.state == PI_ENRICH_STATE_OK);
     PI_CHECK_STR_EQ(e.ip, "8.8.8.8");
     PI_CHECK_STR_EQ(e.country, "United States");
     PI_CHECK_STR_EQ(e.cc, "US");
     PI_CHECK_STR_EQ(e.city, "Mountain View");
-    PI_CHECK(e.conn == PI_ENRICH_CONN_HOSTING);
-    /* Every security flag false: a real "low risk" answer. */
-    PI_CHECK(e.risk == PI_ENRICH_RISK_LOW);
-    PI_CHECK(!e.is_vpn);
-    PI_CHECK(pi_enrich_is_datacenter(&e));
+    PI_CHECK_STR_EQ(pi_enrich_state_name(e.state), "已更新");
 }
 
-static void test_risk_levels(void)
+static void test_parse_partial(void)
 {
     pi_enrich_info_t e;
-    /* A VPN/proxy exit is HIGH even when nothing else is flagged. */
-    static const char *vpn =
-        "{\"ip\":\"1.2.3.4\",\"connection\":{\"type\":\"isp\"},"
-        "\"location\":{\"country\":{\"code\":\"NL\",\"name\":\"Netherlands\"},"
-        "\"city\":\"Amsterdam\"},"
-        "\"security\":{\"is_vpn\":true,\"is_proxy\":false,\"is_tor\":false,"
-        "\"is_threat\":false}}";
-    PI_CHECK(pi_enrich_parse(vpn, strlen(vpn), &e));
-    PI_CHECK(e.risk == PI_ENRICH_RISK_HIGH);
-    PI_CHECK(e.is_vpn);
-    /* connection.type says isp, so the datacenter flags decide: none set. */
-    PI_CHECK(!pi_enrich_is_datacenter(&e));
-    PI_CHECK_STR_EQ(pi_enrich_risk_name(e.risk), "高");
-    PI_CHECK_STR_EQ(pi_enrich_conn_name(e.conn), "住宅/宽带");
-
-    /* A threat-only flag is MEDIUM: it is not a known tunnelling exit. */
-    static const char *threat =
-        "{\"ip\":\"5.6.7.8\",\"location\":{\"city\":\"X\"},"
-        "\"security\":{\"is_threat\":true}}";
-    PI_CHECK(pi_enrich_parse(threat, strlen(threat), &e));
-    PI_CHECK(e.risk == PI_ENRICH_RISK_MEDIUM);
-
-    /* No security object at all: UNKNOWN, never "low". */
-    static const char *nosec = "{\"ip\":\"5.6.7.8\",\"location\":{\"city\":\"X\"}}";
-    PI_CHECK(pi_enrich_parse(nosec, strlen(nosec), &e));
+    /* Only the country code arrived: still a usable answer. */
+    static const char *cc = "{\"country_code\":\"JP\",\"ip\":\"4.4.4.4\"}";
+    PI_CHECK(pi_enrich_parse(cc, strlen(cc), &e));
     PI_CHECK(e.state == PI_ENRICH_STATE_OK);
-    PI_CHECK(e.risk == PI_ENRICH_RISK_UNKNOWN);
-    PI_CHECK_STR_EQ(pi_enrich_risk_name(e.risk), "未知");
-}
+    PI_CHECK_STR_EQ(e.cc, "JP");
+    PI_CHECK_STR_EQ(e.country, "");
+    PI_CHECK_STR_EQ(e.city, "");
 
-static void test_datacenter_signals(void)
-{
-    pi_enrich_info_t e;
-    /* connection.type says hosting. */
-    static const char *hosting =
-        "{\"ip\":\"1.1.1.1\",\"connection\":{\"type\":\"hosting\"},"
-        "\"location\":{\"country\":{\"code\":\"AU\",\"name\":\"Australia\"}}}";
-    PI_CHECK(pi_enrich_parse(hosting, strlen(hosting), &e));
-    PI_CHECK(e.conn == PI_ENRICH_CONN_HOSTING);
-    PI_CHECK(pi_enrich_is_datacenter(&e));
-    PI_CHECK_STR_EQ(pi_enrich_conn_name(e.conn), "机房/数据中心");
-
-    /* No connection.type, but the binary hosting flag. */
-    static const char *cloud =
-        "{\"ip\":\"9.9.9.9\",\"location\":{\"city\":\"Y\"},"
-        "\"security\":{\"is_cloud_provider\":true}}";
-    PI_CHECK(pi_enrich_parse(cloud, strlen(cloud), &e));
-    PI_CHECK(e.conn == PI_ENRICH_CONN_UNKNOWN);
-    PI_CHECK(e.datacenter);
-    PI_CHECK(pi_enrich_is_datacenter(&e));
-
-    /* A residential line with a stale cloud flag stays residential. */
-    static const char *isp =
-        "{\"ip\":\"2.2.2.2\",\"connection\":{\"type\":\"ISP\"},"
-        "\"location\":{\"city\":\"Z\"},\"security\":{\"is_cloud_provider\":true}}";
-    PI_CHECK(pi_enrich_parse(isp, strlen(isp), &e));
-    PI_CHECK(e.conn == PI_ENRICH_CONN_ISP); /* case-insensitive */
-    PI_CHECK(!pi_enrich_is_datacenter(&e));
-
-    /* Unknown word keeps UNKNOWN instead of guessing. */
-    static const char *weird =
-        "{\"ip\":\"3.3.3.3\",\"connection\":{\"type\":\"satellite\"},"
-        "\"location\":{\"city\":\"Q\"}}";
-    PI_CHECK(pi_enrich_parse(weird, strlen(weird), &e));
-    PI_CHECK(e.conn == PI_ENRICH_CONN_UNKNOWN);
-    PI_CHECK_STR_EQ(pi_enrich_conn_name(e.conn), "未知");
+    /* Long strings are truncated, never overflowed. */
+    char longcity[512];
+    size_t n = 0;
+    n += (size_t)snprintf(longcity + n, sizeof(longcity) - n, "{\"city\":\"");
+    for (int i = 0; i < 200 && n + 2 < sizeof(longcity); i++) {
+        longcity[n++] = 'a';
+    }
+    n += (size_t)snprintf(longcity + n, sizeof(longcity) - n, "\"}");
+    PI_CHECK(pi_enrich_parse(longcity, n, &e));
+    PI_CHECK(strlen(e.city) == PI_ENRICH_CITY_MAX - 1);
 }
 
 static void test_parse_rejects(void)
 {
     pi_enrich_info_t e;
-    /* An error document is a failed lookup, not an empty success. */
-    static const char *err =
-        "{\"code\":\"API_KEY_INVALID\",\"message\":\"API key does not exist\"}";
+    /* geojs answers {"error": "..."} for an unknown address. */
+    static const char *err = "{\"error\":\"failed to find an ip in the database\"}";
     PI_CHECK(!pi_enrich_parse(err, strlen(err), &e));
     PI_CHECK(e.state == PI_ENRICH_STATE_ERROR);
-    PI_CHECK_STR_EQ(pi_enrich_state_name(e.state), "更新失败");
+    PI_CHECK_STR_EQ(pi_enrich_state_name(e.state), "获取失败");
 
     static const char *garbage = "not json at all";
     PI_CHECK(!pi_enrich_parse(garbage, strlen(garbage), &e));
@@ -126,77 +65,66 @@ static void test_parse_rejects(void)
     PI_CHECK(!pi_enrich_parse(NULL, 0, &e));
     PI_CHECK(e.state == PI_ENRICH_STATE_ERROR);
 
-    /* A JSON array is not a lookup either. */
+    /* A JSON array is not a lookup answer either. */
     static const char *arr = "[{\"ip\":\"1.2.3.4\"}]";
     PI_CHECK(!pi_enrich_parse(arr, strlen(arr), &e));
 }
 
-static void test_parse_partial(void)
+static void test_exit_ip_ipify(void)
 {
-    pi_enrich_info_t e;
-    /* Only the country code arrived: that is still a usable answer. */
-    static const char *cc =
-        "{\"ip\":\"4.4.4.4\",\"location\":{\"country\":{\"code\":\"JP\"}}}";
-    PI_CHECK(pi_enrich_parse(cc, strlen(cc), &e));
-    PI_CHECK(e.state == PI_ENRICH_STATE_OK);
-    PI_CHECK_STR_EQ(e.country, "JP");
-    PI_CHECK_STR_EQ(e.cc, "JP");
-    PI_CHECK_STR_EQ(e.city, "");
-
-    /* Long strings are truncated, never overflowed. */
-    char longcity[512];
-    size_t n = 0;
-    n += (size_t)snprintf(longcity + n, sizeof(longcity) - n,
-                          "{\"ip\":\"6.6.6.6\",\"location\":{\"city\":\"");
-    for (int i = 0; i < 200 && n + 2 < sizeof(longcity); i++) {
-        longcity[n++] = 'a';
-    }
-    n += (size_t)snprintf(longcity + n, sizeof(longcity) - n, "\"}}");
-    PI_CHECK(pi_enrich_parse(longcity, n, &e));
-    PI_CHECK(strlen(e.city) == PI_ENRICH_CITY_MAX - 1);
+    char ip[PI_ENRICH_IP_MAX];
+    /* Bare body, with and without the trailing newline. */
+    PI_CHECK(pi_enrich_exit_ip("1.2.3.4\n", 8, ip, sizeof(ip)));
+    PI_CHECK_STR_EQ(ip, "1.2.3.4");
+    PI_CHECK(pi_enrich_exit_ip("1.2.3.4", 7, ip, sizeof(ip)));
+    PI_CHECK_STR_EQ(ip, "1.2.3.4");
+    PI_CHECK(pi_enrich_exit_ip("2606:4700::6810:84e5\n", 21, ip, sizeof(ip)));
+    PI_CHECK_STR_EQ(ip, "2606:4700::6810:84e5");
 }
 
-static void test_budget(void)
+static void test_exit_ip_trace(void)
 {
-    pi_enrich_budget_t b;
-    pi_enrich_budget_init(&b, PI_ENRICH_LIMIT_PER_MIN);
-    /* 60 lookups go through, the 61st is refused. */
-    for (int i = 0; i < 60; i++) {
-        PI_CHECK(pi_enrich_budget_take(&b, 1000u));
-    }
-    PI_CHECK(!pi_enrich_budget_take(&b, 1000u));
-    PI_CHECK(pi_enrich_budget_left(&b, 1000u) == 0);
-    PI_CHECK(pi_enrich_budget_wait_s(&b, 1000u) == 60u);
-    PI_CHECK(pi_enrich_budget_wait_s(&b, 1030u) == 30u);
-    /* A new window frees the full allowance. */
-    PI_CHECK(pi_enrich_budget_take(&b, 1060u));
-    PI_CHECK(pi_enrich_budget_left(&b, 1060u) == 59);
+    char ip[PI_ENRICH_IP_MAX];
+    /* Cloudflare cdn-cgi/trace: many key=value lines, ip= among them. */
+    static const char *trace =
+        "fl=123f456\r\n"
+        "h=www.cloudflare.com\r\n"
+        "ip=203.0.113.7\r\n"
+        "ts=1700000000\r\n"
+        "tls=TLSv1.3\r\n"
+        "sni=plaintext\r\n"
+        "warp=off\r\n"
+        "loc=HK\r\n";
+    PI_CHECK(pi_enrich_exit_ip(trace, strlen(trace), ip, sizeof(ip)));
+    PI_CHECK_STR_EQ(ip, "203.0.113.7");
+}
 
-    /* Unlimited when the limit is 0. */
-    pi_enrich_budget_t u;
-    pi_enrich_budget_init(&u, 0);
-    for (int i = 0; i < 200; i++) {
-        PI_CHECK(pi_enrich_budget_take(&u, 5u));
-    }
-    PI_CHECK(pi_enrich_budget_wait_s(&u, 5u) == 0u);
-
-    /* A clock that jumps backwards must not strand the budget: the window
-     * restarts instead of refusing forever. */
-    pi_enrich_budget_t c;
-    pi_enrich_budget_init(&c, 2);
-    PI_CHECK(pi_enrich_budget_take(&c, 5000u));
-    PI_CHECK(pi_enrich_budget_take(&c, 5000u));
-    PI_CHECK(!pi_enrich_budget_take(&c, 5000u));
-    PI_CHECK(pi_enrich_budget_take(&c, 10u));
+static void test_exit_ip_rejects(void)
+{
+    char ip[PI_ENRICH_IP_MAX];
+    ip[0] = 'x';
+    /* No address in the body: false, and the output stays empty. */
+    PI_CHECK(!pi_enrich_exit_ip("", 0, ip, sizeof(ip)));
+    PI_CHECK(!pi_enrich_exit_ip("gateway says no\n", 16, ip, sizeof(ip)));
+    PI_CHECK_STR_EQ(ip, "");
+    /* Injection attempts are not addresses. */
+    PI_CHECK(!pi_enrich_exit_ip("ip=1.2.3.4; rm -rf /\n", 21, ip, sizeof(ip)));
+    PI_CHECK_STR_EQ(ip, "");
+    PI_CHECK(!pi_enrich_exit_ip("1.2.3.4<script>", 15, ip, sizeof(ip)));
+    PI_CHECK_STR_EQ(ip, "");
+    /* Over-long addresses are refused rather than truncated. */
+    static const char *long_addr =
+        "1111:2222:3333:4444:5555:6666:7777:8888:9999:aaaa\n";
+    PI_CHECK(!pi_enrich_exit_ip(long_addr, strlen(long_addr), ip, sizeof(ip)));
 }
 
 int main(void)
 {
-    test_parse_documented();
-    test_risk_levels();
-    test_datacenter_signals();
-    test_parse_rejects();
+    test_parse_geojs();
     test_parse_partial();
-    test_budget();
+    test_parse_rejects();
+    test_exit_ip_ipify();
+    test_exit_ip_trace();
+    test_exit_ip_rejects();
     return pi_test_summary("enrich");
 }

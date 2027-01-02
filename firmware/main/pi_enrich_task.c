@@ -1,24 +1,37 @@
 /*
  * ProxyInspector — 二次信息更新 task (stage 3.6). See pi_enrich_task.h.
  *
- * The I/O half of the enrichment feature: build the request, look up one
- * exit address, store the decoded answer on the node row. Every decision
- * (what a response means, the Chinese wording, the per-minute budget) lives
- * in proxyinsp_core/enrich.c and is host-tested.
+ * The I/O half of the enrichment feature. Every decision (what a geojs body
+ * means, the Chinese wording, what counts as an exit address) lives in
+ * proxyinsp_core/enrich.c and is host-tested; this file only performs the two
+ * requests and owns the task.
  *
  * Pass model
- *   A pass starts when the switch is on, a key is set, the device is online,
- *   and either the operator asked for one explicitly or the checker has
- *   finished (no claimable work left for PI_ENRICH_IDLE_S seconds). It then
- *   walks the node table in insertion order, looking up every VALID row that
- *   has no exit data yet, at most PI_ENRICH_LIMIT_PER_MIN requests per rolling
- *   minute. The pass ends when the table is exhausted, the budget runs out for
- *   good (a bad key / exhausted quota), the switch is turned off, or the
- *   operator stops the run.
+ *   A full pass starts PI_ENRICH_IDLE_S seconds after the checker reports no
+ *   claimable work (it is armed, online and its scheduler has nothing due),
+ *   or immediately when the operator asks for one. It walks the node table
+ *   for every VALID row still 待更新 (no data yet) and refreshes one at a
+ *   time: exit address through the proxy's own tunnel, then the geojs city /
+ *   country record over direct HTTPS. Rows already answered or marked 获取失败
+ *   are left alone — the operator can click the 位置 cell of any row to
+ *   refresh that one row on demand (pi_enrich_request_one()).
  *
- * Why after the pass instead of per node — see the header: 60 lookups/min is
- * shared by every caller of the key, and interleaving would stretch the check
- * pass and leave a random subset updated on a stop.
+ * Never in the way
+ *   The two requests per row run on this low-priority task, never on the
+ *   checker: a slow echo service, a dead geojs endpoint or a hanging proxy
+ *   marks the row 获取失败 and moves on, it never delays or stops a check.
+ *   A pass yields right away if the checker becomes busy again.
+ *
+ * Run policy
+ *   - always on: get.geojs.io is free and keyless, there is nothing to
+ *     configure and no switch to forget
+ *   - nothing runs while the device is offline: the row is left as it was
+ *   - a single-row request runs even when the checker is idle/unarmed, as
+ *     long as Wi-Fi is connected
+ *
+ * Memory: one row scratch array, one fingerprint snapshot, one body buffer,
+ * one echo buffer, all allocated once (PSRAM first). Nothing grows with the
+ * node count.
  */
 #include "pi_enrich_task.h"
 
@@ -34,56 +47,69 @@
 #include "freertos/task.h"
 
 #include "pi_checker.h"
-#include "pi_config.h"
+#include "pi_checker_exec.h"
 #include "pi_http_client.h"
-#include "pi_state.h"
 #include "pi_store.h"
 #include "pi_wifi.h"
 #include "proxyinsp/enrich.h"
 
 static const char *TAG = "pi_enrich";
 
-/* Lower than the checker and the downloader: enrichment is the least urgent
- * work on the device. */
+/* Lower than the checker, the downloader and the web server: enrichment is
+ * the least urgent work on the device. The stack matches the checker's: a
+ * lookup opens a TLS session (to the proxy or to geojs), whose handshake is
+ * the deepest frame this task ever runs. */
 #define PI_ENRICH_TASK_PRIO 2
-#define PI_ENRICH_TASK_STACK 8192
-/* Wake-up while idle. A pass is only ever started from here, so this is the
- * latency between "the check pass finished" and "enrichment starts". */
-#define PI_ENRICH_IDLE_S 5u
-/* A failed lookup is retried on a later pass, but not before this long: a
- * service that is down must not turn into a hot loop over the whole table. */
-#define PI_ENRICH_RETRY_MIN_S 300u
-#define PI_ENRICH_RETRY_MAX_S 3600u
-/* Lookups per pass before the task yields the radio back to the checker even
- * if the budget would allow more. Keeps a long pass from monopolising Wi-Fi. */
-#define PI_ENRICH_PAUSE_MS 250
+#define PI_ENRICH_TASK_STACK 12288
+/* Pause between two rows of a pass: let the Wi-Fi stack and the checker
+ * breathe between lookups. */
+#define PI_ENRICH_PAUSE_MS 100u
+/* Longest URI we fetch out of seen.dat (same bound the web layer uses). */
+#define PI_ENRICH_URI_MAX 512u
+/* Echo reply cap. Cloudflare's trace is ~300 bytes, a bare address body is
+ * under 46; anything much larger is not an echo answer. */
+#define PI_ENRICH_ECHO_MAX 512u
+/* Queued single-row requests. An operator can click a page of rows quickly;
+ * one slot per distinct fingerprint, oldest dropped when full. */
+#define PI_ENRICH_ONE_MAX 32u
+
+/* Echo services, tried in this order THROUGH the proxy's tunnel (plain HTTP,
+ * port 80). The first one that yields an address wins. Formats:
+ *   api.ipify.org        whole body is the address
+ *   www.cloudflare.com   "key=value" lines, ip= is the address */
+static const struct {
+    const char *host;
+    const char *path;
+} s_echo_services[] = {
+    {"api.ipify.org", "/"},
+    {"www.cloudflare.com", "/cdn-cgi/trace"},
+};
 
 static TaskHandle_t s_task;
 static SemaphoreHandle_t s_lock;
 static bool s_started;
 static volatile bool s_request;
 
-/* Counters. Written by the task, read by the web handlers. */
+/* Counters. Written by the task, read by the web handlers (under s_lock). */
 static pi_enrich_stats_t s_stats;
+static bool s_single; /* a single-row update is running right now */
 
-/* Rows scratch: one PSRAM array, allocated once, reused by every pass. */
+/* Row scratch: one PSRAM array plus a fingerprint snapshot, allocated once
+ * and reused by every pass. */
 static pi_proxy_row_t *s_rows;
 static int s_rows_cap;
+static uint32_t *s_fps;
 
-/* Request scratch: the body buffer and the URL both live for the whole task. */
+/* Request scratch owned by the task: geojs body, echo body, URL and URI. */
 static char *s_body;
+static char *s_echo;
 static char s_url[512];
+static char s_uri[PI_ENRICH_URI_MAX + 1];
 
-/* Per-fingerprint retry gate: a lookup that failed is not attempted again
- * before its backoff expired. Bounded ring — a node that is not in it has no
- * pending retry, which is the common case. */
-#define PI_ENRICH_RETRY_RING 256u
-static struct {
-    uint32_t fp;
-    uint32_t at;   /* earliest next attempt */
-    uint16_t fails; /* consecutive failures, drives the backoff */
-} s_retry[PI_ENRICH_RETRY_RING];
-static uint16_t s_retry_next;
+/* Single-row request queue. */
+static uint32_t s_one[PI_ENRICH_ONE_MAX];
+static uint8_t s_one_head;
+static uint8_t s_one_count;
 
 static uint32_t now_s(void)
 {
@@ -104,71 +130,24 @@ static void unlock(void)
     }
 }
 
-/* Earliest next attempt for this fingerprint, 0 when it may be tried now. */
-static uint32_t retry_at(uint32_t fp)
+static void *psram_alloc(size_t bytes)
 {
-    for (size_t i = 0; i < PI_ENRICH_RETRY_RING; i++) {
-        if (s_retry[i].fp == fp) {
-            return s_retry[i].at;
-        }
-    }
-    return 0;
+    void *p = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p != NULL ? p : malloc(bytes);
 }
 
-/* Record a failure and compute the next attempt time (exponential backoff,
- * capped). Called from the task only. */
-static void retry_note(uint32_t fp, uint32_t now)
-{
-    size_t slot = PI_ENRICH_RETRY_RING;
-    for (size_t i = 0; i < PI_ENRICH_RETRY_RING; i++) {
-        if (s_retry[i].fp == fp) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == PI_ENRICH_RETRY_RING) {
-        slot = s_retry_next;
-        s_retry_next = (uint16_t)((s_retry_next + 1u) % PI_ENRICH_RETRY_RING);
-        s_retry[slot].fp = fp;
-        s_retry[slot].fails = 0;
-    }
-    if (s_retry[slot].fails < 16u) {
-        s_retry[slot].fails++;
-    }
-    uint32_t delay = PI_ENRICH_RETRY_MIN_S;
-    for (uint16_t i = 1; i < s_retry[slot].fails && delay < PI_ENRICH_RETRY_MAX_S; i++) {
-        delay *= 2u;
-    }
-    if (delay > PI_ENRICH_RETRY_MAX_S) {
-        delay = PI_ENRICH_RETRY_MAX_S;
-    }
-    s_retry[slot].at = now + delay;
-}
-
-/* A success clears the backoff: the address was answered, whatever it said. */
-static void retry_clear(uint32_t fp)
-{
-    for (size_t i = 0; i < PI_ENRICH_RETRY_RING; i++) {
-        if (s_retry[i].fp == fp) {
-            s_retry[i].fp = 0;
-            s_retry[i].at = 0;
-            s_retry[i].fails = 0;
-            return;
-        }
-    }
-}
-
+/* Allocate the scratch once. Caller holds s_lock (heap_caps_malloc is
+ * thread-safe, but the lazily-allocated globals must not race). */
 static bool rows_ready(void)
 {
     if (s_rows == NULL) {
         s_rows_cap = (int)PI_STORE_MAX_NODES;
-        s_rows = (pi_proxy_row_t *)heap_caps_malloc(
-            (size_t)s_rows_cap * sizeof(pi_proxy_row_t),
-            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_rows = (pi_proxy_row_t *)psram_alloc((size_t)s_rows_cap *
+                                               sizeof(pi_proxy_row_t));
         if (s_rows == NULL) {
             s_rows_cap = 512;
-            s_rows = (pi_proxy_row_t *)malloc((size_t)s_rows_cap *
-                                              sizeof(pi_proxy_row_t));
+            s_rows = (pi_proxy_row_t *)psram_alloc((size_t)s_rows_cap *
+                                                   sizeof(pi_proxy_row_t));
         }
         if (s_rows == NULL) {
             ESP_LOGE(TAG, "no memory for the node scratch");
@@ -176,54 +155,62 @@ static bool rows_ready(void)
             return false;
         }
     }
-    if (s_body == NULL) {
-        s_body = (char *)heap_caps_malloc(PI_ENRICH_BODY_MAX + 1,
-                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (s_body == NULL) {
-            s_body = (char *)malloc(PI_ENRICH_BODY_MAX + 1);
+    if (s_fps == NULL) {
+        s_fps = (uint32_t *)psram_alloc((size_t)s_rows_cap * sizeof(uint32_t));
+        if (s_fps == NULL) {
+            ESP_LOGE(TAG, "no memory for the fingerprint scratch");
+            return false;
         }
+    }
+    if (s_body == NULL) {
+        s_body = (char *)psram_alloc(PI_ENRICH_BODY_MAX + 1);
         if (s_body == NULL) {
             ESP_LOGE(TAG, "no memory for the response buffer");
+            return false;
+        }
+    }
+    if (s_echo == NULL) {
+        s_echo = (char *)psram_alloc(PI_ENRICH_ECHO_MAX);
+        if (s_echo == NULL) {
+            ESP_LOGE(TAG, "no memory for the echo buffer");
             return false;
         }
     }
     return true;
 }
 
-/* Copy the decoded answer onto a node row. */
-static void apply_info(pi_proxy_row_t *row, const pi_enrich_info_t *info)
+/* --- request halves ------------------------------------------------------- */
+
+/* Step 1: the exit address, read through the proxy's own tunnel. `uri` is the
+ * stored proxy line; `ip` receives the address on success. */
+static bool fetch_exit_ip(const char *uri, size_t uri_len, char *ip, size_t ip_cap)
 {
-    row->enrich_state = (uint8_t)info->state;
-    row->enrich_risk = (uint8_t)info->risk;
-    row->enrich_conn = (uint8_t)info->conn;
-    row->enrich_datacenter = info->datacenter;
-    row->enrich_vpn = info->is_vpn;
-    row->enrich_proxy = info->is_proxy;
-    row->enrich_tor = info->is_tor;
-    row->enrich_threat = info->is_threat;
-    row->enrich_at = info->at;
-    snprintf(row->enrich_ip, sizeof(row->enrich_ip), "%s", info->ip);
-    snprintf(row->enrich_country, sizeof(row->enrich_country), "%s", info->country);
-    snprintf(row->enrich_cc, sizeof(row->enrich_cc), "%s", info->cc);
-    snprintf(row->enrich_city, sizeof(row->enrich_city), "%s", info->city);
+    ip[0] = '\0';
+    for (size_t i = 0; i < sizeof(s_echo_services) / sizeof(s_echo_services[0]);
+         i++) {
+        size_t blen = 0;
+        if (!pi_exec_tunnel_http_line(uri, uri_len, s_echo_services[i].host,
+                                      s_echo_services[i].path,
+                                      PI_ENRICH_TIMEOUT_MS, s_echo,
+                                      PI_ENRICH_ECHO_MAX, &blen)) {
+            continue;
+        }
+        if (pi_enrich_exit_ip(s_echo, blen, ip, ip_cap)) {
+            return true;
+        }
+    }
+    return false;
 }
 
-/* Look up one address. Returns the pi_http_result_t so the caller can tell a
- * rejected key (stop the pass) from a transient network error (retry later). */
-static pi_http_result_t lookup(const char *key, const char *ip,
-                               pi_enrich_info_t *out, int *status)
+/* Step 2: the geojs record for one address, direct HTTPS. Returns true when
+ * the body decoded into `out` (out->state is OK then). */
+static bool geo_lookup(const char *ip, pi_enrich_info_t *out)
 {
-    /* The service takes the address in the path and the key in `token`, per
-     * the documented API. */
-    const int n = snprintf(s_url, sizeof(s_url), "%s/%s?token=%s", PI_ENRICH_API_URL,
-                           ip, key);
+    const int n = snprintf(s_url, sizeof(s_url), "%s%s%s", PI_ENRICH_GEO_PREFIX,
+                           ip, PI_ENRICH_GEO_SUFFIX);
     if (n < 0 || (size_t)n >= sizeof(s_url)) {
-        if (status != NULL) {
-            *status = 0;
-        }
-        return PI_HTTP_INTERNAL;
+        return false;
     }
-
     static const char *accept = "Accept: application/json";
     const char *headers[2] = {accept, NULL};
 
@@ -238,40 +225,128 @@ static pi_http_result_t lookup(const char *key, const char *ip,
 
     pi_http_resp_t resp;
     memset(&resp, 0, sizeof(resp));
-    const pi_http_result_t res = pi_http_fetch(&req, &resp);
-    if (status != NULL) {
-        *status = resp.status;
+    if (pi_http_fetch(&req, &resp) != PI_HTTP_OK) {
+        return false;
     }
-    if (res != PI_HTTP_OK) {
-        return res;
-    }
-    if (!pi_enrich_parse(s_body, resp.bytes, out)) {
-        return PI_HTTP_HTTP_ERROR; /* 200 with an error document */
-    }
-    out->at = now_s();
-    return PI_HTTP_OK;
+    return pi_enrich_parse(s_body, resp.bytes, out);
 }
 
-/* One pass. Returns how many lookups completed. */
+/* --- one row -------------------------------------------------------------- */
+
+/* Write the decoded answer onto the row. */
+static void apply_info(pi_proxy_row_t *row, const pi_enrich_info_t *info)
+{
+    row->enrich_state = (uint8_t)info->state;
+    row->enrich_at = info->at;
+    snprintf(row->enrich_country, sizeof(row->enrich_country), "%s", info->country);
+    snprintf(row->enrich_cc, sizeof(row->enrich_cc), "%s", info->cc);
+    snprintf(row->enrich_city, sizeof(row->enrich_city), "%s", info->city);
+}
+
+/* Mark a row 获取失败: no data, just the attempt timestamp so the UI can say
+ * when it tried. The operator can click the row to try again. */
+static void mark_error(pi_proxy_row_t *row)
+{
+    row->enrich_state = (uint8_t)PI_ENRICH_STATE_ERROR;
+    row->enrich_at = now_s();
+    row->enrich_country[0] = '\0';
+    row->enrich_cc[0] = '\0';
+    row->enrich_city[0] = '\0';
+}
+
+/* Refresh one stored row: tunnel echo -> geojs -> write back. Returns true
+ * when the row now holds a fresh answer, false when it was marked 获取失败
+ * (or the row is gone / no longer VALID). Caller must not hold s_lock. */
+static bool update_one(uint32_t fp)
+{
+    pi_proxy_row_t row;
+    if (!pi_store_node_get(fp, &row)) {
+        return false;
+    }
+    if (row.state != PI_CHECK_VALID) {
+        return false;
+    }
+
+    pi_enrich_info_t info;
+    memset(&info, 0, sizeof(info));
+    bool ok = false;
+    size_t uri_len = 0;
+    if (pi_store_seen_uri(fp, s_uri, sizeof(s_uri), &uri_len)) {
+        char exit_ip[PI_ENRICH_IP_MAX];
+        exit_ip[0] = '\0';
+        if (fetch_exit_ip(s_uri, uri_len, exit_ip, sizeof(exit_ip)) &&
+            geo_lookup(exit_ip, &info)) {
+            ok = true;
+        }
+    }
+
+    /* Re-read: a check may have rewritten the row while the two requests
+     * were in flight, and this write must not undo its verdict. */
+    if (!pi_store_node_get(fp, &row)) {
+        return false;
+    }
+    if (row.state != PI_CHECK_VALID) {
+        return false;
+    }
+    if (ok) {
+        info.at = now_s();
+        apply_info(&row, &info);
+    } else {
+        mark_error(&row);
+    }
+    pi_store_node_put(&row);
+    return ok;
+}
+
+/* True while the checker is armed and its scheduler still has work: a full
+ * pass yields the radio to it instead of delaying a verdict. */
+static bool checker_busy(void)
+{
+    if (!pi_checker_active()) {
+        return false;
+    }
+    pi_checker_stats_t st;
+    memset(&st, 0, sizeof(st));
+    pi_checker_stats(&st);
+    return st.due > 0u;
+}
+
+/* True when the checker is armed, online, and has nothing claimable. */
+static bool checker_idle(void)
+{
+    return pi_checker_active() && pi_wifi_is_connected() && !checker_busy();
+}
+
+/* --- pass ----------------------------------------------------------------- */
+
+/* Whether a row still needs its first answer: VALID and never looked up.
+ * ERROR rows are only retried on an explicit click, so a dead endpoint can
+ * never turn the idle loop into a hot retry loop over the whole table. */
+static bool needs_first_lookup(const pi_proxy_row_t *r)
+{
+    return r->state == PI_CHECK_VALID &&
+           r->enrich_state == (uint8_t)PI_ENRICH_STATE_PENDING;
+}
+
+/* One full pass over the 待更新 rows. Returns how many rows it attempted. */
 static uint32_t run_pass(void)
 {
-    if (!rows_ready()) {
+    lock();
+    const bool ready = rows_ready();
+    unlock();
+    if (!ready) {
         return 0;
     }
-    const pi_cfg_t *cfg = pi_cfg_get();
-    char key[PI_ENRICH_KEY_MAX + 1];
-    snprintf(key, sizeof(key), "%s", cfg != NULL ? cfg->enrich_key : "");
 
+    lock();
     const int rows = pi_store_nodes(s_rows, s_rows_cap);
-
-    /* Count what is queued so the page can show "12/48". */
     uint32_t todo = 0;
     for (int i = 0; i < rows; i++) {
-        if (s_rows[i].state == PI_CHECK_VALID && s_rows[i].enrich_state == 0) {
+        s_fps[i] = s_rows[i].fingerprint;
+        if (needs_first_lookup(&s_rows[i])) {
             todo++;
         }
     }
-    lock();
     s_stats.running = true;
     s_stats.total = todo;
     s_stats.done = 0;
@@ -279,16 +354,6 @@ static uint32_t run_pass(void)
     s_stats.failed = 0;
     s_stats.last_reason[0] = '\0';
     unlock();
-    if (todo == 0) {
-        lock();
-        s_stats.running = false;
-        s_stats.last_s = now_s();
-        unlock();
-        return 0;
-    }
-
-    pi_enrich_budget_t budget;
-    pi_enrich_budget_init(&budget, PI_ENRICH_LIMIT_PER_MIN);
 
     uint32_t done = 0;
     uint32_t ok = 0;
@@ -296,78 +361,34 @@ static uint32_t run_pass(void)
     const char *reason = "";
 
     for (int i = 0; i < rows; i++) {
-        if (!pi_cfg_enrich_ready()) {
-            reason = "开关已关闭";
+        if (!pi_wifi_is_connected()) {
+            reason = "设备离线";
             break;
         }
         if (!pi_checker_active()) {
             reason = "检测已停止";
             break;
         }
-        if (!pi_wifi_is_connected()) {
-            reason = "设备离线";
+        if (checker_busy()) {
+            /* The checker has work again: yield the radio back to it and
+             * pick the rest up after it settles. */
+            reason = "检测进行中";
             break;
         }
-        /* Re-read the row: a check may have replaced it since the snapshot. */
         pi_proxy_row_t row;
-        if (!pi_store_node_get(s_rows[i].fingerprint, &row)) {
+        if (!pi_store_node_get(s_fps[i], &row)) {
             continue; /* deleted meanwhile */
         }
-        if (row.state != PI_CHECK_VALID || row.enrich_state != 0) {
-            continue;
+        if (!needs_first_lookup(&row)) {
+            continue; /* answered, failed or re-checked since the snapshot */
         }
-        const uint32_t t = now_s();
-        const uint32_t wait_until = retry_at(row.fingerprint);
-        if (wait_until != 0 && t < wait_until) {
-            continue; /* backing off after a failure */
-        }
-        /* The budget is per rolling minute: wait it out instead of skipping,
-         * because the next window will free the slot. */
-        while (!pi_enrich_budget_take(&budget, now_s())) {
-            if (!pi_cfg_enrich_ready() || !pi_checker_active()) {
-                break;
-            }
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
-        if (!pi_cfg_enrich_ready() || !pi_checker_active()) {
-            reason = pi_cfg_enrich_ready() ? "检测已停止" : "开关已关闭";
-            break;
-        }
-
-        pi_enrich_info_t info;
-        int status = 0;
-        const pi_http_result_t res = lookup(key, row.enrich_ip, &info, &status);
+        const bool good = update_one(s_fps[i]);
         done++;
-        if (res == PI_HTTP_OK) {
+        if (good) {
             ok++;
-            retry_clear(row.fingerprint);
-            apply_info(&row, &info);
         } else {
             failed++;
-            /* Keep the address out of the row but remember the failure, so the
-             * UI shows 更新失败 instead of looking like it never ran. */
-            memset(&info, 0, sizeof(info));
-            info.state = PI_ENRICH_STATE_ERROR;
-            info.at = now_s();
-            apply_info(&row, &info);
-            retry_note(row.fingerprint, now_s());
-            if (status == 401 || status == 403) {
-                reason = "API Key 无效";
-                pi_store_node_put(&row);
-                break;
-            }
-            if (status == 429) {
-                reason = "超出接口频率限制";
-                pi_store_node_put(&row);
-                break;
-            }
-            if (status == 402) {
-                reason = "接口额度已用尽";
-                pi_store_node_put(&row);
-                break;
-            }
         }
-        pi_store_node_put(&row);
         lock();
         s_stats.done = done;
         s_stats.ok = ok;
@@ -376,81 +397,93 @@ static uint32_t run_pass(void)
         vTaskDelay(pdMS_TO_TICKS(PI_ENRICH_PAUSE_MS));
     }
 
-    const uint32_t t_end = now_s();
     lock();
     s_stats.running = false;
     s_stats.done = done;
     s_stats.ok = ok;
     s_stats.failed = failed;
-    s_stats.last_s = t_end;
+    s_stats.last_s = now_s();
     snprintf(s_stats.last_reason, sizeof(s_stats.last_reason), "%s", reason);
     if (reason[0] != '\0') {
         s_stats.stops++;
     }
     unlock();
-    pi_enrich_sync_config();
     if (reason[0] != '\0') {
         ESP_LOGW(TAG, "pass stopped after %u lookups: %s", (unsigned)done, reason);
     } else {
-        ESP_LOGI(TAG, "pass finished: %u lookups (%u ok, %u failed)", (unsigned)done,
-                 (unsigned)ok, (unsigned)failed);
+        ESP_LOGI(TAG, "pass finished: %u lookups (%u ok, %u failed)",
+                 (unsigned)done, (unsigned)ok, (unsigned)failed);
     }
     return done;
 }
 
-/* True when the checker has no work left: it is armed, online, and the
- * scheduler reports nothing claimable. */
-static bool checker_idle(void)
+/* --- single-row queue ----------------------------------------------------- */
+
+static bool one_pop(uint32_t *fp)
 {
-    if (!pi_checker_active() || !pi_wifi_is_connected()) {
-        return false;
+    bool got = false;
+    lock();
+    if (s_one_count > 0) {
+        *fp = s_one[s_one_head];
+        s_one_head = (uint8_t)((s_one_head + 1u) % PI_ENRICH_ONE_MAX);
+        s_one_count--;
+        got = true;
     }
-    pi_checker_stats_t st;
-    memset(&st, 0, sizeof(st));
-    pi_checker_stats(&st);
-    return st.due == 0u;
+    unlock();
+    return got;
 }
+
+/* --- task ----------------------------------------------------------------- */
 
 static void enrich_task(void *arg)
 {
     (void)arg;
     uint32_t idle_since = 0;
     for (;;) {
-        if (!pi_cfg_enrich_ready()) {
-            idle_since = 0;
-            s_request = false;
+        /* Operator-driven: a single-row click runs first and right away, even
+         * while the checker is idle (or stopped). */
+        uint32_t fp = 0;
+        if (one_pop(&fp)) {
             lock();
-            s_stats.enabled = false;
-            s_stats.running = false;
+            const bool ready = rows_ready();
             unlock();
-            vTaskDelay(pdMS_TO_TICKS(PI_ENRICH_TICK_MS));
+            if (ready && pi_wifi_is_connected()) {
+                lock();
+                s_single = true;
+                unlock();
+                (void)update_one(fp);
+                lock();
+                s_single = false;
+                unlock();
+            }
+            idle_since = 0;
+            vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        lock();
-        s_stats.enabled = true;
-        unlock();
+
+        if (s_request) {
+            s_request = false;
+            idle_since = 0;
+            if (pi_wifi_is_connected()) {
+                (void)run_pass();
+            }
+            continue;
+        }
 
         const uint32_t t = now_s();
-        const bool asked = s_request;
         if (checker_idle()) {
             if (idle_since == 0) {
-                idle_since = t;
+                idle_since = t != 0 ? t : 1;
+            }
+            if ((uint32_t)(t - idle_since) >= PI_ENRICH_IDLE_S) {
+                idle_since = 0;
+                (void)run_pass();
+                continue;
             }
         } else {
             idle_since = 0;
         }
-        const bool settled =
-            idle_since != 0 && (uint32_t)(t - idle_since) >= PI_ENRICH_IDLE_S;
-        /* A pending row that is still waiting also counts as work: otherwise a
-         * device that booted with unfinished rows would never try again. */
-        if (asked || settled) {
-            s_request = false;
-            if (pi_cfg_enrich_ready() && pi_wifi_is_connected()) {
-                run_pass();
-            }
-            idle_since = 0;
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(pdMS_TO_TICKS(PI_ENRICH_TICK_MS));
     }
 }
 
@@ -464,7 +497,6 @@ bool pi_enrich_start(void)
         return false;
     }
     memset(&s_stats, 0, sizeof(s_stats));
-    s_stats.enabled = pi_cfg_enrich_ready();
     if (xTaskCreate(enrich_task, "pi_enrich", PI_ENRICH_TASK_STACK, NULL,
                     PI_ENRICH_TASK_PRIO, &s_task) != pdPASS) {
         vSemaphoreDelete(s_lock);
@@ -472,18 +504,43 @@ bool pi_enrich_start(void)
         return false;
     }
     s_started = true;
-    ESP_LOGI(TAG, "enrichment task started (enabled=%d)",
-             (int)pi_cfg_enrich_ready());
+    ESP_LOGI(TAG, "enrichment task started");
     return true;
 }
 
 bool pi_enrich_request(void)
 {
-    if (!s_started || !pi_cfg_enrich_ready()) {
+    if (!s_started) {
         return false;
     }
     s_request = true;
     return true;
+}
+
+bool pi_enrich_request_one(uint32_t fingerprint)
+{
+    if (!s_started || fingerprint == 0) {
+        return false;
+    }
+    bool ok = true;
+    lock();
+    bool queued = false;
+    for (uint8_t i = 0; i < s_one_count; i++) {
+        if (s_one[(s_one_head + i) % PI_ENRICH_ONE_MAX] == fingerprint) {
+            queued = true;
+            break;
+        }
+    }
+    if (!queued) {
+        if (s_one_count < PI_ENRICH_ONE_MAX) {
+            s_one[(s_one_head + s_one_count) % PI_ENRICH_ONE_MAX] = fingerprint;
+            s_one_count++;
+        } else {
+            ok = false;
+        }
+    }
+    unlock();
+    return ok;
 }
 
 void pi_enrich_stats(pi_enrich_stats_t *out)
@@ -493,50 +550,25 @@ void pi_enrich_stats(pi_enrich_stats_t *out)
     }
     lock();
     *out = s_stats;
-    unlock();
-    out->enabled = pi_cfg_enrich_ready();
-    /* How many VALID rows still have no data: the page shows this instead of a
-     * stale counter from the last pass. */
+    out->running = s_stats.running || s_single;
     uint32_t pending = 0;
     if (rows_ready()) {
         const int rows = pi_store_nodes(s_rows, s_rows_cap);
         for (int i = 0; i < rows; i++) {
-            if (s_rows[i].state == PI_CHECK_VALID && s_rows[i].enrich_state == 0) {
+            if (needs_first_lookup(&s_rows[i])) {
                 pending++;
             }
         }
     }
-    out->pending = pending;
-}
-
-void pi_enrich_sync_config(void)
-{
-    pi_cfg_t *cfg = pi_cfg_mut();
-    if (cfg == NULL) {
-        return;
-    }
-    pi_enrich_stats_t st;
-    memset(&st, 0, sizeof(st));
-    lock();
-    st = s_stats;
     unlock();
-    const uint8_t state = st.running ? 1u : (st.total > 0 ? 2u : 0u);
-    if (cfg->enrich_state == state && cfg->enrich_at == st.last_s &&
-        cfg->enrich_done == (uint16_t)st.done &&
-        cfg->enrich_total == (uint16_t)st.total) {
-        return;
-    }
-    cfg->enrich_state = state;
-    cfg->enrich_at = st.last_s;
-    cfg->enrich_done = (uint16_t)st.done;
-    cfg->enrich_total = (uint16_t)st.total;
-    pi_cfg_save(cfg);
+    out->pending = pending;
 }
 
 bool pi_enrich_busy(void)
 {
+    bool busy = false;
     lock();
-    const bool busy = s_stats.running;
+    busy = s_stats.running || s_single;
     unlock();
     return busy;
 }

@@ -82,6 +82,23 @@ bool pi_exec_check_line(const char *line, size_t line_len, uint8_t default_kind,
                         const pi_l3_target_t *target, const char *req_id,
                         bool online, uint32_t timeout_ms, pi_exec_out_t *out);
 
+/*
+ * One plain-HTTP GET through the proxy's tunnel. Used by 二次信息更新 to read
+ * the exit address: geojs can only answer for an address it is told, so the
+ * device first asks an echo service THROUGH the proxy.
+ *
+ * Parses `line` with pi_proxy_load(), opens the tunnel to `host`:80 with the
+ * proxy's own handshake (same ladder as a check), sends GET `path`, and stores
+ * just the reply body in `body` (NUL terminated; *body_len is its length).
+ * Returns false when the line is unusable, the tunnel fails, or no complete
+ * HTTP response arrives inside `timeout_ms` — the caller marks the row
+ * 获取失败 and moves on.
+ */
+bool pi_exec_tunnel_http_line(const char *line, size_t line_len,
+                              const char *host, const char *path,
+                              uint32_t timeout_ms,
+                              char *body, size_t body_cap, size_t *body_len);
+
 #ifdef __cplusplus
 }
 #endif

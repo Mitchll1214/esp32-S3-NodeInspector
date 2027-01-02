@@ -551,3 +551,108 @@ bool pi_exec_check_line(const char *line, size_t line_len, uint8_t default_kind,
     pi_exec_check_parsed(&proxy, target, req_id, online, timeout_ms, out);
     return true;
 }
+
+/* --- tunnel GET (二次信息更新 step 1) ------------------------------------ */
+
+/* Reads spent on the echo exchange. The echo replies are tiny (<1 KiB); the
+ * bound only exists so a peer that drips bytes still ends inside the budget. */
+#define PI_TUNNEL_READS_MAX 32
+
+/* Split headers from body at the first blank line and memmove the body to the
+ * front. Returns the body length, or (size_t)-1 when no separator was seen. */
+static size_t tunnel_body_split(char *body, size_t used)
+{
+    for (size_t i = 0; i + 3 < used; i++) {
+        if (body[i] == '\r' && body[i + 1] == '\n' &&
+            body[i + 2] == '\r' && body[i + 3] == '\n') {
+            const size_t blen = used - (i + 4);
+            memmove(body, body + i + 4, blen);
+            body[blen] = '\0';
+            return blen;
+        }
+        /* Be tolerant of a bare-LF server. */
+        if (body[i] == '\n' && body[i + 1] == '\n') {
+            const size_t blen = used - (i + 2);
+            memmove(body, body + i + 2, blen);
+            body[blen] = '\0';
+            return blen;
+        }
+    }
+    return (size_t)-1;
+}
+
+bool pi_exec_tunnel_http_line(const char *line, size_t line_len,
+                              const char *host, const char *path,
+                              uint32_t timeout_ms,
+                              char *body, size_t body_cap, size_t *body_len)
+{
+    if (body_len != NULL) {
+        *body_len = 0;
+    }
+    if (line == NULL || line_len == 0 || host == NULL || host[0] == '\0' ||
+        path == NULL || path[0] == '\0' || body == NULL || body_cap < 128) {
+        return false;
+    }
+    pi_proxy_t proxy;
+    memset(&proxy, 0, sizeof(proxy));
+    if (!pi_proxy_load((const uint8_t *)line, line_len, PI_KIND_UNKNOWN, &proxy) ||
+        !pi_proxy_status_ok(proxy.status)) {
+        return false;
+    }
+
+    /* CONNECT target: the echo host on port 80 (handshake_open builds the
+     * authority from this struct and always tunnels to port 80). */
+    pi_l3_target_t tgt;
+    memset(&tgt, 0, sizeof(tgt));
+    copy_str(tgt.host, sizeof(tgt.host), host);
+    copy_str(tgt.path, sizeof(tgt.path), path);
+    tgt.proof = PI_L3_PROOF_NO_CONTENT;
+
+    char host_text[sizeof(proxy.host.buf) + 1];
+    proxy_host_text(&proxy, host_text, sizeof(host_text));
+    const bool tls = (pi_plan_bits(&proxy) & PI_PLAN_TLS_TO_PROXY) != 0;
+    const char *err = NULL;
+    pi_tls_t *t = tls ? pi_tls_open(host_text, proxy.port, host_text, true,
+                                     timeout_ms, &err)
+                       : pi_tls_open_plain(host_text, proxy.port, timeout_ms, &err);
+    if (t == NULL) {
+        return false;
+    }
+
+    bool ok = false;
+    pi_exec_out_t scratch;
+    memset(&scratch, 0, sizeof(scratch));
+    const char *why = NULL;
+    if (handshake_open(t, &proxy, &tgt, &scratch, &why) == PI_RESULT_OK) {
+        char req[224];
+        const int n = snprintf(req, sizeof(req),
+                              "GET %s HTTP/1.1\r\nHost: %s\r\n"
+                              "User-Agent: proxyinsp/1\r\nAccept: */*\r\n"
+                              "Connection: close\r\n\r\n",
+                              path, host);
+        if (n > 0 && (size_t)n < sizeof(req) &&
+            pi_tls_write_all(t, req, (size_t)n) == n) {
+            size_t used = 0;
+            for (int i = 0; i < PI_TUNNEL_READS_MAX && used < body_cap; i++) {
+                const int r = pi_tls_read(t, body + used, body_cap - used);
+                if (r <= 0) {
+                    break; /* closed, or the tunnel died mid-reply */
+                }
+                used += (size_t)r;
+            }
+            if (used >= body_cap) {
+                used = body_cap - 1; /* keep room for the NUL below */
+            }
+            body[used] = '\0';
+            const size_t blen = tunnel_body_split(body, used);
+            if (blen != (size_t)-1) {
+                if (body_len != NULL) {
+                    *body_len = blen;
+                }
+                ok = true;
+            }
+        }
+    }
+    pi_tls_close(t);
+    return ok;
+}

@@ -670,10 +670,7 @@ static esp_err_t api_config_get(httpd_req_t *req)
              "\"cloud_enabled\":%s,"
              "\"sqlpub_key_set\":%s,\"sqlpub_db\":\"%s\","
              "\"sqlpub_table\":\"%s\",\"sync_interval_s\":%lu,"
-             "\"upload_min_interval_s\":%lu,\"cloud_heartbeat_enabled\":%s,"
-             "\"enrich_enabled\":%s,\"enrich_key_set\":%s,"
-             "\"enrich_state\":%u,\"enrich_at\":%lu,"
-             "\"enrich_done\":%u,\"enrich_total\":%u}}",
+             "\"upload_min_interval_s\":%lu,\"cloud_heartbeat_enabled\":%s}}",
              c->device_name, c->wifi_ssid, c->wifi_pass[0] ? "true" : "false",
              c->admin_pass[0] ? "true" : "false", (unsigned)c->batch_size,
              (unsigned)c->check_concurrency, (unsigned)c->check_timeout_ms,
@@ -683,11 +680,7 @@ static esp_err_t api_config_get(httpd_req_t *req)
              c->sqlpub_key[0] ? "true" : "false", c->sqlpub_db, c->sqlpub_table,
              (unsigned long)c->sync_interval_s,
              (unsigned long)c->upload_min_interval_s,
-             c->cloud_heartbeat_enabled ? "true" : "false",
-             c->enrich_enabled ? "true" : "false",
-             c->enrich_key[0] ? "true" : "false", (unsigned)c->enrich_state,
-             (unsigned long)c->enrich_at, (unsigned)c->enrich_done,
-             (unsigned)c->enrich_total);
+             c->cloud_heartbeat_enabled ? "true" : "false");
     return send_json(req, json);
 }
 
@@ -771,15 +764,6 @@ static esp_err_t api_config_post(httpd_req_t *req)
         root, "upload_min_interval_s", (long)next.upload_min_interval_s);
     next.cloud_heartbeat_enabled = pi_json_get_bool(root, "cloud_heartbeat_enabled",
                                                    next.cloud_heartbeat_enabled);
-    next.enrich_enabled =
-        pi_json_get_bool(root, "enrich_enabled", next.enrich_enabled);
-    /* An empty/absent key keeps the stored one, exactly like sqlpub_key: the UI
-     * never refills a secret field, so posting nothing must not wipe it. */
-    if (!copy_field(next.enrich_key, sizeof(next.enrich_key), root, "enrich_key",
-                    &overflow)) {
-        free(bufp);
-        return send_err(req, "400 Bad Request", "field too long");
-    }
     free(bufp);
 
     const char *why = pi_cfg_validate(&next);
@@ -1168,9 +1152,8 @@ static int parse_query_int(httpd_req_t *req, const char *key, int fallback)
  *   latency_ms  last successful latency
  *   success/fail  counters since first seen
  *   source/source_name  where the proxy came from
- *   exit_ip/exit_loc    reserved: exit geolocation is not probed yet, both
- *                        are emitted as "" so a later backend can fill them
- *                        without changing the page's shape
+ *   exit_country/exit_city/exit_cc  where the exit sits (geojs lookup)
+ *   enrich_state  "待更新" / "已更新" / "获取失败"
  *   first_seen/last_seen/last_check  timeline
  *   uri         the full line, for copying into a client
  */
@@ -1210,10 +1193,9 @@ static esp_err_t api_nodes_get(httpd_req_t *req)
 
     const int src_n = pi_store_sources(s_nodes_srcs, PI_MAX_SOURCES);
 
-    /* 二次信息更新 columns are shown only while the switch is on and a key is
-     * configured: with it off the page hides them, so the API stops emitting
-     * the fields instead of sending blanks the UI would have to filter. */
-    const bool enrich_on = pi_cfg_enrich_ready();
+    /* 二次信息更新 is always on (geojs is free and keyless), so the fields
+     * are emitted unconditionally. The exit address itself is not exposed:
+     * only where it sits (country / city / cc) and the lookup state. */
 
     /* The URI is what makes a row actionable (it carries the server, port and
      * credential); it is returned only to an authenticated admin. */
@@ -1286,51 +1268,26 @@ static esp_err_t api_nodes_get(httpd_req_t *req)
         char src_esc[128];
         json_escape(src_name, src_esc, sizeof(src_esc));
 
-        /* 二次信息更新: the exit facts are emitted only while the feature is
-         * on. With the switch off the page must not show the columns either,
-         * so the JSON omits them entirely rather than sending blanks that a
-         * later UI could mistake for "unknown".
-         *
-         * Built piece by piece rather than with one snprintf: every value
-         * here is variable-length (and the escaped ones can double), so a
-         * single format string made the compiler assume a worst case larger
-         * than this buffer and fail the build under -Werror=format-truncation.
-         * buf_add() stops at the end of the buffer instead of overflowing. */
+        /* 二次信息更新: where the exit sits (geojs). Built piece by piece
+         * rather than with one snprintf: every value here is variable-length
+         * (and the escaped ones can double), so a single format string made
+         * the compiler assume a worst case larger than this buffer and fail
+         * the build under -Werror=format-truncation. buf_add() stops at the
+         * end of the buffer instead of overflowing. */
         char enrich_json[560];
         size_t ej = 0;
         enrich_json[0] = '\0';
-        if (enrich_on) {
-            char ip_esc[96];
-            char country_esc[96];
-            char city_esc[96];
-            char cc_esc[16];
-            json_escape(k->enrich_ip, ip_esc, sizeof(ip_esc));
-            json_escape(k->enrich_country, country_esc, sizeof(country_esc));
-            json_escape(k->enrich_city, city_esc, sizeof(city_esc));
-            json_escape(k->enrich_cc, cc_esc, sizeof(cc_esc));
-            buf_add(enrich_json, sizeof(enrich_json), &ej,
-                    ",\"enrich_state\":\"%s\",\"enrich_risk\":\"%s\",",
-                    pi_enrich_state_name((pi_enrich_state_t)k->enrich_state),
-                    pi_enrich_risk_name((pi_enrich_risk_t)k->enrich_risk));
-            buf_add(enrich_json, sizeof(enrich_json), &ej,
-                    "\"enrich_risk_label\":\"%s\",",
-                    pi_enrich_risk_name((pi_enrich_risk_t)k->enrich_risk));
-            buf_add(enrich_json, sizeof(enrich_json), &ej,
-                    "\"enrich_conn\":\"%s\",\"enrich_conn_label\":\"%s\",",
-                    pi_enrich_conn_name((pi_enrich_conn_t)k->enrich_conn),
-                    pi_enrich_conn_name((pi_enrich_conn_t)k->enrich_conn));
-            buf_add(enrich_json, sizeof(enrich_json), &ej,
-                    "\"enrich_datacenter\":%s,",
-                    k->enrich_datacenter ? "true" : "false");
-            buf_add(enrich_json, sizeof(enrich_json), &ej,
-                    "\"exit_ip\":\"%s\",\"exit_country\":\"%s\",", ip_esc,
-                    country_esc);
-            buf_add(enrich_json, sizeof(enrich_json), &ej,
-                    "\"exit_cc\":\"%s\",\"exit_city\":\"%s\",", cc_esc,
-                    city_esc);
-            buf_add(enrich_json, sizeof(enrich_json), &ej, "\"enrich_at\":%u",
-                    (unsigned)k->enrich_at);
-        }
+        char country_esc[96];
+        char city_esc[96];
+        char cc_esc[16];
+        json_escape(k->enrich_country, country_esc, sizeof(country_esc));
+        json_escape(k->enrich_city, city_esc, sizeof(city_esc));
+        json_escape(k->enrich_cc, cc_esc, sizeof(cc_esc));
+        buf_add(enrich_json, sizeof(enrich_json), &ej,
+                ",\"enrich_state\":\"%s\",\"exit_country\":\"%s\","
+                "\"exit_city\":\"%s\",\"exit_cc\":\"%s\",\"enrich_at\":%u",
+                pi_enrich_state_name((pi_enrich_state_t)k->enrich_state),
+                country_esc, city_esc, cc_esc, (unsigned)k->enrich_at);
 
         const int n = snprintf(
             s_nodes_json + used, sizeof(s_nodes_json) - used,
@@ -1363,7 +1320,9 @@ static esp_err_t api_nodes_get(httpd_req_t *req)
 }
 
 /* POST /api/nodes  {"action":"delete","fp":"1a2b3c4d"}
- *              or {"action":"recheck","fp":"..."} / {"action":"recheck_all"} */
+ *              or {"action":"recheck","fp":"..."} / {"action":"recheck_all"}
+ *              or {"action":"enrich","fp":"..."}: refresh that row's
+ *                 location (country / city) on the enrichment task now */
 static esp_err_t api_nodes_post(httpd_req_t *req)
 {
     if (!admin_ok(req)) {
@@ -1431,6 +1390,23 @@ static esp_err_t api_nodes_post(httpd_req_t *req)
     if (strcmp(action, "recheck") == 0) {
         if (!pi_checker_request((uint32_t)fp)) {
             return send_err(req, "404 Not Found", "unknown node");
+        }
+        return send_json(req, "{\"ok\":true,\"queued\":true}");
+    }
+    if (strcmp(action, "enrich") == 0) {
+        /* Single-row location refresh: the 位置 cell on the 有效代理 page.
+         * The task fills the row later, so this only queues the fingerprint.
+         * Only a VALID row is worth looking up; refusing others here means the
+         * page never waits on a row the task would skip. */
+        pi_proxy_row_t row;
+        if (!pi_store_node_get((uint32_t)fp, &row)) {
+            return send_err(req, "404 Not Found", "unknown node");
+        }
+        if (row.state != PI_CHECK_VALID) {
+            return send_err(req, "409 Conflict", "node is not valid");
+        }
+        if (!pi_enrich_request_one((uint32_t)fp)) {
+            return send_err(req, "503 Service Unavailable", "enrichment task not running");
         }
         return send_json(req, "{\"ok\":true,\"queued\":true}");
     }
@@ -1609,52 +1585,6 @@ static esp_err_t api_checks_run(httpd_req_t *req)
     }
     pi_checker_request_all();
     return send_json(req, "{\"ok\":true,\"queued\":\"all\"}");
-}
-
-/* GET /api/enrich: 二次信息更新 progress for the 有效代理 page.
- * POST /api/enrich {"action":"refresh"}: ask for a pass now instead of
- * waiting for the checker to finish. The lookups run on the enrichment task,
- * so this handler only sets a flag. */
-static esp_err_t api_enrich_get(httpd_req_t *req)
-{
-    if (!admin_ok(req)) {
-        return send_err(req, "401 Unauthorized", "admin password required");
-    }
-    pi_enrich_stats_t es;
-    pi_enrich_stats(&es);
-    char reason_esc[128];
-    json_escape(es.last_reason, reason_esc, sizeof(reason_esc));
-    char json[512];
-    const int n = snprintf(
-        json, sizeof(json),
-        "{\"ok\":true,\"enabled\":%s,\"running\":%s,\"total\":%lu,\"done\":%lu,"
-        "\"ok_count\":%lu,\"failed\":%lu,\"pending\":%lu,\"last\":%lu,"
-        "\"stops\":%lu,\"reason\":\"%s\"}",
-        es.enabled ? "true" : "false", es.running ? "true" : "false",
-        (unsigned long)es.total, (unsigned long)es.done, (unsigned long)es.ok,
-        (unsigned long)es.failed, (unsigned long)es.pending,
-        (unsigned long)es.last_s, (unsigned long)es.stops, reason_esc);
-    if (n < 0 || (size_t)n >= sizeof(json)) {
-        return send_err(req, "500 Internal Server Error", "response too large");
-    }
-    return send_json(req, json);
-}
-
-static esp_err_t api_enrich_post(httpd_req_t *req)
-{
-    if (!admin_ok(req)) {
-        return send_err(req, "401 Unauthorized", "admin password required");
-    }
-    if (!pi_cfg_enrich_ready()) {
-        /* Switched off or no key: nothing would be requested, so say so rather
-         * than queue a pass that can never run. */
-        return send_err(req, "409 Conflict",
-                        "enrichment is off or the api key is not set");
-    }
-    if (!pi_enrich_request()) {
-        return send_err(req, "503 Service Unavailable", "enrichment task not running");
-    }
-    return send_json(req, "{\"ok\":true,\"queued\":\"enrich\"}");
 }
 
 /* GET /api/sources/probe: probe counters since boot (or since the last clear)
@@ -1967,11 +1897,12 @@ static const char PI_INDEX_HTML[] =
     "的代理；失败、超时与未检测的条目不会出现在此列表（逐次记录见「检测历史」）。</div><div cl"
     "ass=row style='margin-top:10px'><span class=dim id=ndInfo></span><span class=grow></span><"
     "button class=act id=btnCopyNd>复制结果</button><button class=act id=ndPrev>上一页</button>"
-    "<button class=act id=ndNext>下一页</button><button class=act id=btnEnRefresh>更新出口信息</button></div></div>"
-    "<div class=dim id=ndEnInfo style='margin:-2px 0 8px'></div><div class=card><table><thead><tr><"
-    "th>代理地址</th><th>协议</th><th>来源</th><th>延迟</th><th>成败</th>"
-    "<th class=enCol>出口 IP</th><th class=enCol>国家/城市</th><th class=enCol>风险</th>"
-    "<th class=enCol>线路</th><th styl"
+    "<button class=act id=ndNext>下一页</button></div></div>"
+    "<div class=card><table><thead><tr><"
+    "th>代理地址</th><th>协议</th><th>来源</th>"
+    "<th styl"
+    "e='cursor:pointer;white-space:nowrap' id=thLatency title='点击按延迟排序'>延迟 <span class=dim id=latSortMark></span></th><th>成败</th>"
+    "<th>位置</th><th styl"
     "e='cursor:pointer;white-space:nowrap' id=thLastCheck title='点击按最后检测时间排序'>最后"
     "检测 <span class=dim id=ndSortMark></span></th><th></th></tr></thead><tbody id=ndBody></"
     "tbody></table></div>"
@@ -2007,25 +1938,6 @@ static const char PI_INDEX_HTML[] =
     "ms</label><input id=cfTo type=number min=3000 max=30000 step=500></div><div><label>复检间隔 分钟（0=即时关闭）</label><input id=cfRet ty"
     "pe=number min=0 max=1440></div><div><label>上传条数阈值 1-100</label><input id=cfUp type=number min=1 max=100></div><div><l"
     "abel>最大重试 0-5</label><input id=cfRetry type=number min=0 max=5></div></div>"
-    "<h3 style='margin-top:18px'>二次信息更新 <span class=help id=cfEnHelpBtn2 "
-    "title='帮助：出口信息接口与获取方式'>?</span></h3>"
-    "<div class=dim style='margin-bottom:10px'>检测通过的代理会向 ipinfo.dkly.net 查询出口地址，"
-    "补充国家、城市、风险等级与线路类型。关闭时不做任何查询，有效代理页也不显示这些字段。</div>"
-    "<div class=grid2><div><label>启用二次信息更新</label><select id=cfEnEn>"
-    "<option value=0>关闭</option><option value=1>开启</option></select></div>"
-    "<div><label>API Key（留空=不改）<span class=help id=cfEnHelpBtn "
-    "title='帮助：Key 从哪里获取'>?</span></label><input id=cfEnKey type=password "
-    "placeholder='ipinfo.dkly.net 的 API Key'></div></div>"
-    "<div class=dim id=cfEnHint style='margin-top:8px'></div>"
-    "<div id=cfEnHelp class=helpBox hide><div style='margin-bottom:8px'><b>如何获取</b></div>"
-    "<div>1. 打开 <code>ipinfo.dkly.net</code> 注册账号。</div>"
-    "<div>2. 在控制台「API Key / Token」页面创建或复制 Key（本机只用这一个接口，无需额外权限）。</div>"
-    "<div>3. 把 Key 填到上面的输入框；留空表示保留已保存的 Key。</div>"
-    "<div>4. 接口限制 <b>60 次/分钟</b>（同一个 Key 共享），本机已按此限速，检测完成后按队列依次更新。</div>"
-    "<div>5. 接口文档：<code>https://ipinfo.dkly.net/zh/documentation/</code></div>"
-    "<div style='margin-top:8px'>判断依据：<code>location.country/city</code> 为出口国家与城市；"
-    "<code>security.is_vpn/is_proxy/is_tor/is_threat</code> 汇总为风险等级；"
-    "<code>connection.type</code>（isp/hosting/business/education）用于区分住宅与机房线路。</div></div>"
     "<div cl"
     "ass=card><h3>同步配置 <span class=help id=cfHelpBtn title='帮助：获取方式与建表语句'>?</span></h3><div c"
     "lass=grid2><div><label>云 写入地址</label><select id=cfCloud><option value=0>关闭</option><opti"
@@ -2177,7 +2089,7 @@ static const char PI_INDEX_HTML[] =
     "var c=s.charCodeAt(i);if(c===38)o+='&amp;';else if(c===60)o+='&lt;';else if(c===62)o+='&gt;';els"
     "e if(c===34)o+='&quot;';else if(c===39)o+='&#39;';else o+=s.charAt(i)}return o}function toast(m,"
     "k){var d=el('div',k||'',esc(m));$('#toast').appendChild(d);setTimeout(function(){d.remove()},420"
-    "0)}var tab='ov',ndOff=0,NDN=20,ndTotal=0,ndSort='';"
+    "0)}var tab='ov',ndOff=0,NDN=20,ndTotal=0,ndSort='',ndLatSort='';"
     "var hiOff=0,HIN=20,hiTotal=0;var srcRows=[],srcLocked=false,cfgSsid='';function api(path,opt){o"
     "pt=opt||{};var h={'Content-Type':'application/json'};return fetch(path,{method:opt.method||'GET'"
     ",headers:h,body:opt.body?JSON.stringify(opt.body):undefined,credentials:'same-origin'}).then(fun"
@@ -2238,60 +2150,45 @@ static const char PI_INDEX_HTML[] =
     "if((n.uri||'').toLowerCase().indexOf(f)>=0||n.fp.indexOf(f)>=0||"
     "ndHost(n).toLowerCase().indexOf(f)>=0||"
     "(n.source_name||'').toLowerCase().indexOf(f)>=0)return true;"
-    /* 出口信息也参与筛选：按国家 / 城市 / 风险等级 / 线路的中文文字能直接找到行。 */
-    "return [n.exit_ip,n.exit_country,n.exit_city,n.exit_cc,"
-    "n.enrich_risk_label,n.enrich_conn_label].some(function(v){"
+    /* 位置也参与筛选：按国家 / 城市的中文文字能直接找到行。 */
+    "return [n.exit_country,n.exit_city,n.exit_cc].some(function(v){"
     "return v&&String(v).toLowerCase().indexOf(f)>=0})});"
-    "if(ndSort==='desc')out.sort(function(a,b){return (b.last_check||0)-(a.last_check||0)});"
+    "if(ndLatSort==='asc'||ndLatSort==='desc'){var d=ndLatSort==='asc'?1:-1;"
+    "out.sort(function(a,b){var x=a.latency_ms||0,y=b.latency_ms||0;"
+    "if(!x&&!y)return 0;if(!x)return 1;if(!y)return -1;return (x-y)*d})}"
+    "else if(ndSort==='desc')out.sort(function(a,b){return (b.last_check||0)-(a.last_check||0)});"
     "else if(ndSort==='asc')out.sort(function(a,b){return (a.last_check||0)-(b.last_check||0)});return out}"
-    "/* 二次信息更新开关：关闭时整列隐藏（含表头、行、空状态），与后端不下发字段保持一致。 */"
-    "var ndEnOn=false;function ndEnApply(){var ths=document.querySelectorAll('.enCol');"
-    "for(var i=0;i<ths.length;i++)ths[i].style.display=ndEnOn?'':'none';"
-    "$('#btnEnRefresh').classList.toggle('hide',!ndEnOn);"
-    "$('#ndEnInfo').classList.toggle('hide',!ndEnOn);loadEnrich()}"
-    /* 配置页的开关提示：key_set 由 /api/config 给出（Key 本身从不回显）。 */
-    "var cfEnKeySet=false;function cfEnHint(){var on=$('#cfEnEn').value==='1';"
-    "$('#cfEnHint').textContent=!on?'已关闭：检测时不请求出口信息，有效代理页也不显示出口字段。':"
-    "(cfEnKeySet?'已开启：检测完成后按每分钟 60 次的上限依次更新出口信息。':"
-    "'已开启但还没填 API Key，填好并保存后才会生效。');"
-    "$('#cfEnHint').style.color=on&&!cfEnKeySet?'var(--warn)':'var(--dim)'}"
-    "$('#cfEnEn').onchange=cfEnHint;$('#btnEnRefresh').onclick=function(){var b=$('#btnEnRefresh');"
-    "b.disabled=true;api('/api/enrich',{method:'POST',body:{action:'refresh'}}).then(function(){"
-    "toast('已排队更新出口信息','ok');if(tab==='nd')loadEnrich()}).catch(function(e){"
-    "toast('无法开始更新: '+e.message,'bad')}).then(function(){b.disabled=false})};"
-    "function loadEnrich(){if(!ndEnOn){return Promise.resolve()}return api('/api/enrich').then(function(j){"
-    "var t='';if(j.running){t='正在更新出口信息 '+j.done+'/'+j.total+'…'}else if(j.total>0){"
-    "t='上次更新 '+(j.last?tsAgo(j.last):'—')+'：成功 '+j.ok_count+' / 失败 '+j.failed}"
-    "else{t='尚无需要更新的出口信息'}if(j.reason)t+='（已暂停：'+j.reason+'）';"
-    "if(!j.enabled)t='二次信息更新未开启或未填写 API Key';$('#ndEnInfo').textContent=t;"
-    "if(j.running)setTimeout(function(){if(tab==='nd')loadEnrich()},3000)}).catch(function(){})}"
-    "function enRiskCell(n){if(!n.enrich_state||n.enrich_state==='待更新')return '<span class=dim>待更新</span>';"
-    "if(n.enrich_state!=='已更新')return '<span class=dim>更新失败</span>';"
-    "var r=n.enrich_risk_label||n.enrich_risk||'';var c=r==='高'?'bad':(r==='中'?'warn':'ok');"
-    "return '<span class='+c+'>'+esc(r)+'</span>'}"
-    "function enLineCell(n){if(n.enrich_state!=='已更新')return '<span class=dim>-</span>';"
-    "return esc(n.enrich_conn_label||n.enrich_conn||'-')}"
-    "function enLocCell(n){if(n.enrich_state!=='已更新')return '<span class=dim>-</span>';"
+    "/* 位置列：国家 城市 (cc)；已更新才有内容，待更新 / 获取失败给出状态。点击格子单条更新。 */"
+    "function enLocCell(n){if(n.enrich_state==='已更新'){"
     "var c=[n.exit_country||'',n.exit_city||''].filter(function(x){return !!x}).join(' ');"
-    "if(n.exit_cc)c+=' ('+n.exit_cc+')';return c?esc(c.trim()):'<span class=dim>未知</span>'}"
-    "function enIpCell(n){if(n.enrich_state!=='已更新'||!n.exit_ip)return '<span class=dim>-</span>';"
-    "return '<code>'+esc(n.exit_ip)+'</code>'}"
+    "if(n.exit_cc)c+=' ('+n.exit_cc+')';"
+    "return c?esc(c.trim()):'<span class=dim>未知</span>'}"
+    "if(n.enrich_state==='获取失败')return '<span class=dim>获取失败</span>';"
+    "return '<span class=dim>待更新</span>'}"
+    "function enLocTd(n){var td=el('td','');td.style.cursor='pointer';"
+    "td.title='点击更新该代理的位置';td.innerHTML=enLocCell(n);"
+    "td.onclick=function(){if(td.__busy)return;td.__busy=true;td.style.opacity='.5';"
+    "api('/api/nodes',{method:'POST',body:{action:'enrich',fp:n.fp}}).then(function(){"
+    "toast('已排队更新位置','ok');if(tab==='nd')loadNodes()}).catch(function(e){"
+    "toast('无法更新位置: '+e.message,'bad')}).then(function(){td.__busy=false;td.style.opacity=''})};"
+    "return td}"
+    "function ndLatClick(){ndLatSort=ndLatSort===''?'asc':(ndLatSort==='asc'?'desc':'');ndSort='';"
+    "ndOff=0;loadNodes()}"
     "function loadNodes(){var q='/api/nodes?offset='+ndOff+'&limit='+NDN;return api(q).then(function(j){ndTotal=j.total;"
     "var rows=ndFilterRows(j.nodes),tb=$('#ndBody');"
-    /* Only rows carry the enrich fields; a page with no row still learns the
-     * switch state from /api/enrich, which the button and info line use. */
-    "if(j.nodes.length)ndEnOn=j.nodes[0].enrich_state!==undefined;ndEnApply();"
     "$('#ndSortMark').textContent=ndSort==='desc'?'▼':(ndSort==='asc'?'▲':'');"
+    "$('#latSortMark').textContent=ndLatSort==='asc'?'▲':(ndLatSort==='desc'?'▼':'');"
     "$('#ndInfo').textContent='有效 '+j.total+' 个（总代理 '+(j.all_total==null?j.total:j.all_total)+'）'"
     "+'，本页 '+(j.nodes.length?ndOff+1:0)+'-'"
     "+(ndOff+j.nodes.length)+(rows.length!==j.nodes.length?'，筛选出 '+rows.length+' 个':'')"
     ";tb.innerHTML='';rows.forEach(function(n){var tr=el('tr','','<td><code>'+esc(ndHost(n))+"
     "'</code><br><span class=dim>'+n.fp+'</span></td>'+'<td>'+esc(n.proto)+'</td>'"
-    "+'<td>'+esc(n.source_name||('-'))+'</td>'"
-    "+'<td>'+(n.latency_ms?n.latency_ms+' ms':'-')+'</td>'+'<td>'+n.success+'/'+n.fail+'</td>'"
-    "+'<td class=enCol>'+enIpCell(n)+'</td>'+'<td class=enCol>'+enLocCell(n)+'</td>'"
-    "+'<td class=enCol>'+enRiskCell(n)+'</td>'+'<td class=enCol>'+enLineCell(n)+'</td>'"
-    "+'<td>'+tsAgo(n.last_check)+'</td>');"
+    "+'<td>'+esc(n.source_name||('-'))+'</td>');"
+    "var lat=el('td','',n.latency_ms?n.latency_ms+' ms':'-');lat.style.cursor='pointer';"
+    "lat.title='点击按延迟排序';lat.onclick=ndLatClick;tr.appendChild(lat);"
+    "tr.appendChild(el('td','',n.success+'/'+n.fail));"
+    "tr.appendChild(enLocTd(n));"
+    "tr.appendChild(el('td','',tsAgo(n.last_check)));"
     "var td=el('td','');var b1=el('button','act','重检');b1.onclick"
     "=function(){api('/api/nodes',{method:'POST',body:{action:'recheck',fp:n.fp}}).then(function(){to"
     "ast('已排队 '+n.fp,'ok')}).catch(function(e){toast(e.message,'bad')})};var b2=el('button','ac"
@@ -2299,8 +2196,8 @@ static const char PI_INDEX_HTML[] =
     "n.fp+' ?'))return;api('/api/nodes',{method:'POST',body:{action:'delete',fp:n.fp}}).then(function"
     "(){toast('已删除','ok');loadNodes()}).catch(function(e){toast(e.message,'bad')})};td.appendCh"
     "ild(b1);td.appendChild(b2);tr.appendChild(td);tb.appendChild(tr)});$('#ndPrev').disabled=ndOff<="
-    "0;$('#ndNext').disabled=ndOff+NDN>=j.total;if(!rows.length)tb.innerHTML='<tr><td colspan='"
-    "+(ndEnOn?12:8)+' class=dim>没有匹配的有效代理（检测通过后才会出现在这里）</td></tr>'"
+    "0;$('#ndNext').disabled=ndOff+NDN>=j.total;if(!rows.length)tb.innerHTML='<tr><td colspan=8 "
+    "class=dim>没有匹配的有效代理（检测通过后才会出现在这里）</td></tr>'"
     "}).catch(function(e){toast('代理读取失败: '+e.message"
     ",'bad')})}"
     "/* 一键复制当前查询结果：按与表格相同的筛选/排序拉全部页，导出为每行一个 URI 的"
@@ -2506,10 +2403,6 @@ static const char PI_INDEX_HTML[] =
     "ue=c.device_name||'';$('#cfSsid').value=c.wifi_ssid||'';$('#cfBatch').value=c.batch_size;$('#cfC"
     "onc').value=c.check_concurrency;$('#cfTo').value=c.check_timeout_ms;$('#cfRet').value=c.retest_i"
     "nterval_min;$('#cfUp').value=c.batch_upload_size;$('#cfRetry').value=c.max_retry;"
-    "$('#cfEnEn').value=c.enrich_enabled?'1':'0';$('#cfEnKey').placeholder=c.enrich_key_set?"
-    "'已设置，留空=不改':'ipinfo.dkly.net 的 API Key';cfEnKeySet=!!c.enrich_key_set;"
-    /* 开关=开启但缺 Key 时过滤条件不完整，配置页直接把缺口说出来，而不是等检测跑完才在有效代理页提示。 */
-    "cfEnHint();"
     "$('#cfCloud').val"
     "ue=c.cloud_enabled?'1':'0';$('#cfDb').value=c.sqlpub_db||'';$('#cfTable').value=c.sqlpub_table||'';$('#cfSync').value=c.sync_interval_s;$('#cfGap').value=c.upload_min_in"
     "terval_s;$('#cfHb').value=c.cloud_heartbeat_enabled?'1':'0';if(!$('#cfMsg').textContent)$('#cfMsg').textContent='Wi-Fi '+(c."
@@ -2530,13 +2423,13 @@ static const char PI_INDEX_HTML[] =
     "Up').value,max_retry:+$('#cfRetry').value,cloud_enabled:$('#cfCloud').value==='1',sqlpub_db:$('#cfDb').value.trim(),sqlpub_table:$('#cfTable').value.trim(),sync_interval_s:+$("
     "'#cfSync').value,upload_min_interval_s:+$('#cfGap').value,cloud_heartbeat_enabled:$('#cfHb').val"
     "ue==='1'};/* Send the SSID only when the field actually holds one: an input that failed to refill must not wipe the stored network. */if(ssid)b.wifi_ssid=ssid;if($('#cfKey').value)b.sqlpub_key=$('#cfKey').value;if(pass)b.wifi_pass=pass;if($('#cfP"
-    "ass').value)b.admin_pass=$('#cfPass').value;/* 二次信息更新：开关总是发送，Key 只在填了内容时发送（留空=保留旧值）。 */b.enrich_enabled=$('#cfEnEn').value==='1';if($('#cfEnKey').value)b.enrich_key=$('#cfEnKey').value.trim();"
+    "ass').value)b.admin_pass=$('#cfPass').value;"
     "/* A password containing surrounding spaces is almost always a paste error,"
     " * and it fails the handshake with no visible reason. */if(pass&&pass!==p"
     "ass.trim()){toast('Wi-Fi 密码首尾有空格，请检查','warn')}$('#btnSaveCf').disabled=tru"
     "e;$('#cfMsg').textContent='保存中…';return api('/api/config',{method:'POST',body:b}).then(f"
     "unction(){$('#cfMsg').textContent=wifiChanged?'已保存，正在连接 Wi-Fi…':'已保存';t"
-    "oast('配置已保存','ok');$('#cfWifi').value='';$('#cfPass').value='';$('#cfKey').value='';$('#cfEnKey').value='';re"
+    "oast('配置已保存','ok');$('#cfWifi').value='';$('#cfPass').value='';$('#cfKey').value='';re"
     "turn loadConfig()}).then(function(){return wifiChanged?pollWifi(ssid,8):null}).catch(function(e"
     "){$('#cfMsg').textContent='保存失败: '+e.message;toast(e.message,'bad')}).then(function(){$("
     "'#btnSaveCf').disabled=false})}function refresh(){if(tab==='ov')return loadOverview();if(tab==='"
@@ -2548,8 +2441,6 @@ static const char PI_INDEX_HTML[] =
     "ropped+' / '+(s.last_status||'—')}).catch(function(){})}$('#btnCloudSync').onclick=function(){"
     "api('/api/cloud/sync',{method:'POST'}).then(function(){toast('已请求同步','ok');loadCloud()"
     "}).catch(function(e){toast(e.message,'bad')})};$('#cfHelpBtn').onclick=function(){$('#cfHelp')."
-    "classList.toggle('hide')};$('#cfEnHelpBtn').onclick=function(){$('#cfEnHelp')."
-    "classList.toggle('hide')};$('#cfEnHelpBtn2').onclick=function(){$('#cfEnHelp')."
     "classList.toggle('hide')};$('#btnScan').onclick=function(){scanWifi()};func"
     "tion scanWifi(){var inp=$('#cfSsid');var dl=$('#cfSsidList');var keep=inp.value;dl.innerHTML='';return api('/api/wifi/scan').then(function(j){var aps=j.aps||[];if(!aps.length){toast('未发现可用网络','warn');return}aps.forEach(function(a){var o=document.createElement('option');o.value=a.ssid;o.label=a.ssid+' ('+a.rssi+'dBm)';dl.appendChild(o)});if(!keep){inp.value=aps[0].ssid;toast('已填入信号最强的网络，点击输入框可改选','ok')}else if(!aps.some(function(a){return a.ssid===keep})){toast('当前 SSID 不在扫描结果中，已保留输入值','warn')}else{toast('已发现 '+aps.length+' 个网络，点击输入框可改选','ok')}}).catch(function(e){toast(e.message,'bad')})}function ctl(p){var r=(p==='stop'?api('/api/control/stop',{method:'POST'}).then(function(){toast('正在停止','ok');loadOverview()})"
     ":api('/api/preflight').then(function(j){if(!j.ready){toast('无法开始：'+(j.blockers||[]).join('；'),'bad');return}"
@@ -2563,8 +2454,9 @@ static const char PI_INDEX_HTML[] =
     "on(){if(!confirm('清空检测统计？'))return;api('/api/sources/probe',{method:'DELETE'}).the"
     "n(function(){toast('统计已清空','ok');loadProbeStats()}).catch(function(e){toast(e.message,"
     "'bad')})};$('#ndProto').onchange=function(){ndOff=0;loadNodes()};$('#ndFilter').oninput=function(){ndOff=0;loadNodes()};"
-    "/* 最后检测列头点击排序：第三次点击回到设备默认顺序 */"
-    "$('#thLastCheck').onclick=function(){ndSort=ndSort===''?'desc':(ndSort==='desc'?'asc':'');ndOff=0;loadNodes()};"
+    "/* 最后检测列头点击排序：第三次点击回到设备默认顺序；切换时清掉延迟排序 */"
+    "$('#thLastCheck').onclick=function(){ndLatSort='';ndSort=ndSort===''?'desc':(ndSort==='desc'?'asc':'');ndOff=0;loadNodes()};"
+    "$('#thLatency').onclick=ndLatClick;"
     "/* 分页：上一页/下一页按 NDN 步进，越界由 loadNodes 的 disabled 状态挡住 */"
     "$('#ndPrev').onclick=function(){if(ndOff>0){ndOff=Math.max(0,ndOff-NDN);loadNodes()}};"
     "$('#ndNext').onclick=function(){if(ndOff+NDN<ndTotal){ndOff+=NDN;loadNodes()}};"
@@ -2652,8 +2544,6 @@ void pi_web_start(void)
         {"/api/checks/logs", HTTP_DELETE, api_checks_log_clear},
         {"/api/checks/history", HTTP_GET, api_checks_history_get},
         {"/api/checks/history", HTTP_DELETE, api_checks_history_clear},
-        {"/api/enrich", HTTP_GET, api_enrich_get},
-        {"/api/enrich", HTTP_POST, api_enrich_post},
         {"/api/cloud", HTTP_GET, api_cloud_get},
         {"/api/cloud/sync", HTTP_POST, api_cloud_sync},
         {"/api/wifi/scan", HTTP_GET, api_wifi_scan},
